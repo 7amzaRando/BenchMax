@@ -101,6 +101,19 @@ export const endpointCategories: EndpointCategory[] = [
         request: '{ password }',
         response: '{ token }',
       },
+      {
+        method: 'GET',
+        path: '/api/lan',
+        description: 'Runtime LAN-access switch state (loopback only — the owner manages it).',
+        response: '{ enabled, password_set }',
+      },
+      {
+        method: 'POST',
+        path: '/api/lan',
+        description: 'Flip the runtime LAN-access switch. Off refuses ALL non-loopback requests, even with a valid Bearer token — no restart needed. Localhost only.',
+        request: '{ enabled }',
+        response: '{ status, enabled }',
+      },
     ],
   },
   {
@@ -128,7 +141,26 @@ export const endpointCategories: EndpointCategory[] = [
       {
         method: 'POST',
         path: '/api/run/{id}/resume',
-        description: 'Resume a paused, halted, or failed run.',
+        description: 'Resume a paused, halted, or failed run. Starts immediately if idle, otherwise queued FIFO.',
+        response: '{ status }',
+      },
+      {
+        method: 'GET',
+        path: '/api/resume-queue',
+        description: 'List benchmark runs queued to start, FIFO. Queued runs are PENDING and start automatically, one at a time, when the active run finishes.',
+        response: '{ queue[] }',
+      },
+      {
+        method: 'POST',
+        path: '/api/resume-queue/{run_id}/move',
+        description: 'Move a queued run up or down in the FIFO queue (up = starts sooner). 409 not queued / already at the edge.',
+        request: '{ direction: "up" | "down" }',
+        response: '{ status }',
+      },
+      {
+        method: 'POST',
+        path: '/api/run/{run_id}/cancel-resume',
+        description: 'Cancel a queued run — remove it from the queue so it never auto-starts. The run goes back to a visible, resumable status (PAUSED if never started). 409 not queued.',
         response: '{ status }',
       },
       {
@@ -136,6 +168,13 @@ export const endpointCategories: EndpointCategory[] = [
         path: '/api/run/{id}/halt',
         description: 'Halt a run permanently. Can be resumed from the last completed sample.',
         response: '{ status }',
+      },
+      {
+        method: 'POST',
+        path: '/api/run/{id}/retry-failed',
+        description: 'Re-run only the failed samples of a finished run in place — the same run is re-opened for just the failures, no child run; stale failed rows are purged and re-scored when the pass starts. Refused (409) for active runs, runs without failures, and runtime-generated benchmarks (NIAHS, RULER).',
+        request: '{ api_url?, api_key?, only_skipped? }',
+        response: '{ run_id, parent_run_id (null), retried, message }',
       },
       {
         method: 'POST',
@@ -227,6 +266,13 @@ export const endpointCategories: EndpointCategory[] = [
         path: '/api/runs/{id}/diff/{task_id}',
         description: 'Generate a diff between expected and actual code output.',
         response: '{ html }',
+      },
+      {
+        method: 'GET',
+        path: '/api/runs/{id}/telemetry',
+        description: 'Per-run hardware telemetry: CPU/RAM/GPU/VRAM samples plus peaks and derived metrics (tokens/s per GB VRAM). Old runs return enabled:true with an empty series.',
+        request: 'max_points? (0 = raw, 50-2000, default 600)',
+        response: '{ run_id, enabled, summary { samples, duration_s, peaks..., tokens_per_gb_vram, avg_tps_per_gb_vram }, series { t, cpu_percent, ... } }',
       },
       {
         method: 'GET',
@@ -358,6 +404,50 @@ export const endpointCategories: EndpointCategory[] = [
         path: '/api/leaderboard/settings',
         description: 'Update leaderboard sync settings.',
         request: '{ api_key }',
+        response: '{ status }',
+      },
+    ],
+  },
+  {
+    name: 'Custom Benchmarks',
+    endpoints: [
+      {
+        method: 'GET',
+        path: '/api/custom-benchmarks',
+        description: 'List user-authored custom benchmarks (metadata: name, slug, samples, updated).',
+        response: '{ benchmarks[] }',
+      },
+      {
+        method: 'POST',
+        path: '/api/custom-benchmarks',
+        description: 'Create a custom benchmark definition. Invalid documents → HTTP 400 with an errors list.',
+        request: '{ name, description?, samples[], ... }',
+        response: '{ status, benchmark }',
+      },
+      {
+        method: 'POST',
+        path: '/api/custom-benchmarks/validate',
+        description: 'Validate a definition without writing anything. Returns the sample count on success.',
+        request: '{ name, description?, samples[], ... }',
+        response: '{ ok, errors[], samples }',
+      },
+      {
+        method: 'GET',
+        path: '/api/custom-benchmarks/{slug}',
+        description: 'Full JSON document for one custom benchmark. 404 unknown slug.',
+        response: '{ name, slug, samples[], ... }',
+      },
+      {
+        method: 'PUT',
+        path: '/api/custom-benchmarks/{slug}',
+        description: 'Update one custom benchmark — the URL slug wins over any slug in the body. 404 unknown slug.',
+        request: '{ name, description?, samples[], ... }',
+        response: '{ status, benchmark }',
+      },
+      {
+        method: 'DELETE',
+        path: '/api/custom-benchmarks/{slug}',
+        description: 'Delete a custom benchmark definition (run history is untouched). 404 unknown slug.',
         response: '{ status }',
       },
     ],

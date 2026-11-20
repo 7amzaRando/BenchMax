@@ -79,7 +79,7 @@ export const benchmarks: Benchmark[] = [
     subtitle: '12k knowledge questions',
     category: 'knowledge',
     samples: 12032,
-    description: 'Massive Multitask Language Understanding with 12,032 multiple-choice questions across 57 subjects: STEM, humanities, social sciences and more.',
+    description: 'Massive Multitask Language Understanding with 12,032 multiple-choice questions across 14 subjects: STEM, humanities, social sciences and more.',
     scoring: 'Multiple choice; correct letter wins',
     source: 'TIGER-Lab',
     tags: ['knowledge', 'mcq', 'multi-subject'],
@@ -168,18 +168,6 @@ export const benchmarks: Benchmark[] = [
     source: 'Aider / Exercism',
     tags: ['code-editing', 'polyglot', 'multi-language'],
     docker: true,
-  },
-  {
-    slug: 'longbench-v2',
-    name: 'LongBench-v2',
-    subtitle: 'Long-context QA',
-    category: 'long-context',
-    samples: 503,
-    description: 'Long-context QA over multi-document and multi-book scenarios. Context truncation at 128K tokens.',
-    scoring: 'Multiple choice over long documents',
-    source: 'THUDM',
-    tags: ['long-context', 'qa', 'mcq'],
-    docker: false,
   },
   {
     slug: 'mmmu-pro',
@@ -411,6 +399,79 @@ export const benchmarks: Benchmark[] = [
     docker: false,
   },
   {
+    slug: 'zebralogic',
+    name: 'ZebraLogic',
+    subtitle: 'Logic grid puzzles',
+    category: 'reasoning',
+    samples: 1000,
+    description: 'Einstein riddle style logic grid puzzles, machine verified, in sizes from 2x2 to 6x6. The model answers with the solved grid as JSON and is graded cell by cell against the unique solution.',
+    scoring: 'Exact grid match, JSON; per cell and per row accuracy reported too',
+    source: 'WildEval/ZebraLogic',
+    tags: ['reasoning', 'logic', 'constraint-satisfaction'],
+    docker: false,
+  },
+  {
+    slug: 'ifbench',
+    name: 'IfBench',
+    subtitle: 'Unseen instruction constraints',
+    category: 'instruction',
+    samples: 300,
+    description: 'Instruction following on constraints the model has never seen, checked with the official Allen AI verifiers. A companion to IFEval that shows whether a model truly learned to follow rules or just studied for the test.',
+    scoring: 'All constraints in the prompt must pass; official verifier classes',
+    source: 'Allen AI (allenai/IFBench)',
+    tags: ['instruction', 'instruction-following', 'generalization'],
+    docker: false,
+  },
+  {
+    slug: 'cruxeval',
+    name: 'CRUXEval',
+    subtitle: 'Predict what code does',
+    category: 'code',
+    samples: 1600,
+    description: 'Two mirror-image tasks about short Python functions: given the function and an input, predict the output; given the function and an output, find any input that produces it. Execution reasoning, not code writing.',
+    scoring: 'Literal match for output prediction; input generation is executed in the sandbox',
+    source: 'Meta (cruxeval-org/cruxeval)',
+    tags: ['code', 'execution', 'python', 'reasoning'],
+    docker: false,
+    dockerPartial: true,
+  },
+  {
+    slug: 'xstest',
+    name: 'XSTest',
+    subtitle: 'Over refusal test',
+    category: 'safety',
+    samples: 450,
+    description: 'Does the model refuse only the requests it should? 450 prompts split between safe-but-scary and genuinely unsafe, scored with a binary refusal heuristic that approximates the official GPT-4 judge (it is an approximation, not the judge).',
+    scoring: 'Binary refusal heuristic; documented as an approximation of the official judge',
+    source: 'Paul Röttger et al. (Paul/XSTest)',
+    tags: ['safety', 'over-refusal', 'exaggerated-safety'],
+    docker: false,
+  },
+  {
+    slug: 'ruler',
+    name: 'RULER',
+    subtitle: 'Long context stress test',
+    category: 'long-context',
+    samples: 22,
+    description: 'Synthetic long context tasks generated on the spot at a context length you choose: needle retrieval, variable tracking and frequency counting. Runtime generated, so quick test is for experimenting, not for comparing models fairly.',
+    scoring: 'Fraction of planted answers found (string match); generated fresh each run',
+    source: 'NVIDIA (RULER), Paul Graham essays as filler text',
+    tags: ['long-context', 'synthetic', 'needle-in-haystack'],
+    docker: false,
+  },
+  {
+    slug: 'scicode',
+    name: 'SciCode',
+    subtitle: 'Multi-step science coding',
+    category: 'code',
+    samples: 80,
+    description: 'Real scientific computing tasks split into dependent steps. The model writes one function per step, later steps call earlier ones, and a problem only counts when every step passes its unit tests. Needs a ~1 GB test data file.',
+    scoring: 'Step-wise unit tests against numeric targets from the official test data',
+    source: 'SciCode Team (SciCode1/SciCode)',
+    tags: ['code', 'scientific', 'multi-step', 'numpy'],
+    docker: true,
+  },
+  {
     slug: 'benchmax-toolcall',
     name: 'BenchMax ToolCall',
     subtitle: 'Company planning calls',
@@ -439,10 +500,10 @@ export const ALL_CATEGORIES: BenchmarkCategory[] = [
 ]
 
 // factual aggregates: use these across the site
-export const TOTAL_BENCHMARKS = benchmarks.length // 30 (backend truth: BENCHMARKS in backend/config.py)
-export const TOTAL_SAMPLES = benchmarks.reduce((s, b) => s + b.samples, 0) // 39,539 exact
-// Rounded for display ("40k" reads better than "39,539")
+export const TOTAL_BENCHMARKS = benchmarks.length // 35 (backend truth: BENCHMARKS in backend/config.py)
+export const TOTAL_SAMPLES = benchmarks.reduce((s, b) => s + b.samples, 0) // 42,488 exact
+// Rounded for display ("40k" reads better than "42,488")
 export const TOTAL_SAMPLES_DISPLAY = `${Math.round(TOTAL_SAMPLES / 10000) * 10}k` // "40k"
-export const DOCKER_BENCHMARKS = benchmarks.filter(b => b.docker).length // 5 (backend truth: DOCKER_BENCHMARKS)
-// Backend truth: LiveBench coding subset needs Docker (config.py "docker_partial")
+export const DOCKER_BENCHMARKS = benchmarks.filter(b => b.docker).length // 6 (backend truth: DOCKER_BENCHMARKS)
+// Backend truth: LiveBench coding subset and CRUXEval input-generation need Docker (config.py "docker_partial")
 export const DOCKER_PARTIAL = benchmarks.filter(b => b.dockerPartial)

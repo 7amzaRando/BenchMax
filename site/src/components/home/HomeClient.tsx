@@ -41,7 +41,7 @@ const FEATURES = [
   },
   {
     icon: Layers,
-    title: '30 benchmarks, 12 categories',
+    title: '35 benchmarks, 12 categories',
     description: 'Coding, knowledge, math, reasoning, instructions, safety, tool use, vision, long documents and more, all in one place.',
   },
 ]
@@ -118,7 +118,7 @@ export default function HomeClient() {
                 <span className="inline-flex items-center gap-2 rounded-full bg-primary/10 border border-primary/20 px-3 py-1 text-xs font-semibold text-primary">
                   <Sparkles className="w-3.5 h-3.5" /> Free & open-source · AGPL v3
                 </span>
-                <span className="inline-flex items-center rounded-full bg-white/[0.06] border border-white/[0.08] px-3 py-1 text-xs font-medium text-muted-fg">v2.0.3 · 30 benchmarks</span>
+                <span className="inline-flex items-center rounded-full bg-white/[0.06] border border-white/[0.08] px-3 py-1 text-xs font-medium text-muted-fg">v3.0.0 · 35 benchmarks</span>
               </motion.div>
 
               <motion.h1 variants={fade} transition={{ duration: 0.55, delay: 0.05 }} className="text-[40px] sm:text-[52px] lg:text-[58px] font-extrabold leading-[0.95] tracking-[-0.03em]">
@@ -130,7 +130,7 @@ export default function HomeClient() {
               </motion.h1>
 
               <motion.p variants={fade} transition={{ duration: 0.55, delay: 0.12 }} className="mt-5 text-[17px] leading-relaxed text-muted-fg max-w-xl">
-                Point BenchMax at <span className="text-foreground font-medium">LM Studio, Ollama, OpenAI</span> or any compatible AI service. 30 ready-made tests measure how good your model really is (coding, knowledge, reasoning and more), all on your machine.
+                Point BenchMax at <span className="text-foreground font-medium">LM Studio, Ollama, OpenAI</span> or any compatible AI service. 35 ready-made tests measure how good your model really is (coding, knowledge, reasoning and more), all on your machine.
               </motion.p>
 
               <motion.div variants={fade} transition={{ duration: 0.55, delay: 0.18 }} className="mt-7 flex flex-wrap items-center gap-3">

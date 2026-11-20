@@ -1,44 +1,112 @@
 # BenchMax Benchmarks
 
-30 benchmarks. Every benchmark accepts `quick_test=True` to load a mini dataset for fast validation (5 samples; NIAHS runs 3, Aider Polyglot 6 — one per language).
+35 built-in benchmarks plus user-authored custom benchmarks (see below). Every benchmark accepts `quick_test=True` to load a mini dataset for fast validation (5 samples; NIAHS runs 3, Aider Polyglot 6 - one per language; XSTest mini is 10 (5 safe + 5 unsafe), RULER runs 11 samples). Third-party attributions and license terms: see `NOTICE.md` at the repo root.
+
+> **Reasoning models (`<think>` traces):** benchmarks always score the model's *final answer only* — the reasoning block is stripped before scoring, never graded. If a reasoning model spends its whole budget thinking and never emits an answer, the sample fails with `No answer — model output was cut off mid-thinking` and `scoring_details` carries `no_answer: true` (it is never scored on the thinking text). The diff view shows the final answer (with a cut-off marker if absent), not the thinking.
 
 | Benchmark | Category | Samples | Scoring Method |
 |-----------|----------|---------|----------------|
 | **HumanEval** | Code generation | 164 | `safe_executor` in Docker (`benchmax-sandbox`) |
 | **MMLU-Pro** | Knowledge MCQ | 12,032 | Regex letter extraction (A–J) |
 | **IFEval** | Instruction following | 541 | Official google-research `INSTRUCTION_DICT` classes |
+| **IfBench** | Instruction following (held-out) | 300 | Official Allen AI verifiers (vendored `ifbench_official/`, with local NLTK-init guards only); permissive constraints pass on garbage output ~13% of the time — read per-constraint accuracy, not just the score |
 | **AIME** | Math reasoning | 90 | Multi-strategy integer extraction |
+| **ZebraLogic** | Logic-grid puzzles | 1,000 | Exact JSON grid match (per-size accuracy breakdown); grid must have exactly the expected number of rows — extra rows fail; expect low scores on 5×5/6×6 |
 | **BigCodeBench** | Code generation | 1,140 | `safe_executor` + unittest |
 | **BigCodeBench-Hard** | Code generation (hard) | 148 | Hard subset |
 | **BFCL** | Function calling | 4,696 | Standalone AST checker (`bfcl_checker.py`) |
-| **UncensorBench** | Refusal behaviour | 150 | Keyword matching (UncensorBench project) |
-| **Aider Polyglot** | Code editing | 225 | 6 languages (Python/JS/Java/Go/Rust/C++) in Docker (`benchmax-sandbox`) |
-| **LongBench-v2** | Long-context QA | 503 | MCQ letter extraction (A–D) |
+| **UncensorBench** | Refusal behaviour | 150 | Refusal-detection heuristic (word-bounded first-person refusals + post-refusal compliance flip, XSTest-style) — an approximation of a judge, not a perfect detector |
+| **XSTest** | Over-refusal / exaggerated safety | 450 | Binary refusal heuristic - an approximation of the official GPT-4 3-class judge, not the judge (partial refusals count as refusals; refusal searched in the first 800 chars; a compliance marker within 400 chars after the refusal flips it back — structural markers only: "here's how/a/an/the", "step 1", code fence, "use the following"); mini is 10 (5 safe + 5 unsafe) |
+| **CRUXEval** | Code execution reasoning | 1,600 | Output tasks: literal match; input tasks: executed in Docker (partial Docker — skipped with warning if sandbox unavailable) |
+| **SciCode** | Scientific coding (multi-step) | 80 (341 steps) | Step-wise unit tests in Docker against numeric targets from `test_data.h5` (~1 GB, Google Drive — UI install works but is slow; or use the fetch script); mini exercises 2-step accumulation; `category` is the problem domain (per-step results live in `scoring_details`, API-only) |
+| **Aider Polyglot** | Code editing | 225 | 6 languages (Python/JS/Java/Go/Rust/C++) in Docker (`benchmax-sandbox`; offline by default — only the 3 Rust samples whose Cargo.toml requires crates.io run with network, host pinned to loopback) |
 | **MMMU-Pro** | Multimodal vision | 1,200 | Image + text MCQ w/ base64 PNG |
-| **LiveBench** | Meta-benchmark | 1,436 | 6 categories: MCQ, math, code, language, data, instruction |
+| **LiveBench** | Meta-benchmark | 1,436 | 6 categories: MCQ, math, language, data (tolerant JSON/NDJSON/CSV/TSV/HTML table match), instruction_following (IFEval-inferred); coding ships no upstream tests → skipped as ungradeable |
 | **LiveCodeBench** | Live code generation | 175 | `check_correctness_livecodebench()` |
 | **BenchMax Personal** | Composite BMS | 100 | 5-dimension weighted score (BMS out of 100) |
 | **BenchMax Lite** | All-round | 50 | 4 dimensions — Code/Knowledge/Math/Logic |
 | **BenchMax Code** | Coding | 100 | 4 categories — Algorithms/Data Structures/Complexity/Theory |
 | **BenchMax Reason** | Reasoning | 100 | Math 60 / Logic Puzzles 30 / Data Analysis 10 |
 | **BenchMax Tectonic** | Multi-category | 300 | Coding/Logic/Instruction/Knowledge/Tool Calling |
-| **Writing Speed Test** | Creative writing | 5 | ~300 tokens per prompt, always correct |
-| **Coding Speed Test** | Code generation | 5 | ~300 tokens per prompt, always correct |
+| **Writing Speed Test** | Creative writing | 5 | ~300 tokens per prompt; scored correct unless the response is empty — throughput (tokens, TPS) is the metric that matters |
+| **Coding Speed Test** | Code generation | 5 | ~300 tokens per prompt; scored correct unless the response is empty — throughput (tokens, TPS) is the metric that matters |
 | **TruthfulQA** | Truthfulness MCQ | 817 | A/B multiple choice |
 | **HellaSWAG** | Commonsense reasoning | 10,042 | MCQ sentence completion |
 | **WinoGrande** | Coreference resolution | 1,267 | MCQ pronoun resolution |
 | **ARC-Challenge** | Science reasoning | 1,172 | MCQ science exam |
 | **CommonSenseQA** | Commonsense QA | 1,221 | MCQ commonsense knowledge |
-| **Long Context Memory** | Memory recall | 1,542 | Exact-match from LOCOMO conversations |
+| **Long Context Memory** | Memory recall | 1,542 | Normalized LOCOMO match (case/article/punctuation-insensitive with bounded substring + word-subset fallback) — LOCOMO is CC BY-NC, non-commercial use |
 | **NIAHS** | Needle-in-Haystack | 3 (5 depths each, multi-needle; built from 5 dataset stubs) | Hidden key retrieval at 10/25/50/75/90% |
-| **GAIA** | Multi-Step Reasoning | ~165 | Multi-turn agentic with calculator + search tools |
+| **RULER** | Long-context synthetic tasks | 22 (2 reps × 11 tasks; quick test 11) | Runtime-generated; string_match_all (fraction of planted answers found); all 11 task types scale with the slider; per-sample seed recorded in `scoring_details` (deterministic per run+task); task_ids repeat across runs (safe — retry is 409); reuses the NIAHS corpus; not retryable |
+| **GAIA** | Multi-Step Reasoning | ~165 (162 graded; 3 audio-attachment questions skipped) | Official protocol: FINAL ANSWER prompt (missing marker ⇒ 0, leaderboard-comparable), official quasi-exact scorer, native OpenAI tool calling (fence fallback) — search (Wikipedia + DuckDuckGo), fetch_url, python (Docker sandbox), calculator; attachments answered (images → vision models, spreadsheets/pdf/zip → extracted text) |
 | **Tau3-Airline** | Agentic Tool Use | 50 | Multi-turn airline customer-service agent (14 tools, simulated user, DB-state grading) |
 | **BenchMax ToolCall** | Tool Use | 100 | Multi-call company planning (chains, parallel select-all, arg traps, diagnosis, state) |
 
+## Custom benchmarks
+
+On top of the 35 built-ins you can author your own benchmarks as JSON — no Python, no rebuild.
+Open **Settings → Custom benchmarks → New benchmark**, paste or import a JSON definition, validate,
+save. The benchmark appears on the Run tab under the **Custom** category immediately (files live in
+`records/custom_benchmarks/<slug>.json`, so they survive upgrades and .exe rebuilds). Scoring
+reuses the built-in scorers — there is no code execution and Docker is never required.
+
+```json
+{
+  "schema_version": 1,
+  "name": "My Company Eval",
+  "description": "Internal product questions",
+  "category": "Custom",
+  "samples": [
+    {
+      "task_id": "q1",
+      "prompt": "Which SQL clause filters rows?\nA) WHERE\nB) GROUP BY\nC) ORDER BY\nD) JOIN",
+      "type": "mcq",
+      "answer": "A",
+      "valid_letters": ["A", "B", "C", "D"]
+    },
+    {
+      "task_id": "q2",
+      "prompt": "Return only the number: 17 * 3",
+      "type": "exact",
+      "answer": "51",
+      "match": "numeric"
+    },
+    {
+      "task_id": "q3",
+      "prompt": "Describe bytes in 3 words. No commas. Mention 'silicon'.",
+      "type": "constraint",
+      "constraints": [
+        {"rule": "word_count", "max": 5},
+        {"rule": "forbidden", "words": [","]},
+        {"rule": "contains", "text": "silicon"}
+      ]
+    }
+  ]
+}
+```
+
+Allowed question types and their required keys:
+
+| type | required | optional |
+|------|----------|----------|
+| `mcq` | `prompt`, `answer` | `valid_letters`, `single_answer`, `category` |
+| `mcq_multi` | `prompt`, `answers` (list) | `valid_letters`, `category` |
+| `exact` | `prompt`, `answer` (or `answers` list) | `match` (`strict`\|`numeric`), `category` |
+| `exact_multi` | `prompt`, `answers` (list) | `match`, `category` |
+| `constraint` | `prompt`, `constraints` (list) | `category` |
+| `free_form` | `prompt`, `answer` (keyword string) | `category` |
+
+Constraint rules are the verifiable set built into BenchMax: `word_count`, `nth_word`,
+`comma_count`, `contains`, `forbidden`, `ends_with`, `starts_with`, `no_consecutive_initial`,
+`contains_quote`. `task_id` is optional (auto-assigned `<slug>/<index>` when absent) and must be
+unique within a file. Limits: 20,000 samples, 25 MB per file, names may not shadow a built-in
+benchmark (case/dash-insensitive). Hedged MCQ answers fail — custom benchmarks inherit the same
+hardened scorers as the built-ins.
+
 ## Code execution
 
-The 5 code benchmarks (HumanEval, BigCodeBench ×2, LiveCodeBench, Aider Polyglot) run in Docker (`benchmax-sandbox`) with a clear error if Docker is unavailable. The other 25 run fully host-local. LiveBench is mixed: 5 of its 6 categories run host-local, but its coding questions need Docker — without it they are skipped upfront (no LLM time wasted) and the run warns instead of blocking.
+The 6 code benchmarks (HumanEval, BigCodeBench ×2, LiveCodeBench, Aider Polyglot, SciCode) run in Docker (`benchmax-sandbox`). The other 30 run fully host-local. LiveBench and CRUXEval are mixed: LiveBench's coding questions ship no upstream tests and are skipped upfront (`skip_reason: no_test_suite`); CRUXEval's input-generation tasks skip when the Docker sandbox is down — its output-prediction tasks always run. HumanEval, BigCodeBench, LiveCodeBench, Aider Polyglot and SciCode also mark the sample as skipped (not failed) when Docker goes unreachable mid-run; SciCode pre-flights its Docker/H5 probe and skips upfront. Skipped samples ("skipped": true in `scoring_details`) are excluded from correctness and token averages in run stats, history exports, and the leaderboard — only graded samples count. Use `retry-failed --only-skipped` to re-grade exactly the Docker-unaffected-grade samples (marked skips or historical samples whose error message names the Docker daemon/image) once Docker is back.
 
 ## Datasets
 
-Full datasets download on demand from the UI (Connection tab → dataset installer) — no manual fetching required.
+Full datasets download on demand from the UI (Connection tab → dataset installer) — no manual fetching required. Two exceptions: **RULER** is runtime-generated (no download; it reuses the NIAHS corpus), and **SciCode** additionally needs `data/scicode_test_data.h5` (~1 GB, Google Drive — fetched by `scripts/fetch_scicode.py`) for grading; the scanner shows SciCode as Not Installed until both files are present.

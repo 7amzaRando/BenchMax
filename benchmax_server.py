@@ -1,5 +1,7 @@
-import sys, os, traceback, logging
-from datetime import datetime
+import sys
+import os
+import traceback
+import logging
 
 # Set env so backend.logging_setup uses JSON file logging for .exe builds
 os.environ.setdefault("BENCHMAX_LOG_LEVEL", "DEBUG")

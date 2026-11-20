@@ -1,4 +1,6 @@
 """Update checker: semver compare, cache TTL, offline grace, endpoint shape."""
+import pytest
+
 from backend.ops import update as upd
 
 
@@ -62,15 +64,34 @@ class TestGetVersionInfo:
         assert calls["n"] == 2
 
 
-def test_version_endpoint_shape(client=None):
-    # Endpoint-level pin via TestClient when available; skipped otherwise.
+def test_version_endpoint_shape(monkeypatch):
+    # Mock the release fetch — never hit the live GitHub API from tests.
+    monkeypatch.setattr(upd, "_fetch_latest_release", lambda: {
+        "tag_name": "v9.9.9",
+        "html_url": "https://example.invalid/r",
+        "published_at": None,
+        "name": None,
+        "body": "hi",
+        "assets": [],
+    })
+    upd.clear_version_cache()
     try:
-        from fastapi.testclient import TestClient
+        # starlette's TestClient references anyio.abc.BlockingPortal, whose
+        # deprecation alias is an error under this repo's filterwarnings=error —
+        # scope an ignore to the import only (assertions still run for real).
+        import warnings
+        with warnings.catch_warnings():
+            warnings.filterwarnings(
+                "ignore", message=".*BlockingPortal.*", category=DeprecationWarning)
+            from fastapi.testclient import TestClient
         from backend.main import app
-    except Exception:
-        return
-    c = TestClient(app)
+    except Exception as exc:
+        pytest.fail(f"version endpoint unavailable: {exc}")
+    # Host header must satisfy the DNS-rebinding allowlist (loopback names).
+    c = TestClient(app, base_url="http://127.0.0.1")
     r = c.get("/api/version")
     assert r.status_code == 200
     body = r.json()
     assert "current" in body and "update_available" in body
+    assert body["latest"] == "9.9.9"
+    assert body["update_available"] is True

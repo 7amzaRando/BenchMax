@@ -9,13 +9,13 @@ import { providers } from '@/lib/providers-data'
 
 export const metadata: Metadata = {
   title: 'Features',
-  description: 'What BenchMax can do: 30 benchmarks, 8 providers, safe code testing, live results, batch runs, and more.',
+  description: 'What BenchMax can do: 35 benchmarks, 8 providers, safe code testing, live results, batch runs, and more.',
 }
 
 const SECTIONS = [
   {
     icon: Layers,
-    title: '30 benchmarks in 12 categories',
+    title: '35 benchmarks in 12 categories',
     description: 'One place to test every skill that matters: coding, knowledge, math, reasoning, following instructions, safety, tool use, vision, long documents, truthfulness, speed, and overall ability.',
     highlights: [
       'Coding: Python tasks, real-world projects, and editing across 6 languages',
@@ -129,7 +129,7 @@ const SECTIONS = [
     title: 'AI tools can talk to BenchMax',
     description: 'BenchMax speaks the Model Context Protocol (MCP), so tools like Claude, OpenCode, Cursor, and VS Code can list benchmarks, start runs, and read results directly.',
     highlights: [
-      '16 tools: list, run, status, control, results, history, compare, telemetry',
+      '17 tools: list, run, status, control, retry-failed, results, history, compare, telemetry',
       'One-command install: py cli.py install-mcp --client claude',
       'Works via stdio or Streamable HTTP',
       'Settings tab shows live status with config snippets for each app',
