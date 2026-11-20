@@ -8,9 +8,11 @@ Storage is records/.webhooks.json (0600 — URLs may embed secrets).
 Delivery is a daemon thread with a 10s timeout; all errors are logged,
 never raised.
 """
+import ipaddress
 import json
 import logging
 import os
+import socket
 import threading
 import time
 import uuid
@@ -27,6 +29,34 @@ WEBHOOK_FILE = ROOT / "records" / ".webhooks.json"
 _DELIVERY_TIMEOUT = 10.0
 
 _lock = threading.Lock()
+
+
+def _is_public_hostname(host: str) -> bool:
+    """True when host is safe to target; False for resolvable internal targets.
+
+    Resolves with socket.gethostbyname and rejects loopback / private /
+    link-local / reserved / multicast / unspecified targets (e.g. 127.0.0.1,
+    10.x, 192.168.x, 169.254.169.254). A host that does not resolve at all is
+    allowed: there is no address to block, httpx fails the connection on its
+    own, and _deliver re-checks at delivery time — so nothing internal is ever
+    reachable. (Deliberately stricter-but-divergent sibling of gaia.py's
+    fail-closed guard, which also rejects unresolvable hosts.)
+    """
+    host = (host or "").strip().strip("[]")
+    if not host:
+        return False
+    try:
+        ip = socket.gethostbyname(host)
+    except Exception:
+        # No resolution, no reachable internal address — allow; the fetch/
+        # delivery itself will fail safely (and is re-checked at delivery).
+        return True
+    try:
+        addr = ipaddress.ip_address(ip)
+    except ValueError:
+        return False
+    return not (addr.is_private or addr.is_loopback or addr.is_link_local
+                or addr.is_reserved or addr.is_multicast or addr.is_unspecified)
 
 
 def _load() -> list:
@@ -56,6 +86,12 @@ def register_webhook(url: str) -> dict:
         raise ValueError(
             f"Bad webhook URL {url!r} — must be an http(s) URL "
             "(e.g. https://my-agent.example.com/benchmax-hook)."
+        )
+    if not _is_public_hostname(parts.hostname or ""):
+        raise ValueError(
+            f"Bad webhook URL {url!r} — host does not resolve to a public "
+            "address (loopback, private, link-local, reserved, multicast and "
+            "unspecified targets are blocked)."
         )
     with _lock:
         hooks = _load()
@@ -87,6 +123,12 @@ def delete_webhook(hook_id: str) -> bool:
 
 
 def _deliver(url: str, payload: dict) -> None:
+    # Re-validate at delivery time: the DNS answer may have changed since
+    # registration (or registration predates this guard).
+    host = urlparse(url).hostname or ""
+    if not _is_public_hostname(host):
+        logger.warning(f"Webhook delivery to {host!r} blocked: not a public address")
+        return
     try:
         with httpx.Client(timeout=_DELIVERY_TIMEOUT) as c:
             r = c.post(url, json=payload)

@@ -222,6 +222,7 @@ def _gather_system_metrics_fresh() -> dict:
         "vram_total_mb": 0.0,
         "vram_used_mb": 0.0,
         "vram_percent": 0.0,
+        "gpu_temp_c": None,  # None = unavailable (e.g. AMD has no readable temp counter), never 0
         "cpu_load": 0.0,
         "gpu_load": 0.0,
     }
@@ -254,6 +255,10 @@ def _gather_system_metrics_fresh() -> dict:
             metrics["vram_total_mb"] = gpu.memoryTotal
             metrics["vram_used_mb"] = gpu.memoryUsed
             metrics["vram_percent"] = min(round(gpu.memoryUtil * 100, 1), 100.0) if gpu.memoryTotal > 0 else 0.0
+            try:
+                metrics["gpu_temp_c"] = float(gpu.temperature) if gpu.temperature else None
+            except Exception:
+                metrics["gpu_temp_c"] = None
             return metrics
         except Exception as e:
             logger.error(f"Error reading GPUtil data: {e}")
@@ -261,7 +266,7 @@ def _gather_system_metrics_fresh() -> dict:
     # 3. Fallback: nvidia-smi (subprocess — medium cost)
     if not metrics["gpu_available"] and shutil.which("nvidia-smi"):
         try:
-            cmd = ["nvidia-smi", "--query-gpu=name,utilization.gpu,memory.total,memory.used", "--format=json"]
+            cmd = ["nvidia-smi", "--query-gpu=name,utilization.gpu,memory.total,memory.used,temperature.gpu", "--format=json"]
             res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=2.0)
             if res.returncode == 0 and res.stdout.strip():
                 import json as _json
@@ -275,6 +280,10 @@ def _gather_system_metrics_fresh() -> dict:
                     metrics["vram_total_mb"] = float(str(gpu.get("memory.total", "0")).split()[0])
                     metrics["vram_used_mb"] = float(str(gpu.get("memory.used", "0")).split()[0])
                     metrics["vram_percent"] = min(round((metrics["vram_used_mb"] / metrics["vram_total_mb"]) * 100, 1), 100.0) if metrics["vram_total_mb"] > 0 else 0.0
+                    try:
+                        metrics["gpu_temp_c"] = float(str(gpu.get("temperature.gpu", "")).split()[0])
+                    except (ValueError, TypeError, IndexError):
+                        metrics["gpu_temp_c"] = None
                     return metrics
         except Exception as e:
             logger.debug(f"Direct nvidia-smi query fallback failed: {e}")

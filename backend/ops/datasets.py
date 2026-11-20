@@ -18,9 +18,9 @@ from sqlalchemy.orm import joinedload
 from backend.config import ROOT, EXE_DIR, BENCH_NAMES, DATASETS
 from backend.database import Run, get_db
 
+import backend.ops.state as _state  # noqa: E402
 from backend.ops.state import (  # noqa: E402
     _docker_daemon_running,
-    _LB_SUPABASE_KEY,
     _LB_API_URL,
 )
 from backend.ops.bench import _make_client
@@ -99,6 +99,12 @@ def check_benchmark_readiness(benchmark_name: str, quick_test: bool = False) -> 
     """
     issues: List[dict] = []
 
+    # Custom benchmarks carry their samples in records/custom_benchmarks —
+    # no data/ datasets and no Docker runtimes apply.
+    from backend.ops.custom import is_custom_benchmark
+    if is_custom_benchmark(benchmark_name):
+        return []
+
     # Datasets are only required for full runs; quick_test uses the bundled mini set.
     if not quick_test:
         entry = DATASETS.get(benchmark_name)
@@ -124,13 +130,14 @@ def check_benchmark_readiness(benchmark_name: str, quick_test: bool = False) -> 
     # These BLOCK the run without Docker — every sample needs the sandbox.
     _DOCKER_BENCHMARKS = {
         "Aider Polyglot", "HumanEval", "BigCodeBench",
-        "BigCodeBench-Hard", "LiveCodeBench",
+        "BigCodeBench-Hard", "LiveCodeBench", "SciCode",
     }
     # Partial-Docker benchmarks: only one slice needs the sandbox (LiveBench
-    # coding questions via check_correctness_humaneval; the other 5 categories
-    # run host-local). These WARN but never block the run.
+    # coding questions via check_correctness_humaneval; CRUXEval input
+    # generation; the rest runs host-local). These WARN but never block.
     _DOCKER_PARTIAL_BENCHMARKS = {
         "LiveBench",
+        "CRUXEval",
     }
     if benchmark_name in _DOCKER_BENCHMARKS:
         issues.extend(_docker_runtime_issues(benchmark_name, blocking=True))
@@ -378,11 +385,15 @@ async def install_dataset(bench_name: str, hf_token: str = "") -> str:
         if saved_token:
             env["HF_TOKEN"] = saved_token
 
+    # SciCode's fetch pulls ~1 GB from Google Drive; 120s will never finish.
+    # Other installs are quick JSON/HF snapshots — keep them bounded.
+    timeout = 7200 if bench_name == "SciCode" else 120
+
     try:
         result = await asyncio.to_thread(
             subprocess.run,
             [sys.executable, str(script)],
-            capture_output=True, text=True, timeout=120, env=env,
+            capture_output=True, text=True, timeout=timeout, env=env,
         )
         output = (result.stdout + "\n" + result.stderr).strip()
         if result.returncode == 0:
@@ -510,12 +521,11 @@ def save_lb_api_key(key: str) -> str:
     Returns:
         str: Status message ("Saved.").
     """
-    global _LB_SUPABASE_KEY
-    _LB_SUPABASE_KEY = key
     try:
         os.makedirs(LB_SETTINGS_FILE.parent, exist_ok=True)
         LB_SETTINGS_FILE.write_text(key, encoding="utf-8")
         _harden_secret_file(LB_SETTINGS_FILE)
+        _state._LB_SUPABASE_KEY = key  # single-source mutation (operations.py re-exports the initial value)
         return "API key saved."
     except Exception as e:
         return f"Failed to save: {e}"
@@ -527,14 +537,15 @@ def load_lb_settings() -> str:
     Returns:
         str: The API key, or empty string if not configured.
     """
-    global _LB_SUPABASE_KEY
-    if not _LB_SUPABASE_KEY:
+    # Single source of truth is state._LB_SUPABASE_KEY (datasets.py mutates it
+    # via attribute write; the from-import copy is only the initial value).
+    if not _state._LB_SUPABASE_KEY:
         if LB_SETTINGS_FILE.exists():
             try:
-                _LB_SUPABASE_KEY = LB_SETTINGS_FILE.read_text(encoding="utf-8").strip()
+                _state._LB_SUPABASE_KEY = LB_SETTINGS_FILE.read_text(encoding="utf-8").strip()
             except Exception:
                 logger.warning(f"Failed to read leaderboard settings {LB_SETTINGS_FILE}", exc_info=True)
-    return _LB_SUPABASE_KEY
+    return _state._LB_SUPABASE_KEY
 
 
 async def sync_to_online_leaderboard(_trigger=0, api_key: str | None = None) -> str:

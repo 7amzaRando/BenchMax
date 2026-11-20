@@ -17,6 +17,16 @@ os.makedirs(ROOT / "records", exist_ok=True)
 DATABASE_URL = f"sqlite:///{ROOT / 'records' / 'benchmax.db'}"
 
 engine = create_engine(DATABASE_URL, connect_args={"check_same_thread": False, "timeout": 15})
+# Enforce FK constraints (SQLite defaults to OFF) so deleting a run cascades
+# or fails loudly instead of leaving orphaned result/telemetry rows.
+from sqlalchemy import event as _sa_event  # noqa: E402
+
+@_sa_event.listens_for(engine, "connect")
+def _enforce_sqlite_fks(dbapi_conn, _connection_record):
+    cur = dbapi_conn.cursor()
+    cur.execute("PRAGMA foreign_keys=ON")
+    cur.close()
+
 # Enable WAL mode for concurrent read/write from multiple threads
 from sqlalchemy import text as _sa_text_wal  # noqa: E402
 with engine.connect() as conn:
@@ -69,6 +79,8 @@ class Run(Base):
 
     # Relationship to results
     results = relationship("Result", back_populates="run", cascade="all, delete-orphan")
+    # Relationship to per-run hardware telemetry samples
+    telemetry = relationship("RunTelemetry", back_populates="run", cascade="all, delete-orphan")
 
     __table_args__ = (
         Index("ix_runs_status", "status"),
@@ -145,6 +157,41 @@ class Result(Base):
     __table_args__ = (
         Index("ix_results_run_id", "run_id"),
         Index("ix_results_task_id", "task_id"),
+    )
+
+class RunTelemetry(Base):
+    """Per-run hardware telemetry samples (CPU/RAM/GPU/VRAM) recorded by the
+    5-second sampler while a run is active.
+
+    Attributes:
+        run_id: Foreign key to the parent Run.
+        t_offset: Seconds since the run's sampler started (monotonic clock).
+        cpu_percent: Process-agnostic CPU utilization (0-100).
+        ram_used_mb: System RAM in use, MB.
+        ram_percent: System RAM utilization (0-100).
+        gpu_load: GPU utilization (0-100); 0 when no GPU is present.
+        gpu_temp_c: GPU temperature °C, or None when unavailable (e.g. AMD has no readable counter) — never 0.
+        vram_used_mb: Dedicated VRAM in use, MB.
+        vram_percent: VRAM utilization (0-100).
+    """
+    __tablename__ = "run_telemetry"
+
+    id = Column(Integer, primary_key=True, index=True, autoincrement=True)
+    run_id = Column(Integer, ForeignKey("runs.id"), nullable=False)
+    t_offset = Column(Float, nullable=False)  # seconds since the run started
+    cpu_percent = Column(Float, default=0.0)
+    ram_used_mb = Column(Float, default=0.0)
+    ram_percent = Column(Float, default=0.0)
+    gpu_load = Column(Float, default=0.0)
+    gpu_temp_c = Column(Float, nullable=True)  # None = unavailable (AMD), not 0
+    vram_used_mb = Column(Float, default=0.0)
+    vram_percent = Column(Float, default=0.0)
+    created_at = Column(DateTime, default=datetime.utcnow)
+
+    run = relationship("Run", back_populates="telemetry")
+
+    __table_args__ = (
+        Index("ix_run_telemetry_run_ts", "run_id", "t_offset"),
     )
 
 def init_db():

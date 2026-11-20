@@ -18,7 +18,8 @@ import logging
 import logging.handlers
 import os
 import sys
-from pathlib import Path
+
+from backend.config import ROOT  # frozen-aware (LOCALAPPDATA\BenchMax on .exe builds)
 
 
 class _JsonFormatter(logging.Formatter):
@@ -79,8 +80,7 @@ def configure_logging():
     # Rotating file handler (records/benchmax.log)
     log_file = os.environ.get("BENCHMAX_LOG_FILE", "")
     if not log_file:
-        root = Path(__file__).parent.parent
-        log_dir = root / "records"
+        log_dir = ROOT / "records"
         log_dir.mkdir(exist_ok=True)
         log_file = str(log_dir / "benchmax.log")
 

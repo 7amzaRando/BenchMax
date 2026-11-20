@@ -17,6 +17,7 @@ _EXPORT_MIME = {
 from backend.telemetry.monitor import get_system_metrics  # noqa: E402
 from backend.operations import (  # noqa: E402
     connect_lm_studio, trigger_run, start_batch, pause_run, resume_run, halt_run,
+    list_queued_resumes, cancel_queued_resume, move_queued_resume,
     load_history, load_run_details, load_batch_summary,
     load_leaderboard, delete_leaderboard_entry, delete_runs,
     clear_all_history, load_cross_comparison, export_results, export_batch_results,
@@ -32,7 +33,9 @@ from backend.operations import (  # noqa: E402
     build_docker_image, get_docker_status,
     build_trusted_card, export_selected_runs,
     get_run_status, get_run_meta, update_run_notes, get_depth_results,
+    get_run_telemetry,
     build_poll_payload,
+    retry_failed_samples, get_retry_summary,
     get_version_info,
     get_mcp_info,
     install_mcp_configs,
@@ -85,6 +88,9 @@ class BaseRunParams(BaseModel):
     quick_test: bool = False
     disable_repetition_detection: bool = False
     context_length: Optional[int] = None
+    stream_timeout: Optional[float] = None
+    stream_retries: Optional[int] = None
+
 
 class RunRequest(BaseRunParams):
     model: str
@@ -107,9 +113,21 @@ class ResumeRequest(BaseRunParams):
     quick_test: Optional[bool] = None
     disable_repetition_detection: Optional[bool] = None
     context_length: Optional[int] = None
+    stream_timeout: Optional[float] = None
+    stream_retries: Optional[int] = None
 
 class ConfirmClear(BaseModel):
     confirm_text: str
+
+class RetryFailedRequest(BaseModel):
+    # Provider keys are never persisted, so a cloud-backed parent loses its
+    # key — pass one here (or let the child fall back to the stored/default URL).
+    api_url: str = ""
+    api_key: str = ""
+    only_skipped: bool = False  # retry only Docker-unavailable skipped samples
+
+class MoveResumeQueueRequest(BaseModel):
+    direction: str  # "up" (sooner) or "down" (later)
 
 class ApiKeyRequest(BaseModel):
     api_key: str
@@ -199,14 +217,18 @@ def _run_control_error(status: str, run_id: int):
 
     ``pause_run``/``halt_run``/``resume_run`` return status strings for
     back-compat (tests + CLI pin them). "Run not found." → 404,
-    "Cannot …" refusals → 409 Conflict, anything else starting with a
-    failure → 500. Success strings pass through untouched.
+    "Cannot …" refusals → 409 Conflict, success strings ("Run N …") pass
+    through, and anything else is an unexpected service failure → 500.
     """
     if status == "Run not found.":
         raise HTTPException(status_code=404, detail=f"Run {run_id} not found")
     if status.startswith("Cannot ") or "could not resume" in status:
         raise HTTPException(status_code=409, detail=status)
-    return status
+    if status.startswith("Run "):
+        return status
+    # Unrecognized text means the service hit an unexpected error — surface it
+    # as a failure instead of a silent HTTP 200.
+    raise HTTPException(status_code=500, detail=status)
 
 
 def _export_file_or_404(file_path, status: str, export_format: str, markdown: bool = False):
@@ -305,7 +327,7 @@ async def api_install_all(req: InstallRequest = Body(default=InstallRequest())):
 def api_get_hf_token():
     """Return the stored HuggingFace API token (masked for UI display)."""
     token = _load_hf_token()
-    masked = token[:4] + "****" + token[-4:] if len(token) > 8 else "****" if token else ""
+    masked = token[:2] + "****" if len(token) > 2 else "****" if token else ""
     return {"token": masked}
 
 
@@ -334,12 +356,12 @@ def api_trigger_run(req: RunRequest):
         req.model, req.benchmark, resolve_api_url(req.api_url), req.api_key,
         req.temperature, req.max_tokens, req.system_prompt, req.quick_test,
         req.disable_repetition_detection, req.context_length,
+        req.stream_timeout, req.stream_retries,
     )
-    if msg.startswith("Server busy"):
-        raise HTTPException(
-            status_code=429,
-            detail={"message": msg, "run_id": run_id},
-        )
+    if run_id is None and msg.startswith("Unknown benchmark"):
+        raise HTTPException(status_code=400, detail=msg)
+    if run_id is None:
+        raise HTTPException(status_code=400, detail={"message": msg})
     return {"run_id": run_id, "message": msg}
 
 
@@ -351,16 +373,11 @@ def api_start_batch(req: BatchRequest):
         req.model, req.benchmarks, resolve_api_url(req.api_url), req.api_key,
         req.temperature, req.max_tokens, req.system_prompt, req.quick_test,
         req.disable_repetition_detection, req.context_length,
+        req.stream_timeout, req.stream_retries,
     )
-    if msg.startswith("Server busy"):
-        raise HTTPException(
-            status_code=429,
-            detail={
-                "message": msg,
-                "run_id": first_run_id,
-                "batch_id": batch_id,
-            },
-        )
+    if first_run_id is None:
+        # Empty selection or unknown benchmark(s) — nothing was created.
+        raise HTTPException(status_code=400, detail={"message": msg})
     return {
         "run_id": first_run_id,
         "batch_id": batch_id,
@@ -379,7 +396,12 @@ def api_start_model_queue(req: ModelQueueRequest):
         model_benchmarks, resolve_api_url(req.api_url), req.api_key,
         req.temperature, req.max_tokens, req.system_prompt, req.quick_test,
         req.disable_repetition_detection, req.context_length,
+        req.stream_timeout, req.stream_retries,
     )
+    if not queue_id:
+        if "already running" in msg:
+            raise HTTPException(status_code=409, detail={"message": msg})
+        raise HTTPException(status_code=400, detail={"message": msg})
     return {"queue_id": queue_id, "message": msg}
 
 
@@ -434,7 +456,7 @@ def api_pause_run(run_id: int):
 @handle_api_errors
 def api_resume_run(run_id: int, req: ResumeRequest):
     """Resume a paused/halted/failed (or shutdown-interrupted) benchmark run from its saved position. Uses the run's stored settings when present."""
-    status = resume_run(run_id, resolve_api_url(req.api_url), req.api_key, req.temperature, req.max_tokens, req.system_prompt, req.quick_test, req.disable_repetition_detection, req.context_length)
+    status = resume_run(run_id, resolve_api_url(req.api_url), req.api_key, req.temperature, req.max_tokens, req.system_prompt, req.quick_test, req.disable_repetition_detection, req.context_length, req.stream_timeout, req.stream_retries)
     return {"status": _run_control_error(status, run_id)}
 
 
@@ -444,6 +466,49 @@ def api_halt_run(run_id: int):
     """Halt (terminate) a benchmark run. Cannot be resumed."""
     status = halt_run(run_id)
     return {"status": _run_control_error(status, run_id)}
+
+
+@router.get("/resume-queue")
+@handle_api_errors
+def api_resume_queue():
+    """List benchmark runs queued to resume, FIFO. Queued runs are PENDING and
+    start automatically, one at a time, when the active run finishes."""
+    return {"queue": list_queued_resumes()}
+
+
+@router.post("/run/{run_id}/cancel-resume")
+@handle_api_errors
+def api_cancel_resume(run_id: int):
+    """Cancel a queued run — remove it from the queue so it never auto-starts.
+    The run goes back to a visible, resumable status (PAUSED/HALTED/FAILED —
+    PAUSED if it was never started) so it shows up in history with a Resume
+    button. 404 missing run, 409 not queued."""
+    return {"status": cancel_queued_resume(run_id)}
+
+
+@router.post("/resume-queue/{run_id}/move")
+@handle_api_errors
+def api_move_resume_queue(run_id: int, req: MoveResumeQueueRequest):
+    """Move a queued run up or down in the FIFO queue. ``direction`` is
+    ``"up"`` (starts sooner) or ``"down"`` (later). 409 not queued / already
+    at the edge, 422 for a missing direction."""
+    return {"status": move_queued_resume(run_id, req.direction)}
+
+
+@router.post("/run/{run_id}/retry-failed", status_code=201)
+@handle_api_errors
+def api_retry_failed_samples(run_id: int, req: Optional[RetryFailedRequest] = None):
+    """Re-score only the failed samples of ``run_id``, in place.
+
+    The run itself is re-opened for just the failed task_ids and re-scored —
+    no child run is created; history, leaderboard and stats all reflect the
+    retry automatically (in-place retries carry cumulative ``retry_count`` in
+    parameters; legacy child runs still merge via the retry chain). 404
+    missing run, 409 wrong state (active run / no failures /
+    runtime-generated benchmark).
+    """
+    req = req or RetryFailedRequest()
+    return retry_failed_samples(run_id, api_url=req.api_url, api_key=req.api_key, only_skipped=req.only_skipped)
 
 
 @router.get("/run/{run_id}/status")
@@ -484,6 +549,7 @@ def api_load_run_details(
     """
     summary, samples_df, failed_choices, token_df, ttft_hist, tps_hist, cat_chart = load_run_details(str(run_id))
     meta = get_run_meta(run_id)
+    retry = get_retry_summary(run_id)
     samples = _df_to_dict(samples_df)
     total_samples = len(samples)
     if sample_limit > 0:
@@ -502,6 +568,8 @@ def api_load_run_details(
         "ttft_histogram": _df_to_dict(ttft_hist),
         "tps_histogram": _df_to_dict(tps_hist),
         "category_chart": _df_to_dict(cat_chart),
+        # Effective-accuracy chain (retry_of/retry_count None/0 when un-retried)
+        **retry,
     }
 
 
@@ -510,6 +578,20 @@ def api_load_run_details(
 def api_trusted_card(run_id: int):
     """Build a copy-paste Trusted Card block for a single run."""
     return sanitize_for_json(build_trusted_card(run_id))
+
+
+@router.get("/runs/{run_id}/telemetry")
+@handle_api_errors
+def api_run_telemetry(run_id: int, max_points: int = Query(600, ge=0, le=2000)):
+    """Per-run hardware telemetry series + peak/derived summary.
+
+    ``max_points=0`` returns the raw rows (hard cap 20,000); otherwise the
+    series is bucket-averaged down to at most ``max_points`` points (50-2000).
+    Summary peaks are computed from the raw rows. Derived metrics are
+    documented in ``ops/stats.get_run_telemetry`` — ``tokens_per_gb_vram`` and
+    ``avg_tps_per_gb_vram`` are derived, not official vendor numbers.
+    """
+    return sanitize_for_json(get_run_telemetry(run_id, max_points))
 
 
 
@@ -694,7 +776,7 @@ def api_clear_leaderboard(req: ConfirmClear):
 def api_lb_settings():
     """Get the stored online leaderboard sync API key (masked for UI display)."""
     key = load_lb_settings()
-    masked = key[:4] + "****" + key[-4:] if len(key) > 8 else "****" if key else ""
+    masked = key[:2] + "****" if len(key) > 2 else "****" if key else ""
     return {"api_key": masked}
 
 
@@ -778,10 +860,111 @@ def api_benchmarks():
             "category": meta.get("category", "Other"),
             "docker": bool(meta.get("docker")),
             "docker_partial": bool(meta.get("docker_partial", False)),
+            "runtime_generated": bool(meta.get("runtime_generated", False)),
             "samples": meta.get("samples", 0),
             "short": meta.get("short", ""),
         })
+    # User-authored custom benchmarks appear right after the built-ins —
+    # additive "custom": True flag; other keys match built-in entries so the
+    # Run tab needs no type changes. Corrupt files are skipped by the scan.
+    from backend.ops.custom import custom_benchmark_names
+    for name, meta in custom_benchmark_names().items():
+        benchmarks.append({
+            "label": f"{name} — Custom, {meta['samples']} questions",
+            "name": name,
+            "category": meta.get("category") or "Custom",
+            "docker": False,
+            "docker_partial": False,
+            "runtime_generated": False,
+            "samples": meta["samples"],
+            "short": meta.get("description") or "User-authored benchmark",
+            "custom": True,
+        })
     return {"benchmarks": benchmarks}
+
+
+# --- Custom benchmarks (user-authored JSON definitions) ---------------------
+
+class CustomBenchmarkBody(BaseModel):
+    """Free-form document — validation lives in backend.ops.custom.validate_definition."""
+    model_config = {"extra": "allow"}
+    schema_version: int = 1
+    name: str = ""
+    slug: Optional[str] = None
+    description: str = ""
+    category: str = ""
+    samples: list = []
+
+
+def _custom_validation_http_error(e) -> HTTPException:
+    """Shape a ValidationError into a 400 that lists every problem found."""
+    return HTTPException(status_code=400, detail={"errors": e.errors})
+
+
+@router.get("/custom-benchmarks")
+@handle_api_errors
+def api_list_custom_benchmarks():
+    """List user-authored custom benchmarks (metadata only)."""
+    from backend.ops.custom import list_custom_benchmarks
+    return {"benchmarks": list_custom_benchmarks()}
+
+
+@router.post("/custom-benchmarks", status_code=201)
+@handle_api_errors
+def api_create_custom_benchmark(body: CustomBenchmarkBody):
+    """Create a custom benchmark definition. Invalid documents → 400 with an errors list."""
+    from backend.ops.custom import save_custom_benchmark, ValidationError
+    try:
+        doc = save_custom_benchmark(body.model_dump(exclude_none=True, exclude_unset=True))
+    except ValidationError as e:
+        raise _custom_validation_http_error(e)
+    return {"status": "created", "benchmark": doc}
+
+
+@router.post("/custom-benchmarks/validate")
+@handle_api_errors
+def api_validate_custom_benchmark(body: CustomBenchmarkBody):
+    """Validate a definition without writing anything."""
+    from backend.ops.custom import validate_definition
+    normalized, errors = validate_definition(body.model_dump(exclude_none=True, exclude_unset=True))
+    return {"ok": not errors, "errors": errors, "samples": len(normalized.get("samples") or [])}
+
+
+@router.get("/custom-benchmarks/{slug}")
+@handle_api_errors
+def api_get_custom_benchmark(slug: str):
+    """Full JSON document for one custom benchmark."""
+    from backend.ops.custom import get_custom_benchmark
+    doc = get_custom_benchmark(slug)
+    if doc is None:
+        raise HTTPException(status_code=404, detail=f"Unknown custom benchmark '{slug}'.")
+    return doc
+
+
+@router.put("/custom-benchmarks/{slug}")
+@handle_api_errors
+def api_update_custom_benchmark(slug: str, body: CustomBenchmarkBody):
+    """Update one custom benchmark. The URL slug wins over any slug in the body."""
+    from backend.ops.custom import get_custom_benchmark, save_custom_benchmark, ValidationError
+    if get_custom_benchmark(slug) is None:
+        raise HTTPException(status_code=404, detail=f"Unknown custom benchmark '{slug}'.")
+    doc_in = body.model_dump(exclude_none=True, exclude_unset=True)
+    doc_in["slug"] = slug
+    try:
+        doc = save_custom_benchmark(doc_in)
+    except ValidationError as e:
+        raise _custom_validation_http_error(e)
+    return {"status": "updated", "benchmark": doc}
+
+
+@router.delete("/custom-benchmarks/{slug}")
+@handle_api_errors
+def api_delete_custom_benchmark(slug: str):
+    """Delete a custom benchmark definition (run history is untouched)."""
+    from backend.ops.custom import delete_custom_benchmark
+    if not delete_custom_benchmark(slug):
+        raise HTTPException(status_code=404, detail=f"Unknown custom benchmark '{slug}'.")
+    return {"status": "deleted"}
 
 
 @router.post("/docker/build")
@@ -869,6 +1052,30 @@ def api_delete_webhook(hook_id: str):
 
 
 
+class LanEnabledBody(BaseModel):
+    enabled: bool = True
+
+
+@router.get("/lan")
+def api_get_lan(request: Request):
+    """LAN access switch state (loopback only — the owner manages it)."""
+    from backend import auth as lan_auth
+    if not lan_auth.is_loopback_request(request):
+        raise HTTPException(status_code=403, detail="Manage LAN access from the server machine itself.")
+    return {"enabled": lan_auth.lan_enabled(), "password_set": lan_auth.password_is_set()}
+
+
+@router.post("/lan")
+def api_set_lan(request: Request, body: LanEnabledBody):
+    """Flip the LAN access switch. Off refuses ALL non-loopback requests,
+    even with a valid Bearer token — no restart needed. Loopback only."""
+    from backend import auth as lan_auth
+    if not lan_auth.is_loopback_request(request):
+        raise HTTPException(status_code=403, detail="Manage LAN access from the server machine itself.")
+    lan_auth.set_lan_enabled(body.enabled)
+    return {"status": "saved", "enabled": lan_auth.lan_enabled()}
+
+
 class LanPasswordBody(BaseModel):
     password: str = ""
 
@@ -883,6 +1090,7 @@ def api_auth_status(request: Request):
         "lan_required": not loopback,
         "password_set": lan_auth.password_is_set(),
         "authenticated": authed,
+        "lan_enabled": lan_auth.lan_enabled(),
     }
 
 
@@ -901,12 +1109,26 @@ async def api_auth_setup(request: Request, body: LanPasswordBody):
 
 
 @router.post("/auth/login")
-async def api_auth_login(body: LanPasswordBody):
-    """Verify the LAN password and issue a Bearer token."""
+async def api_auth_login(request: Request, body: LanPasswordBody):
+    """Verify the LAN password and issue a Bearer token.
+
+    Per-client-IP brute-force limiter: 5 consecutive failures lock the IP out
+    for 60 s; each subsequent failure doubles the lock (cap 15 min). Locked-out
+    attempts are refused with 429 before the PBKDF2 check runs.
+    """
     from backend import auth as lan_auth
+    ip = lan_auth._client_ip(request)
+    remaining = lan_auth.login_lock_remaining(ip)
+    if remaining > 0:
+        # Counts as a failure, so repeated hits extend the lockout.
+        lan_auth.record_login_failure(ip)
+        raise HTTPException(status_code=429,
+                            detail=f"Too many failed logins — try again in {int(remaining)}s.")
     if not lan_auth.password_is_set():
         raise HTTPException(status_code=409, detail="No LAN password set yet — ask the server owner to set one.")
     if not lan_auth.verify_password(body.password or ""):
+        lan_auth.record_login_failure(ip)
         raise HTTPException(status_code=401, detail="Wrong password.")
+    lan_auth.record_login_success(ip)
     token, _ = lan_auth.issue_token()
     return {"token": token}

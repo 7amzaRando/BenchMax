@@ -19,6 +19,49 @@ ENABLE_DIAG = False
 ROOT = Path(__file__).parent.parent
 _admin_token = _secrets.token_hex(16)
 
+
+def _host_hostname(host: str) -> str:
+    """Extract the bare hostname from a Host header value.
+
+    Handles "name[:port]", bracketed "[v6][:port]" and bare IPv6 literals
+    ("::1"). Returns "" for blank input (HTTP/1.0 empty Host, which is allowed).
+    """
+    host = host.strip()
+    if not host:
+        return ""
+    if host.startswith("["):
+        end = host.find("]")
+        return host[1:end].lower() if end != -1 else host[1:].lower()
+    if host.count(":") > 1:
+        # Bare IPv6 literal with no brackets — the whole value is the address.
+        return host.lower()
+    return host.split(":", 1)[0].lower()
+
+
+def _build_allowed_hosts() -> set:
+    """Loopback names plus the hostname of BENCHMAX_HOST (the --host bind
+    address), read once at import. BENCHMAX_HOST is usually 127.0.0.1 or
+    0.0.0.0 (both stay "loopback only" in effect); when it names a specific
+    interface address/name, requests addressed to that name are also allowed.
+    """
+    allowed = {"localhost", "127.0.0.1", "::1"}
+    raw = (os.environ.get("BENCHMAX_HOST") or "").strip()
+    if raw:
+        try:
+            from urllib.parse import urlparse
+            parsed = urlparse(raw if "://" in raw else f"//{raw}")
+            name = (parsed.hostname or "").lower()
+        except Exception:
+            name = ""
+        if not name:
+            name = _host_hostname(raw)
+        if name:
+            allowed.add(name)
+    return allowed
+
+
+_ALLOWED_HOSTS = _build_allowed_hosts()
+
 # In PyInstaller .exe builds, assets live next to the exe or in sys._MEIPASS
 _meipass = getattr(sys, '_MEIPASS', None)
 if _meipass and (Path(_meipass) / "frontend" / "dist").exists():
@@ -74,6 +117,19 @@ class _LanAuthMiddleware(BaseHTTPMiddleware):
 
     async def dispatch(self, request, call_next):
         from backend import auth as lan_auth
+        # Host-header allowlist (DNS-rebinding defense): loopback names only,
+        # plus the hostname of BENCHMAX_HOST when the server is bound to a
+        # specific non-loopback name. An empty Host (HTTP/1.0) is allowed.
+        host_header = request.headers.get("host")
+        if host_header is not None and host_header.strip():
+            hostname = _host_hostname(host_header)
+            if hostname not in _ALLOWED_HOSTS:
+                return _JSONResponse(
+                    {"detail": f"Host '{hostname}' is not allowed. "
+                               "This server only answers to localhost, 127.0.0.1, ::1"
+                               + (" or the BENCHMAX_HOST name." if len(_ALLOWED_HOSTS) > 3 else ".")},
+                    status_code=403,
+                )
         path = request.url.path
         if path.startswith(self._OPEN_PREFIXES):
             return await call_next(request)
@@ -83,7 +139,12 @@ class _LanAuthMiddleware(BaseHTTPMiddleware):
         if not path.startswith(("/api/", "/mcp")):
             return await call_next(request)
         if not lan_auth.lan_request_allowed(request):
-            return _JSONResponse({"detail": "LAN login required."}, status_code=401)
+            detail = (
+                "LAN login required."
+                if lan_auth.lan_enabled()
+                else "LAN access is turned off on this server."
+            )
+            return _JSONResponse({"detail": detail}, status_code=401)
         return await call_next(request)
 
 
@@ -102,18 +163,66 @@ if os.environ.get("BENCHMAX_WORKERS", "") not in ("", "1"):
         os.environ.get("BENCHMAX_WORKERS"),
     )
 
+def _is_retry_pass_run(run) -> bool:
+    """True when the run was interrupted mid-retry-in-place pass."""
+    import json as _json
+    try:
+        params = _json.loads(run.parameters or "{}")
+    except Exception:
+        return False
+    return bool(params.get("retry_in_place")) and bool(params.get("retry_task_ids"))
+
+
+def _sweep_stale_runs(db) -> tuple[int, int, int]:
+    """Startup sweep for rows orphaned by a hard stop (crash / power loss /
+    `os._exit`). Returns (stale_running_marked, stale_retry_marked,
+    stale_pending_marked). Retry-in-place passes are resumable merges, so they
+    become PAUSED (visible + resumable) instead of FAILED."""
+    from backend.database import Run
+    stale = db.query(Run).filter(Run.status == "RUNNING").all()
+    retry = pending = 0
+    for r in stale:
+        if _is_retry_pass_run(r):
+            logger.warning(
+                "Marking stale retry-in-place run #%s (%s) as PAUSED (interrupted mid-retry pass, server restart)",
+                r.id, r.benchmark_name,
+            )
+            r.status = "PAUSED"
+            marker = "interrupted mid-retry pass — resume to continue"
+            existing = (r.notes or "").strip()
+            r.notes = f"{existing} | {marker}" if existing else marker
+            retry += 1
+        else:
+            logger.warning(f"Marking stale running run #{r.id} ({r.benchmark_name}) as FAILED (server restart)")
+            r.status = "FAILED"
+    # Queued-at-restart PENDING runs (never started) would otherwise be
+    # invisible zombies: History hides PENDING and the resume queue is
+    # in-memory, so flip them to PAUSED (visible + resumable).
+    pending_runs = db.query(Run).filter(Run.status == "PENDING").all()
+    for r in pending_runs:
+        logger.warning(f"Marking stale pending run #{r.id} ({r.benchmark_name}) as PAUSED (server restart)")
+        r.status = "PAUSED"
+        pending += 1
+    return len(stale) - retry, retry, pending
+
+
 try:
     logger.info("Initializing BenchMax SQLite database...")
     init_db()
-    from backend.database import Run
     with get_db() as db:
-        stale = db.query(Run).filter(Run.status == "RUNNING").all()
-        for r in stale:
-            logger.warning(f"Marking stale running run #{r.id} ({r.benchmark_name}) as FAILED (server restart)")
-            r.status = "FAILED"
+        n_stale, n_retry, n_pending = _sweep_stale_runs(db)
         db.commit()
-        if stale:
-            logger.info(f"Marked {len(stale)} stale run(s) as FAILED")
+        if n_stale:
+            logger.info(f"Marked {n_stale} stale run(s) as FAILED")
+        if n_retry:
+            logger.info(f"Marked {n_retry} stale retry run(s) as PAUSED")
+        if n_pending:
+            logger.info(f"Marked {n_pending} stale pending run(s) as PAUSED")
+    try:
+        from backend.ops.exports import prune_old_exports
+        prune_old_exports()
+    except Exception as e:
+        logger.warning(f"Export prune failed (non-fatal): {e}")
     logger.info("Database initialized successfully. Admin shutdown token set (shown in startup output only).")
 except Exception as e:
     logger.error(f"Critical error initializing database: {e}")
@@ -134,18 +243,35 @@ class _ShutdownBody(BaseModel):
 @app.post("/api/shutdown")
 async def shutdown(request: Request, body: _ShutdownBody | None = None):
     """Shut down the server. The token travels in the JSON body (never the
-    URL, so it stays out of logs). Empty token is accepted from localhost
-    only; LAN callers already passed the Bearer gate above, and a wrong
-    non-empty token is always rejected."""
-    token = ""
-    if body is not None:
-        token = body.token or ""
-    if not token:
-        # Back-compat: older CLI/frontend versions send ?token= in the URL.
-        token = request.query_params.get("token", "")
-    if token and token != _admin_token:
-        from fastapi.responses import JSONResponse
-        return JSONResponse({"error": "Unauthorized"}, status_code=401)
+    URL, so it stays out of logs). An empty token is accepted from loopback
+    clients only (never from the network, and never from a cross-origin
+    browser page); any non-empty token must be the admin token."""
+    from fastapi.responses import JSONResponse
+    from urllib.parse import urlparse
+    from backend import auth as lan_auth
+
+    token = body.token if body is not None else ""
+    token = token or ""
+
+    if token:
+        import hmac as _hmac
+        if not _hmac.compare_digest(token.encode(), _admin_token.encode()):
+            return JSONResponse({"error": "Unauthorized"}, status_code=401)
+    else:
+        # Empty token: loopback only.
+        if not lan_auth.is_loopback_request(request):
+            return JSONResponse({"error": "Admin token required from LAN clients."}, status_code=401)
+        # Defense in depth against cross-origin browser pages killing the app:
+        # browsers always attach Sec-Fetch-Site on fetch(), and POSTs carry an
+        # Origin header. Reject anything not same-origin / not from localhost.
+        fetch_site = request.headers.get("sec-fetch-site", "").strip().lower()
+        if fetch_site and fetch_site not in ("same-origin", "none"):
+            return JSONResponse({"error": "Cross-site shutdown requests are not allowed."}, status_code=403)
+        origin = request.headers.get("origin", "").strip().lower()
+        if origin:
+            host = urlparse(origin).hostname or ""
+            if host not in ("localhost", "127.0.0.1", "::1"):
+                return JSONResponse({"error": "Cross-origin shutdown requests are not allowed."}, status_code=403)
     def _die():
         import sys
         import time
@@ -227,7 +353,9 @@ if FRONTEND_DIST.exists():
     async def serve_index():
         index_path = FRONTEND_DIST / "index.html"
         if index_path.exists():
-            return FileResponse(str(index_path))
+            # HTML must always revalidate — it references hashed assets, and a
+            # stale copy points at deleted chunks (was: 'This tab crashed').
+            return FileResponse(str(index_path), headers={"Cache-Control": "no-cache"})
         return {"error": "Frontend not built"}
 
     @app.get("/assets/{file_path:path}", include_in_schema=False)
@@ -235,7 +363,8 @@ if FRONTEND_DIST.exists():
         candidate = (FRONTEND_DIST / "assets" / file_path).resolve()
         dist_root = FRONTEND_DIST.resolve()
         if candidate.is_relative_to(dist_root) and candidate.exists() and candidate.is_file():
-            return FileResponse(str(candidate))
+            # Vite fingerprints asset filenames — safe to cache forever.
+            return FileResponse(str(candidate), headers={"Cache-Control": "public, max-age=31536000, immutable"})
         return {"error": "Asset not found"}
 
     # SPA fallback: only for non-API paths
@@ -249,10 +378,10 @@ if FRONTEND_DIST.exists():
         candidate = (FRONTEND_DIST / full_path).resolve()
         dist_root = FRONTEND_DIST.resolve()
         if candidate.is_relative_to(dist_root) and candidate.exists() and candidate.is_file():
-            return FileResponse(str(candidate))
+            return FileResponse(str(candidate), headers={"Cache-Control": "no-cache"})
         index_path = FRONTEND_DIST / "index.html"
         if index_path.exists():
-            return FileResponse(str(index_path))
+            return FileResponse(str(index_path), headers={"Cache-Control": "no-cache"})
         return {"error": "Frontend not built"}
 else:
     logger.warning(f"Frontend dist not found at {FRONTEND_DIST}. Run: cd frontend && npm run build")

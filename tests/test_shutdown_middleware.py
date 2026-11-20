@@ -2,7 +2,9 @@
 
 Pins actual production behavior (no prod changes):
 - POST /api/shutdown with a wrong token -> 401; empty token from
-  loopback (test client) is accepted -> 200; ?token= query back-compat works.
+  loopback (test client) is accepted -> 200.
+- The shutdown ?token= query-param fallback was REMOVED (AUDIT-2026-11-19):
+  query tokens are ignored entirely; the JSON body carries the token.
 - The shutdown kill thread is stubbed so tests never call os._exit.
 - LAN middleware: gated routes 401 when the gate denies; /api/health and
   /api/auth/* stay open.
@@ -17,7 +19,7 @@ from backend.main import app
 @pytest.fixture
 async def client():
     transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test") as c:
+    async with AsyncClient(transport=transport, base_url="http://127.0.0.1") as c:
         yield c
 
 
@@ -65,12 +67,14 @@ class TestShutdownEndpoint:
         assert len(_NoopThread.instances) == 1
 
     @pytest.mark.asyncio
-    async def test_query_param_backcompat(self, client, no_shutdown):
+    async def test_query_token_ignored(self, client, no_shutdown):
+        # The ?token= query-param fallback was removed: the token may only
+        # travel in the JSON body. On loopback an empty JSON body is already
+        # trusted, so ?token=nope still shuts down (query bytes are not
+        # consulted at all).
         with patch("backend.main._admin_token", "secret123"):
-            ok = await client.post("/api/shutdown?token=secret123", json={})
-            bad = await client.post("/api/shutdown?token=nope", json={})
-        assert ok.status_code == 200
-        assert bad.status_code == 401
+            resp = await client.post("/api/shutdown?token=nope", json={})
+        assert resp.status_code == 200
 
 
 class TestLanMiddleware:
@@ -99,9 +103,12 @@ class TestLanMiddleware:
         resp = await client.get("/api/benchmarks")
         assert resp.status_code == 200
 
-    def test_lan_gate_matrix(self):
+    def test_lan_gate_matrix(self, tmp_path, monkeypatch):
         from backend import auth as lan_auth
 
+        # Isolate the owner's real LAN flag (records/.lan_enabled) — a missing
+        # flag means "enabled", so the tmp path restores the default behavior.
+        monkeypatch.setattr(lan_auth, "LAN_FLAG_FILE", tmp_path / ".lan_enabled")
         lan_auth._active_tokens.clear()
 
         class _FakeClient:

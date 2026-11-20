@@ -3,6 +3,8 @@
 import logging
 import asyncio
 
+from backend.lm_studio.client import _clamp_stream_opts
+
 
 
 
@@ -17,7 +19,6 @@ BENCHMARK_CLASSES = {
     "BigCodeBench-Hard": ("backend.benchmarks.bigcodebench", "BigCodeBenchBenchmark"),
     "BFCL": ("backend.benchmarks.bfcl", "BFCLBenchmark"),
     "UncensorBench": ("backend.benchmarks.uncensor", "UncensorBenchBenchmark"),
-    "LongBench-v2": ("backend.benchmarks.longbench_v2", "LongBenchV2Benchmark"),
     "Aider Polyglot": ("backend.benchmarks.aider_polyglot", "AiderPolyglotBenchmark"),
     "MMMU-Pro": ("backend.benchmarks.mmmu_pro", "MMMUProBenchmark"),
     "LiveBench": ("backend.benchmarks.livebench", "LiveBenchBenchmark"),
@@ -39,10 +40,17 @@ BENCHMARK_CLASSES = {
     "GAIA": ("backend.benchmarks.gaia", "GAIABenchmark"),
     "Tau3-Airline": ("backend.benchmarks.taubench_airline", "Tau3AirlineBenchmark"),
     "BenchMax ToolCall": ("backend.benchmarks.toolcall", "BenchMaxToolCallBenchmark"),
+    "ZebraLogic": ("backend.benchmarks.zebralogic", "ZebraLogicBenchmark"),
+    "IfBench": ("backend.benchmarks.ifbench", "IFBenchBenchmark"),
+    "CRUXEval": ("backend.benchmarks.cruxeval", "CRUXEvalBenchmark"),
+    "XSTest": ("backend.benchmarks.xstest", "XSTestBenchmark"),
+    "RULER": ("backend.benchmarks.ruler", "RULERBenchmark"),
+    "SciCode": ("backend.benchmarks.scicode", "SciCodeBenchmark"),
 }
 
 
-def _build_run_params(api_url, max_tokens, sys_prompt, temp, quick_test, disable_rep_detection, context_length=None):
+def _build_run_params(api_url, max_tokens, sys_prompt, temp, quick_test, disable_rep_detection, context_length=None,
+                      stream_timeout=None, stream_retries=None):
     """Build the standard params dict stored in Run.parameters."""
     params = {"api_url": api_url, "max_completion_tokens": max_tokens, "system_prompt": sys_prompt}
     if temp is not None:
@@ -51,6 +59,9 @@ def _build_run_params(api_url, max_tokens, sys_prompt, temp, quick_test, disable
     params["disable_repetition_detection"] = disable_rep_detection
     if context_length is not None:
         params["context_length"] = context_length
+    timeout, retries = _clamp_stream_opts(stream_timeout, stream_retries)
+    params["stream_timeout"] = timeout
+    params["stream_retries"] = retries
     return params
 
 
@@ -67,16 +78,42 @@ def _run_async(coro):
         return loop.run_until_complete(coro)
     finally:
         try:
+            # Finalize any generators a coroutine left suspended (e.g. early
+            # breaks out of HTTP stream bodies) before the loop freezes —
+            # otherwise Python schedules GC-time athrow tasks that can't
+            # complete on a closed loop ("Task was destroyed but it is pending").
+            loop.run_until_complete(loop.shutdown_asyncgens())
+        except Exception:
+            pass
+        try:
             loop.close()
         except RuntimeError:
             pass
+
+
+def benchmark_exists(name: str) -> bool:
+    """True for built-in classes and resolvable user-authored custom benchmarks."""
+    if name in BENCHMARK_CLASSES:
+        return True
+    try:
+        from backend.ops.custom import slug_for_name
+        return bool(slug_for_name(name))
+    except Exception:
+        return False
 
 
 def _instantiate_benchmark(benchmark_name: str, db, client, quick_test=False, hard=False):
     import inspect as _inspect
     entry = BENCHMARK_CLASSES.get(benchmark_name)
     if not entry:
-        raise ValueError(f"Unknown benchmark: {benchmark_name}")
+        # Custom-benchmark fallback: user-authored definitions map by display
+        # name → slug (2s-cached directory scan). Built-ins always win.
+        from backend.ops.custom import slug_for_name
+        slug = slug_for_name(benchmark_name)
+        if not slug:
+            raise ValueError(f"Unknown benchmark: {benchmark_name}")
+        from backend.benchmarks.custom import CustomBenchmark
+        return CustomBenchmark(db, client, quick_test=quick_test, slug=slug)
     mod_path, cls_name = entry
     mod = __import__(mod_path, fromlist=[cls_name])
     cls = getattr(mod, cls_name)

@@ -56,7 +56,9 @@ class TestStartBatch:
             runs = db.query(Run).filter(Run.batch_id == bid).all()
             assert len(runs) == 2
             assert {r.benchmark_name for r in runs} == {"MMLU-Pro", "TruthfulQA"}
-            assert all(r.status == "PENDING" for r in runs)
+            by_bench = {r.benchmark_name: r.status for r in runs}
+            assert by_bench["MMLU-Pro"] == "RUNNING"  # drain started it
+            assert by_bench["TruthfulQA"] == "PENDING"  # chains after the first finishes
 
 
 class TestModelQueue:

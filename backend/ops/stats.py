@@ -2,11 +2,14 @@
 
 import json
 import logging
+import statistics
+import threading
 import time
+from typing import Optional
 
 import pandas as pd
-from sqlalchemy import func as sa_func, cast as sa_cast, case as sa_case, Integer as sa_Integer, Float as sa_Float
-from sqlalchemy.orm import joinedload
+from sqlalchemy import func as sa_func, cast as sa_cast, case as sa_case, Integer as sa_Integer, Float as sa_Float, or_ as sa_or, not_ as sa_not
+from sqlalchemy.orm import joinedload, load_only as sa_load_only
 
 from backend.database import Run, Result, get_db
 from backend.telemetry.monitor import get_system_metrics
@@ -24,6 +27,96 @@ from backend.ops.bench import _instantiate_benchmark
 
 logger = logging.getLogger(__name__)
 
+_UNSET = object()
+
+
+def _rv(row, key, default=None):
+    """Dual-mode field access: typed view dicts (``_result_views``) or ORM rows."""
+    if isinstance(row, dict):
+        return row.get(key, default)
+    return getattr(row, key, default)
+
+
+def _parsed_scoring_details(result):
+    """Parse ``scoring_details`` exactly once per Result row (cached on the row).
+
+    The run-details path used to re-parse the same JSON 3-6 times per row
+    (backfill probe, stats pass, two histograms, category chart, table
+    assembly). The parsed dict is cached on the ORM instance itself; typed
+    view rows carry the parsed value inline instead.
+    """
+    cached = getattr(result, "_parsed_scoring_details", _UNSET)
+    # Exotic objects (e.g. MagicMock) auto-create any attribute — only a
+    # dict or None is a valid cached parse; anything else means "not cached".
+    if cached is None or isinstance(cached, dict):
+        return cached
+    raw = getattr(result, "scoring_details", None)
+    sd = None
+    if raw:
+        if isinstance(raw, dict):
+            sd = raw
+        else:
+            try:
+                sd = json.loads(raw)
+                if not isinstance(sd, dict):
+                    sd = None
+            except Exception:
+                logger.debug("Malformed scoring_details for result %s", getattr(result, "id", "?"))
+                sd = None
+    try:
+        result._parsed_scoring_details = sd
+    except AttributeError:
+        # Not a taggable object (shouldn't happen for ORM rows) — cache is
+        # best-effort; correctness never depends on it.
+        pass
+    return sd
+
+
+def _scoring_details_of(row):
+    """Parsed scoring_details dict for a row (ORM or typed view); None if absent/bad."""
+    if isinstance(row, dict):
+        sd = row.get("scoring_details")
+        return sd if isinstance(sd, dict) else None
+    return _parsed_scoring_details(row)
+
+
+def _result_views(results) -> list[dict]:
+    """Typed per-row view built once per load — ``scoring_details`` parsed once.
+
+    Feeds the stats/histogram/chart/table builders in the run-details path so
+    no builder re-parses JSON. Dict rows are accepted everywhere a Result row
+    was (see ``_rv``), so the builders stay callable with plain ORM lists too.
+    """
+    views = []
+    for r in results:
+        sd = _scoring_details_of(r)
+        skipped = False
+        category = None
+        if isinstance(sd, dict):
+            skipped = bool(sd.get("skipped"))
+            cat = sd.get("category")
+            if cat and cat != "unknown":
+                category = str(cat)
+        views.append({
+            "id": _rv(r, "id"),
+            "run_id": _rv(r, "run_id"),
+            "task_id": _rv(r, "task_id"),
+            "correct": bool(_rv(r, "correct")),
+            "error_message": _rv(r, "error_message"),
+            "tps": _rv(r, "tps"),
+            "ttft": _rv(r, "ttft"),
+            "thinking_tokens": _rv(r, "thinking_tokens") or 0,
+            "response_tokens": _rv(r, "response_tokens") or 0,
+            "prompt_tokens": _rv(r, "prompt_tokens") or 0,
+            "scoring_details": sd,
+            "skipped": skipped,
+            "category": category,
+            # NOTE: the category chart reads raw sd (not this pre-filtered
+            # "category") so its "unknown"-category output stays byte-identical
+            # to the pre-refactor path.
+        })
+    return views
+
 
 def _update_telemetry_history() -> tuple[dict, float, float]:
     """Append a smoothed telemetry sample to the history ring buffer.
@@ -36,8 +129,8 @@ def _update_telemetry_history() -> tuple[dict, float, float]:
     raw_cpu = metrics.get("cpu_percent", 0.0)
     raw_gpu = metrics.get("gpu_load", 0.0)
     # Single lock acquisition (threading.Lock is NOT re-entrant): the ring
-    # cap is done inline rather than via append_telemetry(), which takes
-    # the same lock and would deadlock here.
+    # cap is done inline rather than via a helper taking this same lock,
+    # which would deadlock here.
     with _telemetry_lock:
         prev_cpu = _state._ema_state["cpu"]
         prev_gpu = _state._ema_state["gpu"]
@@ -62,29 +155,21 @@ def _update_telemetry_history() -> tuple[dict, float, float]:
 
 def _add_scoring_columns(row: dict, result) -> dict:
     row = dict(row)
-    if result.scoring_details:
-        try:
-            extra = json.loads(result.scoring_details)
-            if isinstance(extra, dict):
-                for k, v in extra.items():
-                    if k not in row:
-                        row[k] = v
-        except (json.JSONDecodeError, TypeError):
-            logger.debug("Failed to parse scoring_details for result %s", getattr(result, 'id', '?'))
+    extra = _scoring_details_of(result)
+    if isinstance(extra, dict):
+        for k, v in extra.items():
+            if k not in row:
+                row[k] = v
     return row
 
 
 def _stored_result_category(result) -> str | None:
     """Category recorded in a result's scoring_details (None if absent)."""
-    if result.scoring_details:
-        try:
-            extra = json.loads(result.scoring_details)
-            if isinstance(extra, dict):
-                cat = extra.get("category")
-                if cat and cat != "unknown":
-                    return str(cat)
-        except (json.JSONDecodeError, TypeError):
-            pass
+    extra = _scoring_details_of(result)
+    if isinstance(extra, dict):
+        cat = extra.get("category")
+        if cat and cat != "unknown":
+            return str(cat)
     return None
 
 
@@ -105,7 +190,7 @@ def _sample_category_for_benchmark(sample: dict, benchmark_name: str) -> str | N
 
 
 def _backfill_category_map(benchmark_name: str, db, task_ids: list[str]) -> dict[str, str]:
-    """Map task_id → category from the dataset for results that predate
+    """Map task_id â†’ category from the dataset for results that predate
     per-question category tracking (e.g. old LiveCodeBench/Aider runs whose
     scoring_details lack 'category'). Returns {} on any failure (dataset
     removed, redesigned, or genuinely single-category like HumanEval)."""
@@ -136,32 +221,122 @@ def _compute_run_stats_sql(db, run_id: int) -> dict:
         "tps_vals": [], "ttft_vals": [], "prompt_tps_vals": [],
         "total_tk": 0, "think_tk": 0, "resp_tk": 0,
         "avg_tps": 0.0, "avg_ttft": 0.0, "avg_prompt_tps": 0.0,
-        "avg_tokens": 0, "accuracy": 0.0, "correct": 0, "total": 0,
+        "avg_tokens": 0, "median_tokens": 0.0, "accuracy": 0.0, "correct": 0, "total": 0, "skipped": 0,
     })
+
+
+def _is_skipped_sql():
+    """Rows skipped because Docker was unavailable (CRUXEval/LiveBench code slices).
+
+    Scoring details are JSON text without a guaranteed key order, so match the
+    compact and pretty separators both. NULL details normalise to "" so the
+    expression is never NULL (NULL would falsenot everything else).
+    Excluded from correctness and token totals — they are not graded samples at all.
+    """
+    sd = sa_func.coalesce(Result.scoring_details, "")
+    return sa_or(sd.like('%"skipped": true%'),
+                 sd.like('%"skipped":true%'))
+
+
+def _is_skipped_row(r) -> bool:
+    if isinstance(r, dict):
+        return bool(r.get("skipped"))
+    details = _parsed_scoring_details(r)
+    return bool(details.get("skipped")) if isinstance(details, dict) else False
+
+
+# Short-TTL memo for _compute_batch_stats_sql. poll() is called every ~3s
+# (and History/leaderboard reads more often than a run's results change);
+# each call otherwise re-runs the full aggregate incl. the SQLite
+# window-function median.
+#
+# Correctness: the memo can NEVER serve rows from a logically different
+# state, so the key is (sorted run-id set, results fingerprint): COUNT(*),
+# MAX(id) and MAX(created_at) over the candidate rows — one indexed
+# aggregate. MAX(created_at) is microsecond-precision in SQLite, so wiped
+# and re-seeded rows with identical rowids (the test suite reuses
+# sequences constantly) still produce distinct keys. The fingerprint busts
+# the cache exactly when new results land; unchanged id sets share one
+# computation for the 3s TTL window. Single-process only (like all ops
+# state); bounded to 128 keys; nested dicts are treated as read-only and
+# shallow-copied at the boundary.
+_BATCH_STATS_MEMO_TTL = 3.0
+_BATCH_STATS_MEMO_MAX = 128
+_batch_stats_memo: dict[tuple, tuple[float, dict]] = {}
+_batch_stats_memo_lock = threading.Lock()
 
 
 def _compute_batch_stats_sql(db, run_ids: list[int]) -> dict[int, dict]:
     """Compute aggregate stats for multiple runs in a single SQL query (avoids N+1)."""
     if not run_ids:
         return {}
+    ids_sorted = tuple(sorted(set(run_ids)))
+    fp_row = db.query(
+        sa_func.count(Result.id),
+        sa_func.coalesce(sa_func.max(Result.id), 0),
+        sa_func.max(Result.created_at),
+    ).filter(Result.run_id.in_(ids_sorted)).first()
+    fp_ts = fp_row[2].isoformat() if fp_row and fp_row[2] else ""
+    key = (ids_sorted, int(fp_row[0] or 0), int(fp_row[1] or 0), fp_ts)
+    with _batch_stats_memo_lock:
+        hit = _batch_stats_memo.get(key)
+        if hit and (time.monotonic() - hit[0]) < _BATCH_STATS_MEMO_TTL:
+            return dict(hit[1])  # shallow copy; nested dicts shared read-only
+    skipped = _is_skipped_sql()
+    not_skipped = sa_not(sa_or(skipped,
+                               Result.task_id.in_(["personal_bms_score",
+                                                   "lite_bms_score",
+                                                   "tectonic_bms_score"])))
     rows = db.query(
         Result.run_id,
         sa_func.count(Result.id).label("total"),
-        sa_func.sum(sa_cast(Result.correct, sa_Integer)).label("correct"),
-        sa_func.avg(sa_case((Result.tps > 0, Result.tps), else_=None)).label("avg_tps"),
-        sa_func.avg(sa_case((Result.ttft > 0, Result.ttft), else_=None)).label("avg_ttft"),
+        sa_func.sum(sa_case((not_skipped, 1), else_=0)).label("gradable"),
+        sa_func.sum(sa_case((not_skipped, sa_cast(Result.correct, sa_Integer)), else_=0)).label("correct"),
+        sa_func.avg(sa_case((not_skipped & (Result.tps > 0), Result.tps), else_=None)).label("avg_tps"),
+        sa_func.avg(sa_case((not_skipped & (Result.ttft > 0), Result.ttft), else_=None)).label("avg_ttft"),
         sa_func.avg(sa_case(
-            (Result.ttft > 0, sa_cast(Result.prompt_tokens, sa_Float) / Result.ttft),
+            (not_skipped & (Result.ttft > 0), sa_cast(Result.prompt_tokens, sa_Float) / Result.ttft),
             else_=None
         )).label("avg_prompt_tps"),
-        sa_func.sum(sa_func.coalesce(Result.thinking_tokens, 0) + sa_func.coalesce(Result.response_tokens, 0)).label("total_tk"),
-        sa_func.sum(sa_func.coalesce(Result.thinking_tokens, 0)).label("think_tk"),
-        sa_func.sum(sa_func.coalesce(Result.response_tokens, 0)).label("resp_tk"),
+        sa_func.sum(sa_case((not_skipped,
+                             sa_func.coalesce(Result.thinking_tokens, 0) + sa_func.coalesce(Result.response_tokens, 0)),
+                            else_=0)).label("total_tk"),
+        sa_func.sum(sa_case((not_skipped, sa_func.coalesce(Result.thinking_tokens, 0)), else_=0)).label("think_tk"),
+        sa_func.sum(sa_case((not_skipped, sa_func.coalesce(Result.response_tokens, 0)), else_=0)).label("resp_tk"),
     ).filter(Result.run_id.in_(run_ids)).group_by(Result.run_id).all()
+    # Median per-sample tokens via a window query (SQLite has no median
+    # aggregate): returns the one (odd count) or two (even count) middle
+    # rows per run instead of loading every sample's tokens into Python.
+    token_vals = sa_func.coalesce(Result.thinking_tokens, 0) + sa_func.coalesce(Result.response_tokens, 0)
+    sub = (
+        db.query(
+            Result.run_id.label("run_id"),
+            token_vals.label("tk"),
+        )
+        .filter(Result.run_id.in_(run_ids), not_skipped)
+        .subquery()
+    )
+    rn = sa_func.row_number().over(partition_by=sub.c.run_id, order_by=sub.c.tk).label("rn")
+    cnt = sa_func.count().over(partition_by=sub.c.run_id).label("cnt")
+    ranked = db.query(sub.c.run_id, sub.c.tk, rn, cnt).subquery()
+    # SQLAlchemy compiles `<int> / 2` as true (float) division on some
+    # backends, so cast back to INTEGER to get floor semantics: for odd counts
+    # both bounds collapse onto the single middle row; for even counts they
+    # select the two middle rows (averaged in Python below).
+    mid_lo = sa_cast((ranked.c.cnt + 1) / 2, sa_Integer)
+    mid_hi = sa_cast(ranked.c.cnt / 2 + 1, sa_Integer)
+    mid_rows: dict[int, list[int]] = {}
+    for rid, tk in db.query(ranked.c.run_id, ranked.c.tk).filter(
+        ranked.c.rn >= mid_lo, ranked.c.rn <= mid_hi
+    ).all():
+        mid_rows.setdefault(rid, []).append(int(tk))
+    median_tk = {rid: statistics.fmean(vals) for rid, vals in mid_rows.items()}
     result = {}
     for row in rows:
-        total = row.total or 0
-        correct = row.correct or 0
+        gradable = int(row.gradable or 0)
+        skipped_n = int((row.total or 0) - gradable)
+        total = gradable
+        correct = int(row.correct or 0)
         result[row.run_id] = {
             "tps_vals": [], "ttft_vals": [], "prompt_tps_vals": [],
             "total_tk": int(row.total_tk or 0), "think_tk": int(row.think_tk or 0), "resp_tk": int(row.resp_tk or 0),
@@ -169,8 +344,9 @@ def _compute_batch_stats_sql(db, run_ids: list[int]) -> dict[int, dict]:
             "avg_ttft": round(float(row.avg_ttft), 1) if row.avg_ttft else 0.0,
             "avg_prompt_tps": round(float(row.avg_prompt_tps), 1) if row.avg_prompt_tps else 0.0,
             "avg_tokens": round(int(row.total_tk or 0) / total, 1) if total else 0,
+            "median_tokens": round(float(median_tk.get(row.run_id, 0.0)), 1),
             "accuracy": round(correct / total * 100, 1) if total else 0.0,
-            "correct": correct, "total": total,
+            "correct": correct, "total": total, "skipped": skipped_n,
         }
     # Fill in missing run_ids (no results yet) with empty stats
     for rid in run_ids:
@@ -179,9 +355,24 @@ def _compute_batch_stats_sql(db, run_ids: list[int]) -> dict[int, dict]:
                 "tps_vals": [], "ttft_vals": [], "prompt_tps_vals": [],
                 "total_tk": 0, "think_tk": 0, "resp_tk": 0,
                 "avg_tps": 0.0, "avg_ttft": 0.0, "avg_prompt_tps": 0.0,
-                "avg_tokens": 0, "accuracy": 0.0, "correct": 0, "total": 0,
+                "avg_tokens": 0, "median_tokens": 0.0, "accuracy": 0.0, "correct": 0, "total": 0, "skipped": 0,
             }
+    with _batch_stats_memo_lock:
+        if len(_batch_stats_memo) >= _BATCH_STATS_MEMO_MAX:
+            _batch_stats_memo.clear()
+        _batch_stats_memo[key] = (time.monotonic(), dict(result))
     return result
+
+
+def _format_eta(seconds: int) -> str:
+    """Compact ETA label for the Run tab (~45s, ~12m05s, ~1h07m)."""
+    if seconds < 60:
+        return f"~{seconds}s"
+    m, s = divmod(seconds, 60)
+    if m < 60:
+        return f"~{m}m{s:02d}s"
+    h, m = divmod(m, 60)
+    return f"~{h}h{m:02d}m"
 
 
 def _compute_run_progress(run, stats=None) -> dict:
@@ -189,11 +380,13 @@ def _compute_run_progress(run, stats=None) -> dict:
     current = run.current_index or 0
     # Prefer the in-memory per-sample counter (fresher than the batched DB
     # commit) so live progress moves every sample, not every 5/25.
+    live_start = None
     try:
         from backend.benchmarks.base import (
             get_live_progress,
             get_live_stats,
             live_stats_to_display,
+            get_live_start,
         )
         live = get_live_progress(run.id)
         if live is not None and live > current:
@@ -203,20 +396,43 @@ def _compute_run_progress(run, stats=None) -> dict:
         ls = get_live_stats(run.id)
         if ls is not None and ls.get("total", 0) > 0:
             stats = live_stats_to_display(ls)
+        live_start = get_live_start(run.id)
     except Exception:
         logger.debug("Live progress lookup failed for run %s", run.id, exc_info=True)
     if stats is None:
         results = run.results
         stats = _compute_result_stats(results) if results else None
+    # Single-run ETA: samples done since RUNNING flip / elapsed, scaled to
+    # the remaining samples. Only meaningful while RUNNING with at least one
+    # completed sample this session; PAUSED/PENDING/finished runs show none.
+    eta = ""
+    eta_seconds = None
+    if live_start and getattr(run, "status", None) == "RUNNING":
+        start_ts, start_index = live_start
+        elapsed = time.monotonic() - start_ts
+        done = current - start_index
+        remaining = total - current
+        if done >= 1 and elapsed > 0 and remaining > 0:
+            eta_seconds = int(remaining / (done / elapsed))
+            eta = _format_eta(eta_seconds)
     return {
         "prog_val": min(current / total, 1.0),
-        "status_md": f"**{run.benchmark_name}** — {run.status}  ({current}/{total})",
+        # Plain text: the React UI renders status_md as a text node. The old
+        # "**name**" markdown only ever rendered in the retired Gradio frontend.
+        "status_md": f"{run.benchmark_name} — {run.status}  ({current}/{total})",
         "active_task": run.benchmark_name,
+        # Structured fields so callers (the global run strip) never have to
+        # parse status_md to learn the state or the sample counts.
+        "status": run.status,
+        "current": current,
+        "total": total,
         "avg_tps": stats["avg_tps"] if stats else 0.0,
         "avg_ttft": stats["avg_ttft"] if stats else 0.0,
         "avg_prompt_tps": stats["avg_prompt_tps"] if stats else 0.0,
         "accuracy": f"{stats['accuracy']}%" if stats else "",
         "token_stats": _build_token_stats_str(stats) if stats else "",
+        "eta": eta,
+        "eta_seconds": eta_seconds,
     }
 
 
@@ -226,32 +442,56 @@ def _build_token_stats_str(stats: dict) -> str:
     return f"Think: {think_pct}% | Resp: {resp_pct}% | Total: {stats['total_tk']}"
 
 
+def _is_aggregate_row(r) -> bool:
+    """The BenchMax Personal/Lite/Tectonic BMS rollup pseudo-rows are not
+    graded samples — exclude them from correctness and token totals."""
+    try:
+        from backend.ops.lifecycle import RETRY_AGGREGATE_TASK_IDS
+        return bool(_rv(r, "task_id")) and _rv(r, "task_id") in RETRY_AGGREGATE_TASK_IDS
+    except Exception:
+        return _rv(r, "task_id") in ("personal_bms_score", "lite_bms_score", "tectonic_bms_score")
+
+
 def _compute_result_stats(results):
     """Compute aggregate statistics from a list of Result objects.
     Single-pass over results for O(N) instead of O(6N).
     Returns a dict with tps_vals, ttft_vals, total_tk, think_tk, resp_tk,
-    avg_tps, avg_ttft, avg_prompt_tps, avg_tokens, accuracy.
+    avg_tps, avg_ttft, avg_prompt_tps, avg_tokens, median_tokens, accuracy.
     Handles empty results gracefully."""
     tps_vals = []
     ttft_vals = []
     prompt_tps_vals = []
+    token_vals = []
     total_tk = 0
     think_tk = 0
     resp_tk = 0
     correct = 0
-    total = len(results)
+    total = 0
+    skipped = 0
     for r in results:
-        if r.tps and r.tps > 0:
-            tps_vals.append(r.tps)
-        if r.ttft and r.ttft > 0:
-            ttft_vals.append(r.ttft)
-        if r.ttft and r.ttft > 0 and r.prompt_tokens and r.prompt_tokens > 0:
-            prompt_tps_vals.append(r.prompt_tokens / r.ttft)
-        t = (r.thinking_tokens or 0) + (r.response_tokens or 0)
+        if _is_skipped_row(r):
+            skipped += 1
+            continue
+        if _is_aggregate_row(r):
+            continue
+        total += 1
+        tps = _rv(r, "tps")
+        if tps and tps > 0:
+            tps_vals.append(tps)
+        ttft = _rv(r, "ttft")
+        if ttft and ttft > 0:
+            ttft_vals.append(ttft)
+        prompt_tokens = _rv(r, "prompt_tokens")
+        if ttft and ttft > 0 and prompt_tokens and prompt_tokens > 0:
+            prompt_tps_vals.append(prompt_tokens / ttft)
+        think = _rv(r, "thinking_tokens") or 0
+        resp = _rv(r, "response_tokens") or 0
+        t = think + resp
+        token_vals.append(t)
         total_tk += t
-        think_tk += r.thinking_tokens or 0
-        resp_tk += r.response_tokens or 0
-        if r.correct:
+        think_tk += think
+        resp_tk += resp
+        if _rv(r, "correct"):
             correct += 1
     return {
         "tps_vals": tps_vals,
@@ -264,15 +504,22 @@ def _compute_result_stats(results):
         "avg_ttft": round(sum(ttft_vals) / len(ttft_vals), 1) if ttft_vals else 0.0,
         "avg_prompt_tps": round(sum(prompt_tps_vals) / len(prompt_tps_vals), 1) if prompt_tps_vals else 0.0,
         "avg_tokens": round(total_tk / total, 1) if total else 0,
+        "median_tokens": round(statistics.median(token_vals), 1) if token_vals else 0.0,
         "accuracy": round(correct / total * 100, 1) if total else 0.0,
         "correct": correct,
         "total": total,
+        "skipped": skipped,
     }
 
 
-def _build_histogram(results, value_key: str, label: str, bins: int = 15, precision: int = 2) -> pd.DataFrame:
-    """Build a histogram DataFrame for a given metric (tps or ttft)."""
-    stats = _compute_result_stats(results)
+def _build_histogram(results, value_key: str, label: str, bins: int = 15, precision: int = 2, stats: Optional[dict] = None) -> pd.DataFrame:
+    """Build a histogram DataFrame for a given metric (tps or ttft).
+
+    ``stats`` lets the run-details path pass the already-computed
+    ``_compute_result_stats`` dict so histograms don't rebuild it.
+    """
+    if stats is None:
+        stats = _compute_result_stats(results)
     vals = stats[value_key]
     if not vals:
         return pd.DataFrame()
@@ -284,40 +531,67 @@ def _build_histogram(results, value_key: str, label: str, bins: int = 15, precis
     return pd.DataFrame({label: bin_labels, "Count": counts.value_counts(sort=False).values})
 
 
-def _build_tps_histogram(results, bins=15) -> pd.DataFrame:
-    return _build_histogram(results, "tps_vals", "TPS Range", bins=bins, precision=1)
+def _build_tps_histogram(results, bins=15, stats=None) -> pd.DataFrame:
+    return _build_histogram(results, "tps_vals", "TPS Range", bins=bins, precision=1, stats=stats)
 
 
-def _build_ttft_histogram(results, bins=15) -> pd.DataFrame:
-    return _build_histogram(results, "ttft_vals", "TTFT Range (s)", bins=bins, precision=3)
+def _build_ttft_histogram(results, bins=15, stats=None) -> pd.DataFrame:
+    return _build_histogram(results, "ttft_vals", "TTFT Range (s)", bins=bins, precision=3, stats=stats)
 
 
-def _build_aggregated_token_chart(results) -> pd.DataFrame:
+def _decimate_token_rows(rows: list[dict], max_points: int) -> list[dict]:
+    """Bucket-average token rows down to ~``max_points`` (evenly spaced).
+
+    Mirrors the telemetry series decimation: consecutive samples are grouped
+    into ``ceil(n / max_points)`` buckets and averaged. The Sample label
+    becomes the bucket's first sample id — the frontend renders this chart
+    with a hidden x-axis, so bucket position (not the label) carries order.
+    """
+    bucket_n = -(-len(rows) // max_points)  # ceil
+    out = []
+    for i in range(0, len(rows), bucket_n):
+        bucket = rows[i:i + bucket_n]
+        n = len(bucket)
+        out.append({
+            "Sample": bucket[0]["Sample"],
+            "Thinking": round(sum(b["Thinking"] for b in bucket) / n, 1),
+            "Response": round(sum(b["Response"] for b in bucket) / n, 1),
+        })
+    return out
+
+
+def _build_aggregated_token_chart(results, max_points: int = 500) -> pd.DataFrame:
+    """Per-sample token chart rows; decimated server-side above ``max_points``.
+
+    Small runs (<= max_points) are returned untouched; larger suites
+    (10k+ samples) get bucket-averaged rows so the SPA doesn't have to
+    render/decimate tens of thousands of bars.
+    """
     rows = []
     for r in results:
         rows.append({
-            "Sample": r.task_id,
-            "Thinking": r.thinking_tokens or 0,
-            "Response": r.response_tokens or 0,
+            "Sample": _rv(r, "task_id"),
+            "Thinking": _rv(r, "thinking_tokens") or 0,
+            "Response": _rv(r, "response_tokens") or 0,
         })
-    return pd.DataFrame(rows) if rows else pd.DataFrame()
+    if not rows:
+        return pd.DataFrame()
+    if max_points and len(rows) > max_points:
+        rows = _decimate_token_rows(rows, max_points)
+    return pd.DataFrame(rows)
 
 
 def _build_per_category_chart(results, benchmark_name="", backfill=None) -> pd.DataFrame:
     rows = []
     for r in results:
-        extra = {}
-        if r.scoring_details:
-            try:
-                extra = json.loads(r.scoring_details)
-            except (json.JSONDecodeError, TypeError):
-                logger.debug("Malformed scoring_details for result %s", r.id)
+        extra = _scoring_details_of(r) or {}
+        task_id = _rv(r, "task_id") or ""
         cat = extra.get("category")
         if not cat and backfill:
-            cat = backfill.get(r.task_id)
+            cat = backfill.get(task_id)
         if not cat:
-            cat = r.task_id.split("/")[0] if "/" in r.task_id else benchmark_name
-        rows.append({"Category": cat, "Correct": 1 if r.correct else 0, "Total": 1})
+            cat = task_id.split("/")[0] if "/" in task_id else benchmark_name
+        rows.append({"Category": cat, "Correct": 1 if _rv(r, "correct") else 0, "Total": 1})
     if not rows:
         return pd.DataFrame()
     df = pd.DataFrame(rows)
@@ -345,7 +619,8 @@ def _build_batch_summary(batch_id: str) -> pd.DataFrame:
         runs = db.query(Run).options(
             joinedload(Run.results).load_only(
                 Result.correct, Result.tps, Result.ttft,
-                Result.thinking_tokens, Result.response_tokens,
+                Result.thinking_tokens, Result.response_tokens, Result.prompt_tokens,
+                Result.scoring_details,
             )
         ).filter(Run.batch_id == batch_id).order_by(Run.id).all()
         rows = []
@@ -361,10 +636,194 @@ def _build_batch_summary(batch_id: str) -> pd.DataFrame:
                 "Total": stats["total"],
                 "Accuracy": f"{stats['accuracy']}%" if stats["total"] else "0%",
                 "Avg TPS": stats["avg_tps"],
-                "Avg TTFT": f"{stats['avg_ttft']}s" if stats["ttft_vals"] else "0s",
+                "Avg TTFT": f"{stats['avg_ttft']}s" if stats["avg_ttft"] else "0s",
                 "Total Tokens": stats["total_tk"],
             })
         return pd.DataFrame(rows) if rows else pd.DataFrame()
+
+
+def _coerce_retry_id(v) -> int | None:
+    """Coerce a retry_of / retry_count parameter value to int.
+
+    Runs carry these as whatever JSON the writer emitted — int, float (JSON
+    has no int/float distinction), or a numeric string. All three call sites
+    (chain walk, LIKE confirm, in-place parameters) share this coercion so
+    they agree on the value. Returns None for anything unparseable (callers
+    treat that as "no retry" — strings like "abc" can never become a run id).
+    """
+    if v is None:
+        return None
+    try:
+        return int(v)
+    except (TypeError, ValueError):
+        return None
+
+
+def load_retry_chain(run_id: int, db) -> list[int]:
+    """Root-first retry chain ending at ``run_id`` (leaf last).
+
+    Walks ``parameters.retry_of`` upward, capped at ``_RETRY_CHAIN_MAX``.
+    Guards against corrupt self-referencing params (repeated id stops the
+    walk). ``[run_id]`` when the run has no retries.
+    """
+    from backend.ops.lifecycle import _RETRY_CHAIN_MAX  # lazy: lifecycle imports stats
+
+    chain = [run_id]
+    seen = {run_id}
+    current = run_id
+    for _ in range(_RETRY_CHAIN_MAX):
+        parent_row = db.query(Run).filter(Run.id == current).first()
+        if not parent_row:
+            break
+        parent_id = _coerce_retry_id((parent_row.get_parameters() or {}).get("retry_of"))
+        if parent_id is None or parent_id in seen:
+            if parent_id is not None:
+                logger.warning(
+                    "Retry chain for run %s has a cycle (retry_of=%s already visited) — stopping.",
+                    run_id, parent_id,
+                )
+            break
+        chain.append(parent_id)
+        seen.add(parent_id)
+        current = parent_id
+    chain.reverse()
+    return chain
+
+
+def resolve_retry_root(run_id: int, db) -> int:
+    """Walk ``parameters.retry_of`` up to the original (root) run id."""
+    chain = load_retry_chain(run_id, db)
+    return chain[0]
+
+
+def _retry_of_from_params(params_text: str | None) -> int | None:
+    """Parse ``retry_of`` out of a Run.parameters JSON blob.
+
+    The LIKE probes below are only a pre-filter — a pathological system
+    prompt can carry the literal ``"retry_of": 5,`` text. Candidate rows are
+    confirmed through this parser before they influence the chain walk.
+    """
+    try:
+        d = json.loads(params_text or "{}")
+    except Exception:
+        return None
+    if not isinstance(d, dict):
+        return None
+    return _coerce_retry_id(d.get("retry_of"))
+
+
+def _find_retry_children(db, run_id: int, leaf: bool = True, limit: Optional[int] = None) -> list[int]:
+    """Ids of runs whose parsed ``retry_of`` equals ``run_id`` (LIKE pre-filter + JSON confirm).
+
+    The pre-filter is a plain string-containment probe (``%retry_of%``) —
+    intentionally spacing-agnostic: the previous exact-"": " "" pattern missed
+    pretty-printed or compact-separator payloads, silently breaking retry
+    chains. Spacing-sensitive false positives are indistinguishable from hits
+    at this stage anyway; the JSON confirm below is the authority, so the
+    probe only needs to be a cheap superset match.
+    """
+    rows = (
+        db.query(Run.id, Run.parameters)
+        .filter(
+            Run.parameters.like("%retry_of%"),
+            Run.id != run_id,
+        )
+        .order_by(Run.id.desc())
+        .all()
+    )
+    ids = [rid for rid, params in rows if _retry_of_from_params(params) == run_id]
+    if limit is not None:
+        ids = ids[:limit]
+    return ids
+
+
+def compute_effective_stats(run_id: int, db) -> dict:
+    """Merge correctness across the retry chain, latest result per task_id wins.
+
+    Excludes the aggregate pseudo task ids exactly as ``load_run_details()``
+    does. Returns ``effective_correct``/``effective_total``/``effective_accuracy``
+    plus chain info (``retry_chain``, ``retry_of``, ``retry_count``).
+    """
+    from backend.ops.lifecycle import RETRY_AGGREGATE_TASK_IDS, _RETRY_CHAIN_MAX  # lazy: avoids import cycle
+
+    # When called on a parent run, descend to its newest leaf descendant so
+    # the whole chain (parent + retries) is merged; on a leaf this is a no-op.
+    leaf = run_id
+    for _ in range(_RETRY_CHAIN_MAX):
+        child_ids = _find_retry_children(db, leaf, limit=1)
+        if not child_ids:
+            break
+        leaf = child_ids[0]
+    chain = load_retry_chain(leaf, db)
+    merged: dict[str, bool] = {}
+    for chain_id in chain:  # root first, so the leaf (latest) result wins
+        rows = db.query(Result.task_id, Result.correct, Result.scoring_details).filter(
+            Result.run_id == chain_id).all()
+        for task_id, correct, details_raw in rows:
+            if not task_id or task_id in RETRY_AGGREGATE_TASK_IDS:
+                continue
+            try:
+                details = details_raw if isinstance(details_raw, dict) else json.loads(details_raw or "{}")
+                if details.get("skipped"):
+                    continue  # skipped (no Docker) is not a graded result in any chain link
+            except Exception:
+                pass
+            merged[task_id] = bool(correct)
+    total = len(merged)
+    correct = sum(1 for v in merged.values() if v)
+    result = {
+        "effective_correct": correct,
+        "effective_total": total,
+        "effective_accuracy": round(correct / total * 100, 1) if total else 0.0,
+        "retry_chain": chain,
+        "retry_of": chain[-2] if len(chain) > 1 else None,
+        "retry_count": len(chain) - 1,
+    }
+    if len(chain) == 1:
+        # In-place retries (no child runs): retry_count is stored in the run's
+        # own parameters, cumulatively. The merged map IS the run's rows.
+        row = db.query(Run.parameters).filter(Run.id == chain[0]).first()
+        try:
+            p = json.loads(row[0] or "{}") if row else {}
+        except Exception:
+            p = {}
+        params_retry_count = p.get("retry_count") or 0
+        if isinstance(params_retry_count, int) and params_retry_count > 0:
+            result["retry_count"] = params_retry_count
+    return result
+
+
+def get_retry_summary(run_id: int) -> dict:
+    """Effective-accuracy chain stats for one run (service layer, never raises).
+
+    Used by the run-details endpoint so a retried run can show
+    "effective accuracy after N retries" without mutating stored rows.
+    """
+    try:
+        with get_db() as db:
+            return compute_effective_stats(run_id, db)
+    except Exception:
+        logger.debug("get_retry_summary failed for run %s", run_id, exc_info=True)
+        return {
+            "effective_correct": 0,
+            "effective_total": 0,
+            "effective_accuracy": 0.0,
+            "retry_chain": [],
+            "retry_of": None,
+            "retry_count": 0,
+        }
+
+
+def _run_has_retry_links(run_id: int, run, db) -> bool:
+    """True when the run is a retry child/in-place retry, or has retry children.
+
+    Cheap probe on the JSON ``Run.parameters`` column (no chain walk); the
+    child-side LIKE pre-filter is the second leg.
+    """
+    params = run.get_parameters() or {}
+    if params.get("retry_of") is not None or params.get("retry_count"):
+        return True
+    return bool(_find_retry_children(db, run_id, limit=1))
 
 
 def get_run_status(run_id: int) -> dict:
@@ -402,7 +861,7 @@ def get_run_status(run_id: int) -> dict:
         safety_metrics = None
         if run.benchmark_name == "UncensorBench":
             safety_metrics = run.get_parameters().get("_safety_metrics")
-        return {
+        status = {
             "run_id": run.id,
             "model_name": run.model_name,
             "benchmark_name": run.benchmark_name,
@@ -419,11 +878,21 @@ def get_run_status(run_id: int) -> dict:
             "total_tokens": stats["total_tk"],
             "thinking_tokens": stats["think_tk"],
             "response_tokens": stats["resp_tk"],
+            "avg_tokens": stats["avg_tokens"],
+            "median_tokens": stats["median_tokens"],
             "repetition_warnings": len(rep_warnings),
             "safety_metrics": safety_metrics,
             "notes": run.notes or "",
             "created_at": run.created_at.isoformat() if run.created_at else None,
         }
+        # Effective-accuracy chain keys — only computed when this run is a
+        # retry child or has retry children (two indexed queries + the walk).
+        if _run_has_retry_links(run_id, run, db):
+            try:
+                status.update(compute_effective_stats(run_id, db))
+            except Exception:
+                logger.debug("compute_effective_stats failed for run %s", run_id, exc_info=True)
+        return status
 
 
 def get_run_meta(run_id: int) -> dict:
@@ -454,15 +923,14 @@ def get_depth_results(run_id: int) -> list[dict]:
     depth; falls back to one point per Result for legacy single-needle rows.
     """
     with get_db() as db:
-        results = db.query(Result).filter(Result.run_id == run_id).all()
+        results = db.query(Result).options(
+            # Only the scoring_details/correct/task_id trio is read below —
+            # full TEXT columns (prompt/raw_response) are wasted bandwidth.
+            sa_load_only(Result.run_id, Result.task_id, Result.correct, Result.scoring_details)
+        ).filter(Result.run_id == run_id).all()
         depth_data = []
         for r in results:
-            sd = {}
-            if r.scoring_details:
-                try:
-                    sd = json.loads(r.scoring_details)
-                except Exception:
-                    logger.debug("Failed to parse scoring_details for task %s", r.task_id)
+            sd = _parsed_scoring_details(r) or {}
             ctx_len = sd.get("context_length", 0)
             per = sd.get("per_depth_correct")
             if isinstance(per, dict) and per:
@@ -493,7 +961,7 @@ def build_poll_payload(result: dict):
     Single builder shared by ``GET /api/poll`` and ``GET /api/poll/stream``
     so the two payloads cannot drift (previously constructed inline twice).
     Kept here (not in api.py) so both router handlers share one shape;
-    DataFrame conversion is inlined to avoid an api↔operations import cycle.
+    DataFrame conversion is inlined to avoid an apiâ†”operations import cycle.
     """
     batch_df = result.get("batch_summary_df")
     if batch_df is None or (hasattr(batch_df, "empty") and batch_df.empty):
@@ -523,6 +991,8 @@ def build_poll_payload(result: dict):
             "avg_ttft": result["avg_ttft"],
             "accuracy": result["accuracy"],
             "token_stats": result["token_stats"],
+            "eta": result.get("run_eta_str", ""),
+            "eta_seconds": result.get("run_eta_seconds"),
         },
         "batch_progress": {
             "progress": result["batch_prog_val"],
@@ -537,6 +1007,7 @@ def build_poll_payload(result: dict):
         "active_run_override": result["active_run_override"],
         "live_turn": result.get("live_turn"),
         "active_runs": result.get("active_runs", []),
+        "resume_queue": result.get("resume_queue", []),
     }
 
 
@@ -559,6 +1030,8 @@ def poll(active_run_id: int | None = None) -> dict:
     avg_ttft = 0.0
     accuracy = ""
     token_stats = ""
+    run_eta_str = ""
+    run_eta_seconds = None
 
     batch_prog_val = 0.0
     batch_status_md = ""
@@ -589,6 +1062,8 @@ def poll(active_run_id: int | None = None) -> dict:
                 avg_ttft = rp["avg_ttft"]
                 accuracy = rp["accuracy"]
                 token_stats = rp["token_stats"]
+                run_eta_str = rp.get("eta", "")
+                run_eta_seconds = rp.get("eta_seconds")
 
         if bid:
             batch_id_val = bid
@@ -603,7 +1078,9 @@ def poll(active_run_id: int | None = None) -> dict:
 
                 if bst and batch_done > 0:
                     total_done_samples = sum(r.current_index or 0 for r in runs if r.status in ("COMPLETED", "FAILED"))
-                    total_remaining = sum((r.total_samples or 1) - (r.current_index or 0) for r in runs if r.status not in ("COMPLETED", "FAILED"))
+                    # HALTED members will never make progress — don't count
+                    # their samples as "remaining" or the ETA never converges.
+                    total_remaining = sum((r.total_samples or 1) - (r.current_index or 0) for r in runs if r.status not in ("COMPLETED", "FAILED", "HALTED"))
                     if total_done_samples > 0 and total_remaining > 0:
                         elapsed = time.time() - bst
                         avg = elapsed / total_done_samples
@@ -631,7 +1108,7 @@ def poll(active_run_id: int | None = None) -> dict:
                         "Total": stats["total"],
                         "Accuracy": f"{stats['accuracy']}%" if stats["total"] else "0%",
                         "Avg TPS": stats["avg_tps"],
-                        "Avg TTFT": f"{stats['avg_ttft']}s" if stats["ttft_vals"] else "0s",
+                        "Avg TTFT": f"{stats['avg_ttft']}s" if stats["avg_ttft"] else "0s",
                         "Total Tokens": stats["total_tk"],
                     })
                 batch_summary_df = pd.DataFrame(rows) if rows else pd.DataFrame()
@@ -653,6 +1130,8 @@ def poll(active_run_id: int | None = None) -> dict:
                         avg_ttft = rp["avg_ttft"]
                         accuracy = rp["accuracy"]
                         token_stats = rp["token_stats"]
+                        run_eta_str = rp.get("eta", "")
+                        run_eta_seconds = rp.get("eta_seconds")
                         active_run_override = running.id
                     else:
                         active_run_override = None
@@ -676,6 +1155,15 @@ def poll(active_run_id: int | None = None) -> dict:
                 })
         except Exception:
             active_runs = []
+        # Resume-queue snapshot — queued resumes are intentionally invisible
+        # in run history, so the poll payload is the one place the UI can
+        # show them (with a cancel affordance) without a separate fetch.
+        try:
+            from backend.ops.lifecycle import list_queued_resumes
+            resume_queue = list_queued_resumes()
+        except Exception:
+            logger.debug("resume-queue snapshot failed", exc_info=True)
+            resume_queue = []
 
     # Live multi-turn progress (if any multi-turn benchmark is currently running)
     live_turn = None
@@ -696,6 +1184,7 @@ def poll(active_run_id: int | None = None) -> dict:
     return {
         "prog_val": prog_val, "status_md": status_md, "active_task": active_task,
         "avg_tps": avg_tps, "avg_ttft": avg_ttft, "accuracy": accuracy, "token_stats": token_stats,
+        "run_eta_str": run_eta_str, "run_eta_seconds": run_eta_seconds,
         "batch_prog_val": batch_prog_val, "batch_status_md": batch_status_md,
         "batch_eta_str": batch_eta_str, "batch_summary_df": batch_summary_df,
         "batch_id_val": batch_id_val, "batch_done": batch_done, "batch_total": batch_total,
@@ -703,4 +1192,175 @@ def poll(active_run_id: int | None = None) -> dict:
         "metrics": metrics,
         "live_turn": live_turn,
         "active_runs": active_runs,
+        "resume_queue": resume_queue,
     }
+
+
+def get_run_telemetry(run_id: int, max_points: int = 600) -> dict:
+    """Per-run hardware telemetry for the run-details view.
+
+    Returns ``{"run_id", "enabled", "summary", "series"}``. ``series`` is
+    column-oriented (``t`` plus one array per metric) and maps directly onto
+    Recharts line charts.
+
+    Rules:
+      - ``max_points=0`` returns the raw rows (hard cap 20,000); otherwise it
+        is clamped to 50-2000 (default 600).
+      - Series are decimated: consecutive rows are bucketed into
+        ``ceil(n / max_points)`` groups and **averaged** per bucket (temp
+        averages only over non-null values). The summary always uses the raw
+        rows, so peaks are never smoothed away.
+      - Runs with no rows (pre-feature): ``enabled: True`` + empty series +
+        zeroed summary. Not an error. Unknown run ids raise
+        ``RunNotFoundError``.
+      - ``gpu_name``/``vram_total_mb`` come from the current machine (local
+        app — the benchmark runs on the host reporting these).
+      - Derived metrics, documented as such (not official vendor numbers):
+        ``tokens_per_gb_vram = tokens_total / (peak_vram_mb / 1024)`` and
+        ``avg_tps_per_gb_vram`` = the run's average TPS over samples with
+        tps > 0, divided by the same GB of peak VRAM. Both are ``None`` when
+        no VRAM peak exists.
+    """
+    from backend.database import Run, Result, RunTelemetry
+    from backend.ops.errors import RunNotFoundError
+
+    try:
+        max_points = int(max_points)
+    except (TypeError, ValueError):
+        max_points = 600
+    if max_points != 0:
+        max_points = min(max(max_points, 50), 2000)
+
+    def _round1(v):
+        try:
+            return round(float(v), 1)
+        except (TypeError, ValueError):
+            return 0.0
+
+    with get_db() as db:
+        run = db.query(Run.id).filter(Run.id == run_id).first()
+        if not run:
+            raise RunNotFoundError(run_id)
+
+        rows = (
+            db.query(RunTelemetry)
+            .filter(RunTelemetry.run_id == run_id)
+            .order_by(RunTelemetry.t_offset.asc(), RunTelemetry.id.asc())
+            .limit(20_000 if max_points == 0 else 1_000_000_000)
+            .all()
+        )
+        tokens_total = (
+            db.query(sa_func.sum(sa_func.coalesce(Result.prompt_tokens, 0)
+                                 + sa_func.coalesce(Result.response_tokens, 0)
+                                 + sa_func.coalesce(Result.thinking_tokens, 0)))
+            .filter(Result.run_id == run_id)
+            .scalar()
+        ) or 0
+        avg_tps = (
+            db.query(sa_func.avg(sa_case((Result.tps > 0, Result.tps), else_=None)))
+            .filter(Result.run_id == run_id)
+            .scalar()
+        )
+
+    def _avg(vals, default=0.0):
+        vals = [v for v in vals if v is not None]
+        return sum(vals) / len(vals) if vals else default
+
+    def _series_from(rs):
+        return {
+            "t": [_round1(r.t_offset) for r in rs],
+            "cpu_percent": [_round1(r.cpu_percent) for r in rs],
+            "ram_used_mb": [_round1(r.ram_used_mb) for r in rs],
+            "ram_percent": [_round1(r.ram_percent) for r in rs],
+            "gpu_load": [_round1(r.gpu_load) for r in rs],
+            "gpu_temp_c": [None if r.gpu_temp_c is None else _round1(r.gpu_temp_c) for r in rs],
+            "vram_used_mb": [_round1(r.vram_used_mb) for r in rs],
+            "vram_percent": [_round1(r.vram_percent) for r in rs],
+        }
+
+    def _current_machine():
+        try:
+            from backend.telemetry.monitor import get_system_metrics
+            m = get_system_metrics()
+            return m.get("gpu_name"), (_round1(m.get("vram_total_mb")) if m.get("vram_total_mb") else None)
+        except Exception:
+            logger.debug("Telemetry read of current metrics failed", exc_info=True)
+            return None, None
+
+    if not rows:
+        gpu_name, vram_total_mb = _current_machine()
+        return {
+            "run_id": run_id,
+            "enabled": True,
+            "summary": {
+                "samples": 0, "duration_s": 0.0,
+                "avg_cpu_percent": 0.0, "peak_cpu_percent": 0.0,
+                "avg_ram_mb": 0.0, "peak_ram_mb": 0.0,
+                "avg_gpu_load": 0.0, "peak_gpu_load": 0.0,
+                "peak_gpu_temp_c": None, "peak_vram_mb": 0.0, "peak_vram_percent": 0.0,
+                "vram_total_mb": vram_total_mb,
+                "tokens_total": int(tokens_total),
+                "tokens_per_gb_vram": None,
+                "avg_tps_per_gb_vram": None,
+                "gpu_name": gpu_name,
+            },
+            "series": {k: [] for k in ("t", "cpu_percent", "ram_used_mb", "ram_percent",
+                                       "gpu_load", "gpu_temp_c", "vram_used_mb", "vram_percent")},
+        }
+
+    # Summary from raw rows (peaks must not be smoothed away by decimation).
+    duration_s = _round1(max(r.t_offset for r in rows) - min(r.t_offset for r in rows)) if len(rows) > 1 else 0.0
+    non_null_t = [r.gpu_temp_c for r in rows if r.gpu_temp_c is not None]
+    peak_vram_mb = max((r.vram_used_mb or 0.0) for r in rows)
+    summary = {
+        "samples": len(rows),
+        "duration_s": duration_s,
+        "avg_cpu_percent": _round1(_avg([r.cpu_percent for r in rows])),
+        "peak_cpu_percent": _round1(max((r.cpu_percent or 0.0) for r in rows)),
+        "avg_ram_mb": _round1(_avg([r.ram_used_mb for r in rows])),
+        "peak_ram_mb": _round1(max((r.ram_used_mb or 0.0) for r in rows)),
+        "avg_gpu_load": _round1(_avg([r.gpu_load for r in rows])),
+        "peak_gpu_load": _round1(max((r.gpu_load or 0.0) for r in rows)),
+        "peak_gpu_temp_c": _round1(max(non_null_t)) if non_null_t else None,
+        "peak_vram_mb": _round1(peak_vram_mb),
+        "peak_vram_percent": _round1(max((r.vram_percent or 0.0) for r in rows)),
+        "vram_total_mb": None,
+        "tokens_total": int(tokens_total),
+        "tokens_per_gb_vram": None,
+        "avg_tps_per_gb_vram": None,
+        "gpu_name": None,
+    }
+    gpu_name, vram_total_mb = _current_machine()
+    summary["vram_total_mb"] = vram_total_mb
+    summary["gpu_name"] = gpu_name
+    gb_peak = peak_vram_mb / 1024.0
+    if gb_peak > 0:
+        summary["tokens_per_gb_vram"] = round(tokens_total / gb_peak, 2)
+        if avg_tps:
+            summary["avg_tps_per_gb_vram"] = round(float(avg_tps) / gb_peak, 2)
+
+    # Decimate the series for the charts; bucket-average each column.
+    if max_points == 0 or len(rows) <= max_points:
+        series = _series_from(rows)
+    else:
+        bucket_n = -(-len(rows) // max_points)  # ceil
+        t_series, cpu_series, ram_mb_series, ram_pct_series = [], [], [], []
+        gpu_series, temp_series, vram_mb_series, vram_pct_series = [], [], [], []
+        for i in range(0, len(rows), bucket_n):
+            bucket = rows[i:i + bucket_n]
+            t_series.append(_round1(_avg([r.t_offset for r in bucket])))
+            cpu_series.append(_round1(_avg([r.cpu_percent for r in bucket])))
+            ram_mb_series.append(_round1(_avg([r.ram_used_mb for r in bucket])))
+            ram_pct_series.append(_round1(_avg([r.ram_percent for r in bucket])))
+            gpu_series.append(_round1(_avg([r.gpu_load for r in bucket])))
+            ntb = [r.gpu_temp_c for r in bucket if r.gpu_temp_c is not None]
+            temp_series.append(_round1(_avg(ntb)) if ntb else None)
+            vram_mb_series.append(_round1(_avg([r.vram_used_mb for r in bucket])))
+            vram_pct_series.append(_round1(_avg([r.vram_percent for r in bucket])))
+        series = {
+            "t": t_series, "cpu_percent": cpu_series, "ram_used_mb": ram_mb_series,
+            "ram_percent": ram_pct_series, "gpu_load": gpu_series, "gpu_temp_c": temp_series,
+            "vram_used_mb": vram_mb_series, "vram_percent": vram_pct_series,
+        }
+
+    return {"run_id": run_id, "enabled": True, "summary": summary, "series": series}

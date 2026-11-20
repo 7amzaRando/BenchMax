@@ -1,8 +1,6 @@
 """Tests for run lifecycle operations (trigger, pause, halt, resume)."""
-import json
-import threading
 import pytest
-from unittest.mock import MagicMock, patch, AsyncMock
+from unittest.mock import MagicMock, patch
 
 
 class TestCheckBenchmarkReadiness:
@@ -69,10 +67,45 @@ class TestBuildRunParams:
         )
         assert "temperature" not in params
 
+    def test_stream_opts_default(self):
+        from backend.operations import _build_run_params
+        params = _build_run_params(
+            api_url="http://x/v1", max_tokens=2048, sys_prompt="",
+            temp=0.0, quick_test=False, disable_rep_detection=False,
+        )
+        assert params["stream_timeout"] == 300.0
+        assert params["stream_retries"] == 1
+
+    def test_stream_opts_passthrough_and_clamp(self):
+        from backend.operations import _build_run_params
+        params = _build_run_params(
+            api_url="http://x/v1", max_tokens=2048, sys_prompt="",
+            temp=0.0, quick_test=False, disable_rep_detection=False,
+            stream_timeout=120.0, stream_retries=3,
+        )
+        assert params["stream_timeout"] == 120.0
+        assert params["stream_retries"] == 3
+        # Out-of-range and garbage clamp to bounds/defaults, never crash.
+        params = _build_run_params(
+            api_url="http://x/v1", max_tokens=2048, sys_prompt="",
+            temp=0.0, quick_test=False, disable_rep_detection=False,
+            stream_timeout=99999, stream_retries=99,
+        )
+        assert params["stream_timeout"] == 3600.0
+        assert params["stream_retries"] == 5
+        params = _build_run_params(
+            api_url="http://x/v1", max_tokens=2048, sys_prompt="",
+            temp=0.0, quick_test=False, disable_rep_detection=False,
+            stream_timeout="garbage", stream_retries=-2,
+        )
+        assert params["stream_timeout"] == 300.0
+        assert params["stream_retries"] == 0
+
+
+
 
 class TestPollStructure:
     def test_poll_returns_expected_keys(self):
-        from unittest.mock import patch
         from backend.operations import poll
         fake_metrics = {
             "cpu_percent": 12.5, "ram_used_gb": 4.0, "ram_total_gb": 16.0,
@@ -90,6 +123,68 @@ class TestPollStructure:
             assert key in result, key
         assert result["metrics"]["cpu_percent"] == 12.5
         assert isinstance(result["active_runs"], list)
+
+    def test_batch_running_run_with_live_stats_does_not_crash(self):
+        """Regression: poll() died with KeyError('ttft_vals') when a RUNNING
+        run in the active batch had in-memory live stats merged over the
+        SQL batch dict (which only ships placeholder *_vals keys)."""
+        from backend.database import Run, Result, get_db
+        from backend.operations import poll
+        import backend.ops.state as _state
+        from backend.benchmarks.base import update_live_stats
+
+        with get_db() as db:
+            run = Run(model_name="m", benchmark_name="MMLU-Pro", status="RUNNING",
+                      current_index=1, total_samples=5, batch_id="batch-reg-1",
+                      parameters='{"quick_test": true}')
+            db.add(run)
+            db.commit()
+            db.refresh(run)
+            run_id = run.id
+            db.add(Result(run_id=run_id, task_id="mmlu_pro/0", prompt="p",
+                          raw_response="A", correct=True, tps=50.0, ttft=0.5,
+                          thinking_tokens=10, response_tokens=20, prompt_tokens=100))
+            db.commit()
+
+        _state.set_active_batch("batch-reg-1", 1234567890.0)
+        try:
+            update_live_stats(run_id, {"correct": True, "tps": 50.0, "ttft": 0.5,
+                                       "prompt_tokens": 100, "thinking_tokens": 10,
+                                       "response_tokens": 20})
+            fake_metrics = {
+                "cpu_percent": 12.5, "ram_used_gb": 4.0, "ram_total_gb": 16.0,
+                "ram_percent": 25.0, "gpu_available": False, "gpu_name": "none",
+                "gpu_load": 0.0, "vram_total_mb": 0, "vram_used_mb": 0, "vram_percent": 0.0,
+            }
+            with patch("backend.ops.stats.get_system_metrics", return_value=fake_metrics):
+                result = poll(active_run_id=None)
+        finally:
+            _state.clear_active_batch()
+
+        df = result["batch_summary_df"]
+        assert not df.empty
+        row = df.iloc[0]
+        assert row["Avg TTFT"] == "0.5s"
+        assert row["Avg TPS"] == 50.0
+        assert row["Total Tokens"] == 30
+
+    def test_live_stats_display_shape_matches_sql_stats(self):
+        """live_stats_to_display must carry every key consumers read from the
+        SQL batch dict (avg_tokens + placeholder *_vals lists)."""
+        from backend.benchmarks.base import live_stats_to_display
+        display = live_stats_to_display({
+            "total": 2, "correct": 1, "tps_sum": 100.0, "tps_n": 2,
+            "ttft_sum": 1.0, "ttft_n": 2,
+            "prompt_tps_sum": 200.0, "prompt_tps_n": 2,
+            "think_tk": 30, "resp_tk": 40, "total_tk": 70,
+        })
+        for key in ("avg_tps", "avg_ttft", "avg_prompt_tps", "accuracy", "correct",
+                    "total", "total_tk", "think_tk", "resp_tk", "avg_tokens",
+                    "median_tokens",
+                    "tps_vals", "ttft_vals", "prompt_tps_vals"):
+            assert key in display, key
+        assert display["avg_tokens"] == 35.0
+        assert display["ttft_vals"] == []
 
 
 class TestLiveProgress:
@@ -120,8 +215,45 @@ class TestLiveProgress:
             rp = _compute_run_progress(run, stats=stats)
             assert rp["prog_val"] == 0.09
             assert "(9/100)" in rp["status_md"]
+            # status_md is rendered as a plain text node by the React UI.
+            assert "**" not in rp["status_md"]
+            assert rp["status"] == "RUNNING"
+            assert (rp["current"], rp["total"]) == (9, 100)
         finally:
             clear_live_progress(rid)
         rp = _compute_run_progress(run, stats=stats)
         assert rp["prog_val"] == 0.05
         assert "(5/100)" in rp["status_md"]
+
+    def test_run_progress_eta_while_running(self, uuid_run_ids):
+
+        from backend.benchmarks import base as bench_base
+        from backend.operations import _compute_run_progress
+        rid = uuid_run_ids[2]
+        run = MagicMock()
+        run.id = rid
+        run.benchmark_name = "HumanEval"
+        run.status = "RUNNING"
+        run.total_samples = 100
+        run.current_index = 0
+        stats = {"avg_tps": 10.0, "avg_ttft": 0.5, "avg_prompt_tps": 20.0,
+                 "accuracy": "50.0%", "think_tk": 10, "resp_tk": 10, "total_tk": 20}
+        try:
+            with patch("time.monotonic", side_effect=[1000.0, 1030.0]):
+                bench_base.set_live_start(rid, 0)  # t=1000
+                bench_base.set_live_progress(rid, 10)  # 10 done in 30s
+                rp = _compute_run_progress(run, stats=stats)  # t=1030
+            # 10 samples / 30s -> 90 remaining at 1/3 sample per s = 270s
+            assert rp["eta_seconds"] == 270
+            assert rp["eta"] == "~4m30s"
+            # Not running (paused/finished) -> no ETA
+            run.status = "PAUSED"
+            rp = _compute_run_progress(run, stats=stats)
+            assert rp["eta"] == "" and rp["eta_seconds"] is None
+        finally:
+            bench_base.clear_live_start(rid)
+            bench_base.clear_live_progress(rid)
+        # No live start stamp (e.g. fresh process) -> no ETA
+        run.status = "RUNNING"
+        rp = _compute_run_progress(run, stats=stats)
+        assert rp["eta"] == "" and rp["eta_seconds"] is None

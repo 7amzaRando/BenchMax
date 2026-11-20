@@ -4,7 +4,7 @@ Pins the audit fixes: shared state single-source, 201 creates, 404/409/400
 mappings, canonical DELETE /api/runs, per-run live-turn slots, run-slot
 semaphore, shared poll builder, public Docker probes.
 """
-from unittest.mock import MagicMock, patch
+from unittest.mock import patch
 
 import pytest
 from httpx import AsyncClient, ASGITransport
@@ -15,7 +15,7 @@ from backend.main import app
 @pytest.fixture
 async def client():
     transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test") as c:
+    async with AsyncClient(transport=transport, base_url="http://127.0.0.1") as c:
         yield c
 
 
@@ -158,7 +158,8 @@ class TestPollBuilder:
         }
         payload = build_poll_payload(result)
         assert set(payload) == {"telemetry", "run_progress", "batch_progress",
-                                "active_run_override", "live_turn", "active_runs"}
+                                "active_run_override", "live_turn", "active_runs",
+                                "resume_queue"}
         assert payload["batch_progress"]["summary"] == []
 
 

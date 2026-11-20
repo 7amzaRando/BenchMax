@@ -6,7 +6,7 @@ from backend.main import app
 @pytest.fixture
 async def client():
     transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test") as c:
+    async with AsyncClient(transport=transport, base_url="http://127.0.0.1") as c:
         yield c
 
 
@@ -28,7 +28,7 @@ async def test_benchmarks(client):
     assert "benchmarks" in data
     assert isinstance(data["benchmarks"], list)
     # Floor, not exact count — adding a benchmark must not break this test
-    assert len(data["benchmarks"]) >= 30
+    assert len(data["benchmarks"]) >= 35
     names = [b["name"] for b in data["benchmarks"]]
     for required in ("HumanEval", "MMLU-Pro", "TruthfulQA", "Tau3-Airline", "BenchMax ToolCall"):
         assert required in names

@@ -4,6 +4,7 @@ import html as html_mod
 import logging
 import os
 import re
+import statistics
 import time
 
 import pandas as pd
@@ -24,6 +25,58 @@ from backend.ops.reads import load_cross_comparison, load_history, load_leaderbo
 logger = logging.getLogger(__name__)
 
 CARD_VERSION = "2.0"
+
+# Spreadsheet formula-injection prefixes — cells starting with these are
+# evaluated as formulas by Excel/LibreOffice when a CSV is opened.
+_CSV_INJECTION_PREFIXES = ("=", "+", "-", "@")
+# openpyxl's IllegalCharacterError class — control chars XML 1.0 forbids.
+_XLSX_ILLEGAL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
+_XLSX_MAX_CELL = 32767  # Excel's hard per-cell character limit
+
+
+def _csv_safe_cell(value):
+    """Prefix a leading formula character with an apostrophe (CSV injection)."""
+    if isinstance(value, str) and value and value[0] in _CSV_INJECTION_PREFIXES:
+        return "'" + value
+    return value
+
+
+def _xlsx_safe_cell(value):
+    """Strip XML-illegal control chars and cap at Excel's 32,767-char limit."""
+    if not isinstance(value, str):
+        return value
+    v = _XLSX_ILLEGAL_RE.sub("", value)
+    if len(v) > _XLSX_MAX_CELL:
+        v = v[:_XLSX_MAX_CELL] + "…[truncated]"
+    return v
+
+
+def _md_cell(value) -> str:
+    """Escape a value for a Markdown table cell: pipe-escape + newline flatten."""
+    s = str(value if value is not None else "")
+    return _flatten_md(s).replace("|", "\\|")
+
+
+def _md_code(value) -> str:
+    """Escape a value for an inline-code span inside a Markdown table."""
+    s = str(value if value is not None else "")
+    return _flatten_md(s).replace("`", "'").replace("|", "\\|")
+
+
+def _md_line(value) -> str:
+    """Flatten a value for a single Markdown prose line (no pipe concern)."""
+    return _flatten_md(str(value if value is not None else ""))
+
+
+def _flatten_md(s: str) -> str:
+    return s.replace("\r\n", " ").replace("\n", " ").replace("\r", " ")
+
+
+def _md_fence(content: str) -> str:
+    """Return a code fence long enough to hold content verbatim (``` or ````)."""
+    content = content or ""
+    longest = max((len(m.group(0)) for m in re.finditer(r"`+", content)), default=0)
+    return "`" * max(3, longest + 1)
 
 
 def _run_params_for_export(run) -> dict:
@@ -53,6 +106,11 @@ def _run_params_for_export(run) -> dict:
     }
 
 
+# Aggregate pseudo-rows (BenchMax Personal/Lite/Tectonic BMS rollups) are not
+# graded samples — they must never appear as "✅ sample" rows in exports.
+_AGGREGATE_TASK_IDS = frozenset({"personal_bms_score", "lite_bms_score", "tectonic_bms_score"})
+
+
 def _result_to_export_dict(r, run=None) -> dict:
     row = {
         "run_id": r.run_id,
@@ -74,12 +132,47 @@ def _result_to_export_dict(r, run=None) -> dict:
     return _add_scoring_columns(row, r)
 
 
+_EXPORT_FILE_RE = re.compile(
+    r"^(run_|batch_|all_history|selected_runs|leaderboard_|comparison_|export_)[\w]*\.(csv|json|xlsx|md)$",
+    re.IGNORECASE,
+)
+_EXPORT_KEEP = 50
+
+
+def prune_old_exports(keep: int = _EXPORT_KEEP) -> int:
+    """Keep the newest ``keep`` generated export files in records/; delete older ones.
+
+    Exports accumulate one timestamped file per call with no upper bound; a
+    bounded prune keeps the directory tidy without ever touching user data
+    (only files matching the generated-export naming pattern are considered).
+    Returns the number of files deleted.
+    """
+    records = ROOT / "records"
+    if not records.is_dir():
+        return 0
+    candidates = [
+        p for p in records.iterdir()
+        if p.is_file() and _EXPORT_FILE_RE.match(p.name)
+    ]
+    candidates.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+    removed = 0
+    for p in candidates[keep:]:
+        try:
+            p.unlink()
+            removed += 1
+        except OSError:
+            logger.debug("prune_old_exports: failed to remove %s", p)
+    if removed:
+        logger.info("Pruned %d old export file(s) from records/ (kept %d).", removed, keep)
+    return removed
+
+
 def _export_dataframe(df: pd.DataFrame, prefix: str, fmt: str) -> tuple[str | None, str]:
     os.makedirs(ROOT / "records", exist_ok=True)
     ts = time.strftime("%Y%m%d_%H%M%S")
     if fmt == "CSV":
         path = ROOT / "records" / f"{prefix}_{ts}.csv"
-        df.to_csv(path, index=False)
+        df.map(_csv_safe_cell).to_csv(path, index=False)
         return str(path), f"Exported to {path.name}"
     elif fmt == "JSON":
         path = ROOT / "records" / f"{prefix}_{ts}.json"
@@ -87,7 +180,19 @@ def _export_dataframe(df: pd.DataFrame, prefix: str, fmt: str) -> tuple[str | No
         return str(path), f"Exported to {path.name}"
     elif fmt == "XLSX":
         path = ROOT / "records" / f"{prefix}_{ts}.xlsx"
-        df.to_excel(path, index=False, engine="openpyxl")
+        safe_df = df.map(_xlsx_safe_cell)
+        try:
+            safe_df.to_excel(path, index=False, engine="openpyxl")
+        except Exception as e:
+            from openpyxl.utils.exceptions import IllegalCharacterError
+            if not isinstance(e, IllegalCharacterError):
+                raise
+            # Pre-strip should make this unreachable — degrade to CSV rather
+            # than 500 the export.
+            logger.warning("XLSX export hit an illegal character after sanitizing; falling back to CSV", exc_info=True)
+            csv_path = ROOT / "records" / f"{prefix}_{ts}.csv"
+            safe_df.map(_csv_safe_cell).to_csv(csv_path, index=False)
+            return str(csv_path), f"XLSX failed (illegal characters) — exported CSV as {csv_path.name}"
         return str(path), f"Exported to {path.name}"
     return None, f"Unsupported format: {fmt}"
 
@@ -102,7 +207,8 @@ def export_results(run_id_str: str, format_type: str) -> tuple[str | None, str]:
         run = db.query(Run).filter(Run.id == run_id).first()
         if not run:
             return None, "Run not found."
-        results = db.query(Result).filter(Result.run_id == run_id).order_by(Result.id).all()
+        results = [r for r in db.query(Result).filter(Result.run_id == run_id).order_by(Result.id).all()
+                   if r.task_id not in _AGGREGATE_TASK_IDS]
         rows = [_result_to_export_dict(r, run) for r in results]
         if not rows:
             return None, "No results to export."
@@ -119,9 +225,9 @@ def export_batch_results(batch_id: str, format_type: str) -> tuple[str | None, s
         if not runs:
             return None, "Batch not found."
         run_by_id = {r.id: r for r in runs}
-        results = db.query(Result).filter(
+        results = [r for r in db.query(Result).filter(
             Result.run_id.in_([r.id for r in runs])
-        ).order_by(Result.run_id, Result.id).all()
+        ).order_by(Result.run_id, Result.id).all() if r.task_id not in _AGGREGATE_TASK_IDS]
         rows = [_result_to_export_dict(r, run_by_id.get(r.run_id)) for r in results]
         if not rows:
             return None, "No results to export."
@@ -165,7 +271,13 @@ def export_comparison(run_ids_csv: str, format_type: str = "CSV") -> tuple[str |
     acc_df, lat_df, tok_df = load_cross_comparison(run_ids_csv)
     if acc_df.empty:
         return None, "No comparison data to export."
-    merged = acc_df.merge(lat_df, on="Run", how="outer").merge(tok_df, on="Run", how="outer")
+    # Token counts are already self-describing ("Total Tokens") — merge on the
+    # shared identity columns so nothing gets duplicate Model_x/Model_y/_x/_y
+    # suffixes. Accuracy's sample count stays "Total".
+    merged = (
+        acc_df.merge(lat_df, on=["Run ID", "Run", "Model", "Benchmark"], how="outer")
+        .merge(tok_df, on=["Run ID", "Run", "Model", "Benchmark"], how="outer")
+    )
     return _export_dataframe(merged, "comparison", format_type)
 
 
@@ -179,7 +291,8 @@ def export_run_markdown(run_id_str: str) -> tuple[str | None, str]:
         run = db.query(Run).filter(Run.id == run_id).first()
         if not run:
             return None, "Run not found."
-        results = db.query(Result).filter(Result.run_id == run_id).order_by(Result.id).all()
+        results = [r for r in db.query(Result).filter(Result.run_id == run_id).order_by(Result.id).all()
+                   if r.task_id not in _AGGREGATE_TASK_IDS]
         stats = _compute_result_stats(results)
         n = stats["total"]
         ok = stats["correct"]
@@ -200,13 +313,13 @@ def export_run_markdown(run_id_str: str) -> tuple[str | None, str]:
         errors = [r for r in results if r.error_message]
 
         lines = [
-            f"# BenchMax Report — {run.benchmark_name}",
+            f"# BenchMax Report — {_md_line(run.benchmark_name)}",
             "",
             "| Metric | Value |",
             "|--------|-------|",
-            f"| Model | `{run.model_name}` |",
-            f"| Benchmark | {run.benchmark_name} |",
-            f"| Status | {run.status} |",
+            f"| Model | `{_md_code(run.model_name)}` |",
+            f"| Benchmark | {_md_cell(run.benchmark_name)} |",
+            f"| Status | {_md_cell(run.status)} |",
             f"| Accuracy | **{accuracy}%** ({ok}/{n}) |",
             f"| Avg TPS | {stats['avg_tps']} |",
             f"| Avg TTFT | {stats['avg_ttft']}s |",
@@ -222,14 +335,14 @@ def export_run_markdown(run_id_str: str) -> tuple[str | None, str]:
             "",
             "| Setting | Value |",
             "|---------|-------|",
-            f"| Temperature | {cfg['temperature'] if cfg['temperature'] != '' else 'default'} |",
-            f"| Max Tokens | {cfg['max_tokens'] if cfg['max_tokens'] != '' else 'default'} |",
-            f"| System Prompt | {cfg['system_prompt'] or '—'} |",
-            f"| Quick Test | {cfg['quick_test']} |",
-            f"| Repetition Detection Off | {cfg['repetition_detection_off']} |",
-            f"| Context Length | {cfg['context_length'] if cfg['context_length'] != '' else '—'} |",
-            f"| API URL | `{cfg['api_url'] or '—'}` |",
-            f"| Batch | `{cfg['batch_id'] or '—'}` |",
+            f"| Temperature | {_md_cell(cfg['temperature']) if cfg['temperature'] != '' else 'default'} |",
+            f"| Max Tokens | {_md_cell(cfg['max_tokens']) if cfg['max_tokens'] != '' else 'default'} |",
+            f"| System Prompt | {_md_cell(cfg['system_prompt']) if cfg['system_prompt'] else '—'} |",
+            f"| Quick Test | {_md_cell(cfg['quick_test'])} |",
+            f"| Repetition Detection Off | {_md_cell(cfg['repetition_detection_off'])} |",
+            f"| Context Length | {_md_cell(cfg['context_length']) if cfg['context_length'] != '' else '—'} |",
+            f"| API URL | `{_md_code(cfg['api_url'] or '—')}` |",
+            f"| Batch | `{_md_code(cfg['batch_id'] or '—')}` |",
             "",
         ]
 
@@ -238,10 +351,10 @@ def export_run_markdown(run_id_str: str) -> tuple[str | None, str]:
         lines.append("| Task | Correct | TPS | TTFT (s) | Think | Resp | Error |")
         lines.append("|------|---------|-----|----------|-------|------|-------|")
         for r in results:
-            err = (r.error_message or "").replace("|", "\\|").replace("\n", " ")[:120]
+            err = _md_cell((r.error_message or "")[:120])
             mark = "PASS" if r.correct else "FAIL"
             lines.append(
-                f"| {r.task_id or 'unknown'} | {mark} | {r.tps or 0} | "
+                f"| {_md_cell(r.task_id or 'unknown')} | {mark} | {r.tps or 0} | "
                 f"{r.ttft or 0} | {r.thinking_tokens or 0} | "
                 f"{r.response_tokens or 0} | {err} |"
             )
@@ -251,30 +364,23 @@ def export_run_markdown(run_id_str: str) -> tuple[str | None, str]:
             lines.append(f"## Failed Samples — Full Detail ({len(failed)})")
             lines.append("")
             for r in failed:
-                task = r.task_id or "unknown"
+                task = _md_line(r.task_id or "unknown")
                 lines.append(f"### {task}")
                 lines.append("")
                 if r.error_message:
-                    lines.append(f"**Error:** {r.error_message}")
+                    lines.append(f"**Error:** {_md_line(r.error_message)}")
                     lines.append("")
-                lines.append("**Prompt:**")
-                lines.append("")
-                lines.append("```")
-                lines.append(r.prompt or "")
-                lines.append("```")
-                lines.append("")
-                lines.append("**Model Response:**")
-                lines.append("")
-                lines.append("```")
-                lines.append(r.raw_response or "")
-                lines.append("```")
-                lines.append("")
-                if r.extracted_code:
-                    lines.append("**Extracted Code:**")
+                for label, content in (("**Prompt:**", r.prompt),
+                                       ("**Model Response:**", r.raw_response),
+                                       ("**Extracted Code:**", r.extracted_code)):
+                    if label == "**Extracted Code:**" and not r.extracted_code:
+                        continue
+                    fence = _md_fence(content or "")
+                    lines.append(label)
                     lines.append("")
-                    lines.append("```")
-                    lines.append(r.extracted_code)
-                    lines.append("```")
+                    lines.append(fence)
+                    lines.append(content or "")
+                    lines.append(fence)
                     lines.append("")
 
         if errors and len(errors) != len(failed):
@@ -283,13 +389,13 @@ def export_run_markdown(run_id_str: str) -> tuple[str | None, str]:
                 lines.append(f"## Errors (correct but with warnings) ({len(err_only)})")
                 lines.append("")
                 for r in err_only[:10]:
-                    lines.append(f"- **{r.task_id}**: {(r.error_message or '')[:120]}")
+                    lines.append(f"- **{_md_line(r.task_id)}**: {_md_line((r.error_message or '')[:120])}")
                 lines.append("")
 
         if run.notes:
             lines.append("## Notes")
             lines.append("")
-            lines.append(run.notes)
+            lines.append(_md_line(run.notes))
             lines.append("")
 
         lines.append("---")
@@ -323,22 +429,22 @@ def export_all_history_markdown() -> tuple[str | None, str]:
     ]
 
     for _, row in df.iterrows():
-        rid = row.get("Run ID", "")
-        model = row.get("Model", "")
-        bench = row.get("Benchmark", "")
-        status = row.get("Status", "")
-        correct = row.get("Correct", "")
-        total = row.get("Total", "")
-        acc = row.get("Accuracy", "")
-        tps = row.get("Avg TPS", "")
-        ttft = row.get("Avg TTFT", "")
-        prompt_tps = row.get("Avg Prompt TPS", "")
-        tokens = row.get("Total Tokens", "")
-        think = row.get("Thinking Tokens", "")
-        resp = row.get("Response Tokens", "")
-        duration = row.get("Duration", "")
-        date = row.get("Created", "")
-        notes = str(row.get("Notes", "")).replace("|", "\\|").replace("\n", " ")
+        rid = _md_cell(row.get("Run ID", ""))
+        model = _md_cell(row.get("Model", ""))
+        bench = _md_cell(row.get("Benchmark", ""))
+        status = _md_cell(row.get("Status", ""))
+        correct = _md_cell(row.get("Correct", ""))
+        total = _md_cell(row.get("Total", ""))
+        acc = _md_cell(row.get("Accuracy", ""))
+        tps = _md_cell(row.get("Avg TPS", ""))
+        ttft = _md_cell(row.get("Avg TTFT", ""))
+        prompt_tps = _md_cell(row.get("Avg Prompt TPS", ""))
+        tokens = _md_cell(row.get("Total Tokens", ""))
+        think = _md_cell(row.get("Thinking Tokens", ""))
+        resp = _md_cell(row.get("Response Tokens", ""))
+        duration = _md_cell(row.get("Duration", ""))
+        date = _md_cell(row.get("Created", ""))
+        notes = _md_cell(row.get("Notes", ""))
         lines.append(
             f"| {rid} | {model} | {bench} | {status} | {correct} | {total} | "
             f"{acc} | {tps} | {ttft} | {prompt_tps} | {tokens} | {think} | "
@@ -356,10 +462,11 @@ def export_all_history_markdown() -> tuple[str | None, str]:
             if not run:
                 continue
             cfg = _run_params_for_export(run)
-            results = db.query(Result).filter(Result.run_id == rid).order_by(Result.id).all()
+            results = [r for r in db.query(Result).filter(Result.run_id == rid).order_by(Result.id).all()
+                       if r.task_id not in _AGGREGATE_TASK_IDS]
             stats = _compute_result_stats(results)
             failed = [r for r in results if not r.correct]
-            lines.append(f"## Run #{rid} — {run.model_name} / {run.benchmark_name}")
+            lines.append(f"## Run #{_md_line(rid)} — {_md_line(run.model_name)} / {_md_line(run.benchmark_name)}")
             lines.append("")
             lines.append(
                 f"Status `{run.status}` · Accuracy **{stats['accuracy']}%** "
@@ -370,26 +477,26 @@ def export_all_history_markdown() -> tuple[str | None, str]:
             )
             lines.append("")
             lines.append(
-                f"Temperature `{cfg['temperature'] if cfg['temperature'] != '' else 'default'}` · "
-                f"Max tokens `{cfg['max_tokens'] if cfg['max_tokens'] != '' else 'default'}` · "
-                f"Quick test `{cfg['quick_test']}` · "
-                f"Repetition detection off `{cfg['repetition_detection_off']}` · "
-                f"Context `{cfg['context_length'] if cfg['context_length'] != '' else '—'}` · "
-                f"Batch `{cfg['batch_id'] or '—'}`"
+                f"Temperature `{_md_line(cfg['temperature']) if cfg['temperature'] != '' else 'default'}` · "
+                f"Max tokens `{_md_line(cfg['max_tokens']) if cfg['max_tokens'] != '' else 'default'}` · "
+                f"Quick test `{_md_line(cfg['quick_test'])}` · "
+                f"Repetition detection off `{_md_line(cfg['repetition_detection_off'])}` · "
+                f"Context `{_md_line(cfg['context_length']) if cfg['context_length'] != '' else '—'}` · "
+                f"Batch `{_md_line(cfg['batch_id'] or '—')}`"
             )
             lines.append("")
             if cfg["system_prompt"]:
-                lines.append(f"System prompt: {cfg['system_prompt']}")
+                lines.append(f"System prompt: {_md_line(cfg['system_prompt'])}")
                 lines.append("")
             if run.notes:
-                lines.append(f"Notes: {run.notes}")
+                lines.append(f"Notes: {_md_line(run.notes)}")
                 lines.append("")
             if failed:
                 lines.append(f"Failed samples ({len(failed)}):")
                 lines.append("")
                 for r in failed:
-                    err = (r.error_message or "wrong answer").replace("\n", " ")[:200]
-                    lines.append(f"- **{r.task_id or 'unknown'}**: {err}")
+                    err = _md_line((r.error_message or "wrong answer")[:200])
+                    lines.append(f"- **{_md_line(r.task_id or 'unknown')}**: {err}")
                 lines.append("")
 
     lines.extend(["---", "*Generated by BenchMax*"])
@@ -468,8 +575,10 @@ def build_trusted_card(run_id: int) -> dict:
         n = len(rows) or 1
         think_sum = sum((r[0] or 0) for r in rows)
         resp_sum = sum((r[1] or 0) for r in rows)
+        token_vals = [(r[0] or 0) + (r[1] or 0) for r in rows]
         ttfts = [r[2] for r in rows if r[2]]
         avg_tok = round((think_sum + resp_sum) / n, 1)
+        med_tok = round(statistics.median(token_vals), 1) if token_vals else 0
         avg_ttft = round(sum(ttfts) / len(ttfts), 3) if ttfts else 0.0
 
     # Live model specs (best effort)
@@ -550,7 +659,7 @@ def build_trusted_card(run_id: int) -> dict:
         f"Context: {_fmt_ctx_k(max_ctx)} max / {_fmt_ctx_k(loaded_ctx)} loaded\n"
         f"Hardware: {hw_str}\n"
         f"Benchmark: Run #{run_id} {benchmark} \u2014 {acc_str}% ({correct}/{total}, {tps_str} tps){flags}\n"
-        f"Tokens: {avg_tok} avg (think {think_pct}% \u00b7 resp {resp_pct}%) | TTFT avg {avg_ttft:.3f}s | Prompt {f'{prompt_tps:g} t/s' if prompt_tps else 'n/a'}"
+        f"Tokens: {avg_tok} avg / {med_tok} med (think {think_pct}% \u00b7 resp {resp_pct}%) | TTFT avg {avg_ttft:.3f}s | Prompt {f'{prompt_tps:g} t/s' if prompt_tps else 'n/a'}"
     )
     return {
         "run_id": run_id,
@@ -574,6 +683,7 @@ def build_trusted_card(run_id: int) -> dict:
         "avg_tps": tps,
         "avg_prompt_tps": prompt_tps,
         "avg_tokens": avg_tok,
+        "median_tokens": med_tok,
         "think_pct": think_pct,
         "resp_pct": resp_pct,
         "avg_ttft": avg_ttft,
@@ -616,19 +726,14 @@ def generate_diff(run_id_str: str, task_id: str) -> str:
                 extracted = html_mod.escape((result.extracted_code or "")[:2000])
                 raw = html_mod.escape((result.raw_response or "")[:4000])
                 return (
-                    '<div style="font-family:system-ui,sans-serif;padding:16px;border-radius:8px;'
-                    'background:#1e293b;border:1px solid #334155">'
-                    f'<div style="color:#94a3b8;font-size:13px;margin-bottom:12px">'
+                    '<div class="diff-panel">'
+                    f'<div class="diff-caption">'
                     f'Benchmark <b>{safe_bench}</b> is no longer available (removed or renamed) — '
                     'showing stored model output without expected answer.</div>'
-                    f'<div style="color:#64748b;font-size:11px;text-transform:uppercase;letter-spacing:0.05em;margin-bottom:6px">Prompt</div>'
-                    f'<pre style="padding:10px;background:#0f172a;color:#94a3b8;border-radius:6px;'
-                    'font-size:11px;white-space:pre-wrap;word-break:break-word;max-height:200px;overflow:auto;margin-bottom:12px">'
-                    f'{prompt}</pre>'
-                    f'<div style="color:#64748b;font-size:11px;text-transform:uppercase;letter-spacing:0.05em;margin-bottom:6px">Model Answer</div>'
-                    f'<pre style="padding:10px;background:#0f172a;color:#e2e8f0;border-radius:6px;'
-                    'font-size:12px;white-space:pre-wrap;word-break:break-word;max-height:300px;overflow:auto">'
-                    f'{extracted or raw}</pre>'
+                    '<div class="diff-label">Prompt</div>'
+                    f'<pre class="diff-code" style="max-height:200px;margin-bottom:12px">{prompt}</pre>'
+                    '<div class="diff-label">Model Answer</div>'
+                    f'<pre class="diff-code">{extracted or raw}</pre>'
                     '</div>'
                 )
             try:

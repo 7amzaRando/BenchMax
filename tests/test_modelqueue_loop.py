@@ -98,6 +98,30 @@ def _run_queue(models, behaviors, unload_fail=False):
     return qid, client, calls
 
 
+def _run_queue_load_failure(model_id, body="boom"):
+    """Run the queue loop with a client whose load_model returns HTTP 500."""
+    from backend.operations import _run_model_queue_in_thread
+
+    class _FailLoadClient:
+        def __init__(self):
+            self._rep_disabled = False
+
+        async def load_model(self, model):
+            return {"status_code": 500, "body": body}
+
+        async def unload_model(self, model):
+            return {"status_code": 200}
+
+        async def aclose(self):
+            return None
+
+    qid = str(uuid.uuid4())
+    with patch("backend.ops.modelqueue._make_client", return_value=_FailLoadClient()), \
+         patch("backend.ops.modelqueue.time.sleep", return_value=None):
+        _run_model_queue_in_thread(qid, [(model_id, ["MMLU-Pro"])], API_URL, "", 0.0, 2048, "", True)
+    return qid
+
+
 def _run_statuses(qid):
     from backend.database import Run, get_db
 
@@ -159,3 +183,64 @@ class TestModelQueueLoop:
         # idle so a new queue can start (terminal "halted" is transient).
         assert client.unloaded == ["m-halt-1"]
         assert get_model_queue_state()["status"] == "idle"
+
+    def test_start_after_failure_gets_fully_fresh_state(self):
+        from backend.operations import (
+            _model_queue_lock,
+            _model_queue_state,
+            get_model_queue_state,
+            start_model_queue,
+        )
+
+        # A failing load leaves the failure message in the shared state…
+        failed_qid = _run_queue_load_failure("qwen3.5-0.8b")
+        failed_state = get_model_queue_state()
+        assert "Failed to load qwen3.5-0.8b" in failed_state["message"]
+        assert failed_state["status"] == "idle"
+
+        # …and a finished queue can leave run_id + computed stat keys in the
+        # shared dict (get_model_queue_state() injects them into its response).
+        # Seed exactly that leaked state from the old queue.
+        with _model_queue_lock:
+            _model_queue_state.update({
+                "run_id": 4242,
+                "accuracy": "72%",
+                "sample_progress": 18,
+                "total_samples": 25,
+                "avg_tps": 63.0,
+                "avg_ttft": 0.3,
+                "token_stats": "in 900 / out 400",
+                "benchmarks_per_model": {"old-model": ["MMLU-Pro"]},
+                "current_model_index": 4,
+                "total_models": 7,
+                "skip_model": True,
+            })
+
+        # Start a new queue without letting the thread run (capture it), so the
+        # state inspected right after start reflects start_model_queue() itself.
+        captured = {}
+
+        class _FakeThread:
+            def __init__(self, target=None, args=None, daemon=None):
+                captured["args"] = args
+
+            def start(self):
+                captured["started"] = True
+
+        with patch("backend.ops.modelqueue.threading.Thread", _FakeThread):
+            qid, _msg = start_model_queue([("fresh-model", ["MMLU-Pro"])], API_URL, quick_test=True)
+        assert captured.get("started") is True
+        assert qid != failed_qid
+
+        fresh = get_model_queue_state()
+        assert "Failed to load" not in fresh["message"]
+        assert "fresh-model" in fresh["message"]  # e.g. "Loading fresh-model..."
+        assert fresh["status"] in ("running", "pending")
+        assert fresh["queue_id"] == qid
+        assert fresh["models"] == ["fresh-model"]
+        assert fresh["total_models"] == 1 and fresh["current_model_index"] == 0
+        assert fresh["benchmarks_per_model"] == {}
+        assert fresh["skip_model"] is False
+        assert "run_id" not in fresh
+        for key in ("accuracy", "sample_progress", "total_samples", "avg_tps", "avg_ttft", "token_stats"):
+            assert fresh.get(key) is None, key

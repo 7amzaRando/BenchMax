@@ -21,9 +21,11 @@ from backend.ops.state import (  # noqa: E402
 )
 
 from backend.ops.bench import (
+    _build_run_params,
     _instantiate_benchmark,
     _make_client,
     _run_async,
+    benchmark_exists,
 )
 from backend.ops.stats import (
     _build_token_stats_str,
@@ -32,6 +34,41 @@ from backend.ops.stats import (
 
 logger = logging.getLogger(__name__)
 
+
+def _fresh_model_queue_state(queue_id: str, model_benchmarks: list[tuple[str, list[str]]]) -> dict:
+    """Completely fresh ``_model_queue_state`` payload for a new model queue.
+
+    A previous queue can leave stale keys behind: a lingering failure message,
+    a ``run_id`` pointing at the old queue's last run (which made
+    ``get_model_queue_state()`` inject that run's stats into the new queue's
+    ``/api/model-queue/active`` response), ``benchmarks_per_model`` entries for
+    old models, or a pending ``skip_model``. Building a brand-new dict avoids
+    carrying any of that over.
+
+    The stat keys (accuracy, sample_progress, total_samples, avg_tps, avg_ttft,
+    token_stats) are intentionally absent: ``get_model_queue_state()`` computes
+    them per-response from ``run_id``, so with ``run_id`` reset there is no
+    stale stats source. Emitting them as nulls instead would make the frontend
+    render its stats block with literal "null" values.
+
+    Provider credentials (``api_url``/``api_key``) are deliberately NOT part of
+    this payload: the state dict is returned verbatim by
+    ``GET /api/model-queue/active``, so anything stored here is broadcast to
+    the UI, CLI and any LAN client. The queue thread closes over the raw
+    credentials argument instead (see ``_run_model_queue_in_thread``).
+    """
+    first_model = model_benchmarks[0][0] if model_benchmarks else ""
+    return {
+        "queue_id": queue_id,
+        "models": [m for m, _ in model_benchmarks],
+        "current_model_index": 0,
+        "total_models": len(model_benchmarks),
+        "benchmarks_per_model": {},
+        "current_benchmark": f"Loading {first_model}...",
+        "status": "running",
+        "message": f"Loading {first_model}...",
+        "skip_model": False,
+    }
 
 
 def _queue_skip_model_requested() -> bool:
@@ -61,6 +98,8 @@ def _run_model_queue_in_thread(
     quick_test: bool,
     disable_rep_detection: bool = False,
     context_length: Optional[int] = None,
+    stream_timeout: Optional[float] = None,
+    stream_retries: Optional[int] = None,
 ):
     """
     Loops through (model, benchmarks) pairs: loads model via LM Studio API, runs all benchmarks
@@ -71,13 +110,26 @@ def _run_model_queue_in_thread(
     client = _make_client(api_url, api_key)
 
     with _model_queue_lock:
-        _model_queue_state["queue_id"] = queue_id
-        _model_queue_state["models"] = [m for m, _ in model_benchmarks]
-        _model_queue_state["total_models"] = len(model_benchmarks)
-        _model_queue_state["status"] = "running"
-        _model_queue_state["api_url"] = api_url
-        _model_queue_state["api_key"] = api_key
+        _model_queue_state.clear()
+        _model_queue_state.update(_fresh_model_queue_state(queue_id, model_benchmarks))
 
+    # Never overlap with a running benchmark: wait for idle before touching
+    # the GPU. The model queue loads/unloads models on demand, and a fresh
+    # run starting concurrently would race the load (or hit LM Studio while
+    # the wrong model is loaded). Escape hatch: halting works while waiting.
+    with _model_queue_lock:
+        _model_queue_state["status"] = "pending"
+        _model_queue_state["message"] = "Waiting for the active run to finish…"
+    while True:
+        with _state._active_threads_lock:
+            idle = not _state._active_threads
+        if idle or _queue_halted():
+            break
+        time.sleep(1)
+    if not _queue_halted():
+        with _model_queue_lock:
+            _model_queue_state["status"] = "running"
+            _model_queue_state["message"] = ""
     try:
         for mi, (model_id, benches) in enumerate(model_benchmarks):
             if _queue_halted():
@@ -123,13 +175,10 @@ def _run_model_queue_in_thread(
             with get_db() as db:
                 run_ids_for_model = []
                 for bn in benches:
-                    mparams = {"api_url": api_url, "max_completion_tokens": max_tokens, "system_prompt": sys_prompt}
-                    if temp is not None:
-                        mparams["temperature"] = temp
-                    mparams["quick_test"] = quick_test
-                    mparams["disable_repetition_detection"] = disable_rep_detection
-                    if context_length is not None:
-                        mparams["context_length"] = context_length
+                    mparams = _build_run_params(
+                        api_url, max_tokens, sys_prompt, temp, quick_test,
+                        disable_rep_detection, context_length, stream_timeout, stream_retries,
+                    )
                     run = Run(
                         model_name=model_id,
                         benchmark_name=bn,
@@ -185,7 +234,24 @@ def _run_model_queue_in_thread(
 
                         client._rep_disabled = params.get("disable_repetition_detection", False)
                         bench = _instantiate_benchmark(bn, db2, client, quick_test)
-                        _run_async(bench.run_evaluation(run_rec.id, params))
+                        from backend.telemetry.run_sampler import start_run_sampler, stop_run_sampler
+                        start_run_sampler(run_rec.id)
+
+                        async def _run_and_close():
+                            # Close the pool in the scope that used it; a
+                            # fresh-loop aclose() only sees dead loops.
+                            try:
+                                await bench.run_evaluation(run_rec.id, params)
+                            finally:
+                                try:
+                                    await client.aclose()
+                                except Exception:
+                                    logger.warning("Model queue: error closing HTTP client", exc_info=True)
+
+                        try:
+                            _run_async(_run_and_close())
+                        finally:
+                            stop_run_sampler(run_rec.id)
                     except Exception as e:
                         logger.error(f"Model queue benchmark error ({model_id} / {bn}): {e}", exc_info=True)
                         try:
@@ -217,26 +283,33 @@ def _run_model_queue_in_thread(
         _was_halted = _queue_halted()
         with _model_queue_lock:
             if _model_queue_state["status"] == "halted":
-                _model_queue_state["message"] = "Model queue halted."
+                _model_queue_state["message"] = "Queue halted."
             elif _model_queue_state["status"] != "failed":
                 _model_queue_state["status"] = "completed"
                 _model_queue_state["message"] = f"All {len(model_benchmarks)} model(s) completed."
+    except Exception as e:
+        # Crash path: an unexpected exception must not leave the queue stuck on
+        # status="running" with a stale "Loading X..." message. Mark it failed
+        # (keeping the real reason) unless the user asked to halt — the finally
+        # block then runs the usual failed/halted cleanup (leftover PENDING
+        # runs → FAILED, state reset to idle so a new queue can start).
+        logger.exception(f"Model queue crashed: {e}")
+        with _model_queue_lock:
+            if _model_queue_state.get("status") != "halted":
+                _model_queue_state["status"] = "failed"
+                _model_queue_state["message"] = f"Queue failed: {e}"
     finally:
         # Halt cleanup: unload current model, reset global state
         if _queue_halted():
             model_to_unload = None
-            api_url_halt = "http://127.0.0.1:1234/v1"
-            api_key_halt = ""
             with _model_queue_lock:
                 idx = _model_queue_state.get("current_model_index", 0)
                 models = _model_queue_state["models"]
                 if idx < len(models):
                     model_to_unload = models[idx]
-                api_url_halt = _model_queue_state.get("api_url", api_url_halt)
-                api_key_halt = _model_queue_state.get("api_key", "")
             if model_to_unload:
                 try:
-                    halt_client = _make_client(api_url_halt, api_key_halt)
+                    halt_client = _make_client(api_url, api_key)
                     _run_async(halt_client.unload_model(model_to_unload))
                     logger.info(f"Halt cleanup: unloaded model {model_to_unload}")
                 except Exception as e:
@@ -246,8 +319,12 @@ def _run_model_queue_in_thread(
                 _model_queue_state["queue_id"] = None
                 _model_queue_state.pop("run_id", None)
             with _batch_lock:
-                _state._active_batch_id = None
-                _state._batch_start_time = None
+                # Only clear the batch marker if it points at THIS queue (a
+                # queue run resumed via resume_run stores the queue's id as
+                # the batch marker) — never wipe an unrelated regular batch.
+                if _state._active_batch_id == queue_id:
+                    _state._active_batch_id = None
+                    _state._batch_start_time = None
         elif _model_queue_state.get("status") == "failed":
             # A load error killed the queue — mark leftover PENDING runs as
             # FAILED so they're not stuck in limbo, then reset to idle so a
@@ -272,12 +349,21 @@ def _run_model_queue_in_thread(
                 _model_queue_state["queue_id"] = None
                 _model_queue_state.pop("run_id", None)
             with _batch_lock:
-                _state._active_batch_id = None
-                _state._batch_start_time = None
+                if _state._active_batch_id == qid:
+                    _state._active_batch_id = None
+                    _state._batch_start_time = None
         try:
             _run_async(client.aclose())
         except Exception as e_close:
             logger.warning(f"Error closing HTTP client: {e_close}")
+        # Queue finished (completed/halted/failed) — start the next queued
+        # run if one is waiting. The resume drain only fires from benchmark
+        # threads, so the model queue triggers it explicitly.
+        try:
+            from backend.ops.lifecycle import _drain_resume_queue
+            _drain_resume_queue()
+        except Exception:
+            logger.warning("Model queue: resume-queue drain failed", exc_info=True)
 
 
 def start_model_queue(
@@ -290,6 +376,8 @@ def start_model_queue(
     quick_test: bool = False,
     disable_rep_detection: bool = False,
     context_length: Optional[int] = None,
+    stream_timeout: Optional[float] = None,
+    stream_retries: Optional[int] = None,
 ) -> tuple[str, str]:
     """Start a model queue — multiple models, each running all benchmarks sequentially.
 
@@ -313,14 +401,32 @@ def start_model_queue(
     """
     if not model_benchmarks:
         return "", "No models selected."
+    unknown = sorted({bn for _m, benches in model_benchmarks for bn in benches if not benchmark_exists(bn)})
+    if unknown:
+        return "", f"Unknown benchmark(s): {', '.join(unknown)}"
+
+    # Refuse to start a second queue while one is live — otherwise two
+    # queue threads would race to load different models onto the same GPU.
+    with _model_queue_lock:
+        status = _model_queue_state.get("status")
+        if status in ("running", "pending", "loading"):
+            current = _model_queue_state.get("models", ["?"])
+            return "", f"A model queue is already running ({current[0] if current else '?'}…). Halt it first."
 
     queue_id = str(uuid.uuid4())
     total_models = len(model_benchmarks)
     total_benches = sum(len(b) for _, b in model_benchmarks)
 
+    # Reset the shared state to a fully fresh payload BEFORE the thread starts,
+    # so /api/model-queue/active never reports the previous queue's leftovers
+    # (failure message, stale run stats, old benchmark map) even for one poll.
+    with _model_queue_lock:
+        _model_queue_state.clear()
+        _model_queue_state.update(_fresh_model_queue_state(queue_id, model_benchmarks))
+
     thread = threading.Thread(
         target=_run_model_queue_in_thread,
-        args=(queue_id, model_benchmarks, api_url, api_key, temp, max_tokens, sys_prompt, quick_test, disable_rep_detection, context_length),
+        args=(queue_id, model_benchmarks, api_url, api_key, temp, max_tokens, sys_prompt, quick_test, disable_rep_detection, context_length, stream_timeout, stream_retries),
         daemon=True,
     )
     thread.start()
@@ -337,6 +443,10 @@ def get_model_queue_state() -> dict:
     """
     with _model_queue_lock:
         state = dict(_model_queue_state)
+    # Belt-and-braces: never broadcast credentials, even if a future edit
+    # re-adds them to the shared dict.
+    state.pop("api_key", None)
+    state.pop("api_url", None)
     run_id = state.get("run_id")
     if run_id and state.get("status") in ("running", "completed", "failed"):
         with get_db() as db:

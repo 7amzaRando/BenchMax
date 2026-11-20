@@ -67,6 +67,11 @@ from backend.ops.stats import (  # noqa: E402,F401
     get_depth_results,
     build_poll_payload,
     poll,
+    load_retry_chain,
+    resolve_retry_root,
+    compute_effective_stats,
+    get_retry_summary,
+    get_run_telemetry,
 )
 from backend.ops.lifecycle import (  # noqa: E402,F401
     _start_benchmark_thread,
@@ -77,6 +82,10 @@ from backend.ops.lifecycle import (  # noqa: E402,F401
     resume_run,
     halt_run,
     update_run_notes,
+    retry_failed_samples,
+    list_queued_resumes,
+    cancel_queued_resume,
+    move_queued_resume,
 )
 from backend.ops.modelqueue import (  # noqa: E402,F401
     _queue_skip_model_requested,
@@ -166,6 +175,7 @@ __all__ = [
     "_build_run_params", "_make_client", "_run_async", "_instantiate_benchmark",
     "telemetry_history", "MAX_HISTORY_LEN", "_EMA_ALPHA",
     "poll", "trigger_run", "start_batch", "pause_run", "resume_run", "halt_run",
+    "list_queued_resumes", "cancel_queued_resume", "move_queued_resume",
     "start_model_queue", "get_model_queue_state", "halt_model_queue", "skip_current_model",
     "connect_lm_studio", "check_benchmark_readiness",
     "load_history", "load_run_details", "load_batch_summary", "load_leaderboard",
@@ -179,6 +189,8 @@ __all__ = [
     "register_webhook", "list_webhooks", "delete_webhook", "fire_run_webhook",
     "save_lb_api_key", "load_lb_settings", "sync_to_online_leaderboard",
     "get_run_status", "get_run_meta", "update_run_notes", "get_depth_results", "build_poll_payload",
+    "retry_failed_samples", "load_retry_chain", "resolve_retry_root",
+    "compute_effective_stats", "get_retry_summary", "get_run_telemetry",
     "get_version_info", "clear_version_cache", "is_newer", "get_mcp_info",
     "install_mcp_configs", "MCP_CLIENTS",
 ]

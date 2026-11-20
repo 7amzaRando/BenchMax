@@ -5,21 +5,24 @@ import logging
 
 import pandas as pd
 from sqlalchemy import func as sa_func
-from sqlalchemy.orm import joinedload
+from sqlalchemy.orm import joinedload, load_only as sa_load_only
 
 from backend.database import Run, Result, get_db
 
+import backend.ops.state as _state  # noqa: E402
 from backend.ops.state import (  # noqa: E402
     _halt_events,
     _halt_events_lock,
     _active_threads,
     _active_threads_lock,
+    _batch_lock,
 )
 
 from backend.ops.stats import (
     _add_scoring_columns, _backfill_category_map, _build_aggregated_token_chart,
     _build_batch_latency_chart, _build_per_category_chart, _build_tps_histogram,
     _build_ttft_histogram, _compute_batch_stats_sql, _compute_result_stats,
+    _result_views,
     _stored_result_category,
 )
 
@@ -31,7 +34,7 @@ def load_history(offset: int = 0, limit: int = 0) -> tuple[pd.DataFrame, int]:
 
     Returns a DataFrame with columns: Run ID, Model, Benchmark, Status, Progress,
     Correct, Total, Accuracy, Needles (+Raw), Avg TPS, Avg TTFT, Avg Prompt TPS,
-    Avg Tokens, Total Tokens, Thinking Tokens, Response Tokens, Context Length
+    Avg Tokens, Median Tokens, Total Tokens, Thinking Tokens, Response Tokens, Context Length
     (+Raw, K), Temperature, Max Tokens, System Prompt, Quick Test,
     Repetition Detection Off, API URL, Duration, Batch, Notes, Created.
     Supports pagination via offset/limit parameters.
@@ -44,8 +47,12 @@ def load_history(offset: int = 0, limit: int = 0) -> tuple[pd.DataFrame, int]:
         Tuple of (history_df, total_count).
     """
     with get_db() as db:
-        base = db.query(Run).filter(Run.status != "PENDING").order_by(Run.id.desc())
-        total = db.query(sa_func.count(Run.id)).filter(Run.status != "PENDING").scalar()
+        # PENDING runs were previously hidden from History, making an
+        # in-flight or interrupted retry pass indistinguishable from
+        # "deleted". Show them with a PENDING badge; a stale PENDING row is
+        # flipped to PAUSED at startup by the main.py sweep.
+        base = db.query(Run).order_by(Run.id.desc())
+        total = db.query(sa_func.count(Run.id)).scalar()
         if limit > 0:
             runs = base.offset(offset).limit(limit).all()
         else:
@@ -57,7 +64,9 @@ def load_history(offset: int = 0, limit: int = 0) -> tuple[pd.DataFrame, int]:
         niahs_ids = [r.id for r in runs if r.benchmark_name == "NIAHS"]
         if niahs_ids:
             try:
-                niahs_results = db.query(Result).filter(Result.run_id.in_(niahs_ids)).all()
+                niahs_results = db.query(Result).options(
+                    sa_load_only(Result.run_id, Result.correct, Result.scoring_details)
+                ).filter(Result.run_id.in_(niahs_ids)).all()
                 tmp: dict[int, list[int]] = {rid: [0, 0] for rid in niahs_ids}
                 for res in niahs_results:
                     sd = None
@@ -82,11 +91,12 @@ def load_history(offset: int = 0, limit: int = 0) -> tuple[pd.DataFrame, int]:
                 logger.warning(f"Failed to compute NIAHS needle stats: {e}")
         rows = []
         for r in runs:
-            stats = batch_stats.get(r.id, {"total": 0, "correct": 0, "avg_tps": 0, "avg_ttft": 0, "avg_prompt_tps": 0, "total_tk": 0, "avg_tokens": 0, "accuracy": 0})
+            stats = batch_stats.get(r.id, {"total": 0, "correct": 0, "avg_tps": 0, "avg_ttft": 0, "avg_prompt_tps": 0, "total_tk": 0, "avg_tokens": 0, "median_tokens": 0.0, "accuracy": 0})
             n = stats["total"]
             ok = stats["correct"]
             total_tk = stats["total_tk"]
             avg_tokens = stats["avg_tokens"]
+            median_tokens = stats.get("median_tokens", 0.0)
             duration_str = "—"
             if r.status in ("COMPLETED", "FAILED", "HALTED") and r.updated_at and r.created_at:
                 diff_sec = int((r.updated_at - r.created_at).total_seconds())
@@ -143,6 +153,7 @@ def load_history(offset: int = 0, limit: int = 0) -> tuple[pd.DataFrame, int]:
                 "Avg TTFT": stats["avg_ttft"],
                 "Avg Prompt TPS": stats["avg_prompt_tps"],
                 "Avg Tokens": avg_tokens,
+                "Median Tokens": median_tokens,
                 "Total Tokens": total_tk,
                 "Thinking Tokens": stats.get("think_tk", 0),
                 "Response Tokens": stats.get("resp_tk", 0),
@@ -157,6 +168,8 @@ def load_history(offset: int = 0, limit: int = 0) -> tuple[pd.DataFrame, int]:
                 "API URL": params_dict.get("api_url", ""),
                 "Duration": duration_str,
                 "Batch": r.batch_id or "",
+                "Retry Of": params_dict.get("retry_of"),
+                "Retry Count": params_dict.get("retry_count") or 0,
                 "Notes": r.notes or "",
                 "Created": r.created_at.strftime("%Y-%m-%d %H:%M") if r.created_at else "",
             })
@@ -168,12 +181,24 @@ def load_run_details(run_id_str: str) -> tuple[str, pd.DataFrame, list, pd.DataF
     with get_db() as db:
         try:
             run_id = int(run_id_str)
-            run = db.query(Run).options(joinedload(Run.results)).filter(Run.id == run_id).first()
+            # load_only (method form): the per-sample table/charts never
+            # touch the big TEXT columns (prompt/raw_response/extracted_code).
+            # Skipping them keeps 10k-sample runs from loading hundreds of
+            # MB into memory just to slice the sample table at the API layer.
+            run = db.query(Run).options(joinedload(Run.results).load_only(
+                Result.id, Result.run_id, Result.task_id, Result.correct,
+                Result.error_message, Result.tps, Result.ttft,
+                Result.thinking_tokens, Result.response_tokens, Result.prompt_tokens,
+                Result.scoring_details,
+            )).filter(Run.id == run_id).first()
             if not run:
                 return "Run not found.", pd.DataFrame(), [], pd.DataFrame(), pd.DataFrame(), pd.DataFrame(), pd.DataFrame()
 
             results = run.results
-            stats = _compute_result_stats(results)
+            # Build the typed per-row view once: scoring_details is parsed
+            # exactly once per row, shared by stats/histograms/charts/table.
+            views = _result_views(results)
+            stats = _compute_result_stats(views)
             n = stats["total"]
             ok = stats["correct"]
             tps_vals = stats["tps_vals"]
@@ -192,49 +217,46 @@ def load_run_details(run_id_str: str) -> tuple[str, pd.DataFrame, list, pd.DataF
             if ctx_len_val is not None:
                 try:
                     ctx_int = int(ctx_len_val)
-                    ctx_line = f"Context Length: `{ctx_int:,} tokens ({ctx_int // 1024}K)`  \n"
+                    ctx_line = f"Context Length: {ctx_int:,} tokens ({ctx_int // 1024}K)  \n"
                 except Exception:
-                    ctx_line = f"Context Length: `{ctx_len_val}`  \n"
+                    ctx_line = f"Context Length: {ctx_len_val}  \n"
             elif run.benchmark_name == "NIAHS":
-                ctx_line = "Context Length: `65,536 tokens (64K)`  \n"
+                ctx_line = "Context Length: 65,536 tokens (64K)  \n"
 
             # For NIAHS, compute per-needle (expanded 5×3=15) accuracy in addition to strict sample accuracy.
             needle_line = ""
-            if run.benchmark_name == "NIAHS" and results:
+            if run.benchmark_name == "NIAHS" and views:
                 total_needles = 0
                 correct_needles = 0
-                for res in results:
-                    sd = None
-                    if res.scoring_details:
-                        try:
-                            sd = json.loads(res.scoring_details)
-                        except Exception:
-                            sd = None
+                for v in views:
+                    sd = v["scoring_details"]
                     if isinstance(sd, dict):
                         per = sd.get("per_depth_correct")
                         if isinstance(per, dict) and per:
                             total_needles += len(per)
-                            correct_needles += sum(1 for v in per.values() if v)
+                            correct_needles += sum(1 for depth_ok in per.values() if depth_ok)
                         elif "depth" in sd:
                             # legacy single-needle
                             total_needles += 1
-                            if res.correct:
+                            if v["correct"]:
                                 correct_needles += 1
                 if total_needles:
                     per_needle_pct = round(correct_needles / total_needles * 100, 1)
-                    needle_line = f"Needle Accuracy: `{correct_needles}/{total_needles} ({per_needle_pct}%)` — strict `{ok}/{n} samples ({round(ok/n*100, 1) if n else 0}%)`  \n"
+                    needle_line = f"Needle Accuracy: {correct_needles}/{total_needles} ({per_needle_pct}%) — strict {ok}/{n} samples ({round(ok/n*100, 1) if n else 0}%)  \n"
                     # Also enrich history stats: if user misses 1 of 5 in 1 of 3 samples,
                     # strict = 2/3 (66.7%), needle = 14/15 (93.3%). Both shown.
 
-            summary_md = (
-                f"**Run {run.id} — {run.benchmark_name}  \n"
-                f"Model: `{run.model_name}`  \n"
-                f"Status: **{run.status}**  |  "
-                f"Accuracy: **{ok}/{n} ({round(ok/n*100, 1) if n else 0}%)**  \n"
+            # Plain text, not markdown: the History detail pane renders this
+            # summary as a text node, so ** and ` would print literally.
+            summary = (
+                f"Run {run.id} — {run.benchmark_name}  \n"
+                f"Model: {run.model_name}  \n"
+                f"Status: {run.status}  |  "
+                f"Accuracy: {ok}/{n} ({round(ok/n*100, 1) if n else 0}%)  \n"
                 f"{ctx_line}"
                 f"{needle_line}"
-                f"Avg TPS: `{round(sum(tps_vals)/len(tps_vals), 1) if tps_vals else 0}`  |  "
-                f"Avg TTFT: `{round(sum(ttft_vals)/len(ttft_vals), 3) if ttft_vals else 0}s`  \n"
+                f"Avg TPS: {round(sum(tps_vals)/len(tps_vals), 1) if tps_vals else 0}  |  "
+                f"Avg TTFT: {round(sum(ttft_vals)/len(ttft_vals), 3) if ttft_vals else 0}s  \n"
                 f"Total Tokens: {total_tk}  "
                 f"(Thinking: {round(think_tk / (think_tk + resp_tk) * 100, 1) if (think_tk + resp_tk) else 0}%, "
                 f"Response: {round(resp_tk / (think_tk + resp_tk) * 100, 1) if (think_tk + resp_tk) else 0}%)  \n"
@@ -248,38 +270,43 @@ def load_run_details(run_id_str: str) -> tuple[str, pd.DataFrame, list, pd.DataF
             # easy/medium/hard). Skipped when every result already has one.
             cat_backfill: dict[str, str] = {}
             try:
-                if any(_stored_result_category(r) is None for r in results):
+                if any(_stored_result_category(v) is None for v in views):
                     cat_backfill = _backfill_category_map(
-                        run.benchmark_name, db, [r.task_id for r in results]
+                        run.benchmark_name, db, [v["task_id"] for v in views]
                     )
             except Exception:
                 logger.debug("Category backfill failed for run %s", run.id, exc_info=True)
-            for r in results:
+            from backend.ops.lifecycle import RETRY_AGGREGATE_TASK_IDS
+            for v in views:
+                # Aggregate BMS rollup rows are not graded samples — hide them
+                # from the table (they stay out of stats for the same reason).
+                if v["task_id"] in RETRY_AGGREGATE_TASK_IDS:
+                    continue
                 row = {
-                    "ID": r.id,
-                    "Task": r.task_id,
-                    "Correct": "✅" if r.correct else "❌",
-                    "TPS": round(r.tps, 1) if r.tps else 0,
-                    "TTFT (s)": round(r.ttft, 3) if r.ttft else 0,
-                    "Tokens": (r.thinking_tokens or 0) + (r.response_tokens or 0),
-                    "Thinking": r.thinking_tokens or 0,
-                    "Response": r.response_tokens or 0,
-                    "Error": (r.error_message or "")[:80] if r.error_message else "",
+                    "ID": v["id"],
+                    "Task": v["task_id"],
+                    "Correct": "✅" if v["correct"] else "❌",
+                    "TPS": round(v["tps"], 1) if v["tps"] else 0,
+                    "TTFT (s)": round(v["ttft"], 3) if v["ttft"] else 0,
+                    "Tokens": (v["thinking_tokens"] or 0) + (v["response_tokens"] or 0),
+                    "Thinking": v["thinking_tokens"],
+                    "Response": v["response_tokens"],
+                    "Error": (v["error_message"] or "")[:80] if v["error_message"] else "",
                 }
-                row = _add_scoring_columns(row, r)
-                if "category" not in row and r.task_id in cat_backfill:
-                    row["category"] = cat_backfill[r.task_id]
+                row = _add_scoring_columns(row, v)
+                if "category" not in row and v["task_id"] in cat_backfill:
+                    row["category"] = cat_backfill[v["task_id"]]
                 rows.append(row)
-                if not r.correct and r.task_id != "personal_bms_score" and r.task_id != "lite_bms_score":
-                    failed_tasks.append(r.task_id)
+                if not v["correct"] and v["task_id"] not in RETRY_AGGREGATE_TASK_IDS:
+                    failed_tasks.append(v["task_id"])
 
             samples_df = pd.DataFrame(rows) if rows else pd.DataFrame()
-            token_df = _build_aggregated_token_chart(results)
-            ttft_hist = _build_ttft_histogram(results)
-            tps_hist = _build_tps_histogram(results)
-            cat_chart = _build_per_category_chart(results, run.benchmark_name, backfill=cat_backfill)
+            token_df = _build_aggregated_token_chart(views)
+            ttft_hist = _build_ttft_histogram(views, stats=stats)
+            tps_hist = _build_tps_histogram(views, stats=stats)
+            cat_chart = _build_per_category_chart(views, run.benchmark_name, backfill=cat_backfill)
 
-            return summary_md, samples_df, failed_tasks, token_df, ttft_hist, tps_hist, cat_chart
+            return summary, samples_df, failed_tasks, token_df, ttft_hist, tps_hist, cat_chart
         except Exception as e:
             logger.error(f"load_run_details error: {e}", exc_info=True)
             return f"Error: {e}", pd.DataFrame(), [], pd.DataFrame(), pd.DataFrame(), pd.DataFrame(), pd.DataFrame()
@@ -299,14 +326,14 @@ def load_batch_summary(batch_id_str: str) -> tuple[pd.DataFrame, pd.DataFrame, p
         runs = db.query(Run).options(
             joinedload(Run.results).load_only(
                 Result.correct, Result.tps, Result.ttft,
-                Result.thinking_tokens, Result.response_tokens,
+                Result.thinking_tokens, Result.response_tokens, Result.prompt_tokens,
+                Result.scoring_details,
             )
         ).filter(Run.batch_id == batch_id_str).order_by(Run.id).all()
         summary_rows = []
         chart_rows = []
         for r in runs:
-            results = r.results
-            stats = _compute_result_stats(results)
+            stats = _compute_result_stats(r.results)
             summary_rows.append({
                 "Run ID": r.id,
                 "Benchmark": r.benchmark_name,
@@ -315,7 +342,7 @@ def load_batch_summary(batch_id_str: str) -> tuple[pd.DataFrame, pd.DataFrame, p
                 "Total": stats["total"],
                 "Accuracy": f"{stats['accuracy']}%" if stats["total"] else "0%",
                 "Avg TPS": stats["avg_tps"],
-                "Avg TTFT": f"{stats['avg_ttft']}s" if stats["ttft_vals"] else "0s",
+                "Avg TTFT": f"{stats['avg_ttft']}s" if stats["avg_ttft"] else "0s",
                 "Total Tokens": stats["total_tk"],
             })
             chart_rows.append({
@@ -349,7 +376,9 @@ def load_leaderboard() -> pd.DataFrame:
         niahs_ids = [r.id for r in runs if r.benchmark_name == "NIAHS"]
         if niahs_ids:
             try:
-                niahs_results = db.query(Result).filter(Result.run_id.in_(niahs_ids)).all()
+                niahs_results = db.query(Result).options(
+                    sa_load_only(Result.run_id, Result.correct, Result.scoring_details)
+                ).filter(Result.run_id.in_(niahs_ids)).all()
                 tmp: dict[int, list[int]] = {rid: [0, 0] for rid in niahs_ids}
                 for res in niahs_results:
                     sd = None
@@ -471,6 +500,13 @@ def delete_runs(run_ids_csv: str) -> tuple[pd.DataFrame, str]:
     ids = [int(x.strip()) for x in run_ids_csv.split(",") if x.strip().isdigit()]
     if not ids:
         return load_leaderboard(), "No valid run IDs provided."
+    # Signal any in-flight benchmark threads to stop before rows disappear
+    # underneath them; they check the event every sample iteration.
+    with _halt_events_lock:
+        for rid in ids:
+            ev = _halt_events.get(rid)
+            if ev is not None:
+                ev.set()
     with get_db() as db:
         try:
             runs = db.query(Run).filter(Run.id.in_(ids)).all()
@@ -502,17 +538,27 @@ def clear_all_history(confirm_text: str) -> tuple[pd.DataFrame, pd.DataFrame, st
         lb = load_leaderboard()
         return h, lb, "Type CONFIRM to clear all history."
 
+    # Stop in-flight threads so they don't write into deleted rows.
+    with _halt_events_lock:
+        for ev in _halt_events.values():
+            ev.set()
     with get_db() as db:
         try:
+            from backend.database import RunTelemetry
+            db.query(RunTelemetry).delete()  # bulk delete bypasses ORM cascades
             db.query(Result).delete()
             db.query(Run).delete()
             db.commit()
             # In-memory run state so the next poll doesn't re-serve
-            # deleted data or reference stale halt events.
+            # deleted data, reference stale halt events, or report a
+            # phantom active batch.
             with _halt_events_lock:
                 _halt_events.clear()
             with _active_threads_lock:
                 _active_threads.clear()
+            with _batch_lock:
+                _state._active_batch_id = None
+                _state._batch_start_time = None
             h = pd.DataFrame()
             lb = pd.DataFrame()
             return h, lb, "All history cleared."
@@ -531,22 +577,32 @@ def load_cross_comparison(run_ids_csv: str) -> tuple[pd.DataFrame, pd.DataFrame,
     """
     if not run_ids_csv:
         return pd.DataFrame(), pd.DataFrame(), pd.DataFrame()
-    ids = [int(x.strip()) for x in run_ids_csv.split(",") if x.strip().isdigit()]
+    # De-dupe, preserving the caller's requested order.
+    ids = list(dict.fromkeys(int(x.strip()) for x in run_ids_csv.split(",") if x.strip().isdigit()))
     if not ids:
         return pd.DataFrame(), pd.DataFrame(), pd.DataFrame()
     with get_db() as db:
         acc_rows = []
         lat_rows = []
         tok_rows = []
-        runs = db.query(Run).options(joinedload(Run.results)).filter(Run.id.in_(ids)).all()
+        # Stats need correct/tps/ttft/tokens + scoring_details (for the
+        # skipped-row accounting — there is no `skipped` column) and
+        # prompt_tokens (avg prompt t/s). Full TEXT columns are not fetched.
+        runs = db.query(Run).options(joinedload(Run.results).load_only(
+            Result.correct, Result.tps, Result.ttft,
+            Result.thinking_tokens, Result.response_tokens, Result.prompt_tokens,
+            Result.scoring_details,
+        )).filter(Run.id.in_(ids)).all()
+        order = {rid: i for i, rid in enumerate(ids)}
+        runs.sort(key=lambda r: order.get(r.id, len(order)))
         for run in runs:
-            results = run.results
-            stats = _compute_result_stats(results)
+            stats = _compute_result_stats(run.results)
             n = stats["total"]
             ok = stats["correct"]
             total_tk = stats["total_tk"]
             label = f"#{run.id} {run.benchmark_name}"
             acc_rows.append({
+                "Run ID": run.id,
                 "Run": label,
                 "Model": run.model_name,
                 "Benchmark": run.benchmark_name,
@@ -554,8 +610,10 @@ def load_cross_comparison(run_ids_csv: str) -> tuple[pd.DataFrame, pd.DataFrame,
                 "Accuracy": stats["accuracy"],
                 "Correct": ok,
                 "Total": n,
+                "Skipped": stats.get("skipped", 0),
             })
             lat_rows.append({
+                "Run ID": run.id,
                 "Run": label,
                 "Model": run.model_name,
                 "Benchmark": run.benchmark_name,
@@ -564,13 +622,18 @@ def load_cross_comparison(run_ids_csv: str) -> tuple[pd.DataFrame, pd.DataFrame,
                 "Avg Prompt TPS (t/s)": stats["avg_prompt_tps"],
             })
             tok_rows.append({
+                "Run ID": run.id,
                 "Run": label,
                 "Model": run.model_name,
                 "Benchmark": run.benchmark_name,
                 "Thinking": stats["think_tk"],
                 "Response": stats["resp_tk"],
-                "Total": total_tk,
+                # Renamed here (not just in the export) so the tokens frame is
+                # self-describing and merges/joins without colliding with the
+                # accuracy frame's "Total" (sample count).
+                "Total Tokens": total_tk,
                 "Avg Tokens/Sample": stats["avg_tokens"],
+                "Median Tokens/Sample": stats.get("median_tokens", 0.0),
             })
         return (
             pd.DataFrame(acc_rows) if acc_rows else pd.DataFrame(),

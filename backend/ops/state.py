@@ -28,6 +28,19 @@ _halt_events_lock = threading.Lock()
 _telemetry_lock = threading.Lock()
 _active_threads: dict[int, threading.Thread] = {}
 _active_threads_lock = threading.Lock()
+
+# --- Resume queue -----------------------------------------------------------
+# Resumed runs are queued FIFO and started one at a time. A resumed run is
+# only allowed to spawn its benchmark thread when no other benchmark thread is
+# registered (running or just registered); otherwise it stays PENDING in this
+# queue and ``_drain_resume_queue()`` starts it when a thread finishes. This
+# keeps two resumed runs from hammering a single local model server at once.
+# ``_resume_drain_lock`` makes the busy-check + pop + start atomic so two
+# threads finishing at the same instant can't both start a queued run, and a
+# thread registering is never half-visible to a drain.
+_resume_queue: list[dict] = []
+_resume_queue_lock = threading.Lock()
+_resume_drain_lock = threading.RLock()
 _ema_state: dict = {"cpu": 0.0, "gpu": 0.0}
 
 _model_queue_state: dict = {
@@ -67,26 +80,6 @@ def set_active_batch(batch_id: str | None, start_time: float | None = None) -> N
 def clear_active_batch() -> None:
     """Clear the active batch marker (thread-safe)."""
     set_active_batch(None, None)
-
-
-def get_active_batch() -> tuple[str | None, float | None]:
-    """Return (batch_id, start_time) snapshot (thread-safe)."""
-    with _batch_lock:
-        return _active_batch_id, _batch_start_time
-
-
-def append_telemetry(entry: dict) -> None:
-    """Append a telemetry sample, capping the ring in place (thread-safe).
-
-    In-place cap (``del``) keeps the list object identity stable so
-    ``from backend.ops.state import telemetry_history`` holders never fork.
-    """
-    global telemetry_history
-    with _telemetry_lock:
-        telemetry_history.append(entry)
-        overflow = len(telemetry_history) - MAX_HISTORY_LEN
-        if overflow > 0:
-            del telemetry_history[:overflow]
 
 def _queue_skip_model_requested() -> bool:
     with _model_queue_lock:
