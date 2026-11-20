@@ -20,13 +20,13 @@ const SECTIONS = [
     href: '/docs/api-reference/',
     icon: Code,
     title: 'API Reference',
-    description: '62 REST endpoints (60 + /health & /shutdown): auth, provider, runs, batch, model queue, export, leaderboard, datasets, Docker, telemetry, webhooks.',
+    description: '75 REST endpoints (73 + /health & /shutdown): auth, provider, runs, batch, model queue, retry-failed, export, leaderboard, datasets, Docker, telemetry, webhooks.',
   },
   {
     href: '/docs/cli-reference/',
     icon: Terminal,
     title: 'CLI Reference',
-    description: '48 commands: every REST endpoint as a CLI command, with --json & --wait.',
+    description: '52 commands: every REST endpoint as a CLI command, with --json & --wait.',
   },
   {
     href: '/docs/configuration/',

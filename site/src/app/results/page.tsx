@@ -152,7 +152,7 @@ export default function ResultsPage() {
             <CardContent className="p-0">
               <h3 className="text-xl font-bold mb-2">Run Your Own Benchmarks</h3>
               <p className="text-muted-fg mb-4">
-                Connect to any model and run 30 standardized benchmarks locally.
+                Connect to any model and run 35 standardized benchmarks locally.
               </p>
               <Link
                 href="/docs/getting-started/"

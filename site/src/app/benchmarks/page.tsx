@@ -4,7 +4,7 @@ import BenchmarksClient from '@/components/benchmarks/BenchmarksClient'
 export const metadata: Metadata = {
   title: 'All Benchmarks',
   description:
-    'Browse all 30 BenchMax benchmarks across 12 categories: code, knowledge, math, reasoning, instruction following, safety, tool calling, vision, long context and more.',
+    'Browse all 35 BenchMax benchmarks across 12 categories: code, knowledge, math, reasoning, instruction following, safety, tool calling, vision, long context and more.',
 }
 
 export default function BenchmarksPage() {

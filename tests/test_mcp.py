@@ -9,13 +9,14 @@ from backend.main import app
 @pytest.fixture
 async def client():
     transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test") as c:
+    async with AsyncClient(transport=transport, base_url="http://127.0.0.1") as c:
         yield c
 
 EXPECTED_TOOLS = {
     "list_benchmarks", "run_benchmark", "run_batch", "get_status",
-    "control_run", "get_results", "list_history", "compare_runs",
-    "get_telemetry",
+    "control_run", "retry_failed_samples", "resume_queue", "cancel_resume", "move_queued_resume",
+    "get_results", "list_history",
+    "compare_runs", "get_telemetry",
     "set_endpoint", "get_endpoint", "list_models", "check_endpoint_health",
     "register_webhook", "list_webhooks", "delete_webhook",
 }

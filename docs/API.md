@@ -1,6 +1,6 @@
 # BenchMax REST API
 
-62 route handlers under `/api/` — 60 in `backend/api.py` plus `GET /api/health` and `POST /api/shutdown` in `backend/main.py` (57 unique paths; several serve two methods). Interactive docs (Swagger UI) at **http://localhost:8000/docs** when the server is running. MCP lives at `POST /mcp` (Streamable HTTP, outside the `/api` router).
+75 route handlers under `/api/` - 73 in `backend/api.py` plus `GET /api/health` and `POST /api/shutdown` in `backend/main.py` (65 unique paths; several serve two methods). Interactive docs (Swagger UI) at **http://localhost:8000/docs** when the server is running. MCP lives at `POST /mcp` (Streamable HTTP, outside the `/api` router).
 
 **Versioning:** `/api/*` is frozen for back-compat. The same router is also served under `/api/v1/*` (same paths, e.g. `GET /api/v1/poll`) so new clients can pin a versioned base path; future breaking changes go under `/api/v2`.
 
@@ -9,18 +9,22 @@
 | Method | Endpoint | Description | Request Body | Response |
 |--------|----------|-------------|--------------|----------|
 | `POST` | `/api/connect` | Connect to API provider | `{api_url, api_key?}` | `{status, models, choices, selected, metadata}` |
-| `POST` | `/api/run/start` | Start a benchmark run (HTTP 201; HTTP 429 when 4 runs already active) | `RunRequest` (see below) | `{run_id, message}` |
-| `POST` | `/api/batch/start` | Start batch (1 model, N benchmarks) (HTTP 201; HTTP 429 when busy) | `BatchRequest` | `{run_id, batch_id, message, summary}` |
-| `POST` | `/api/model-queue/start` | Start model queue (N models × M benchmarks) (HTTP 201) | `ModelQueueRequest` | `{queue_id, message}` |
+| `POST` | `/api/run/start` | Start a benchmark run (HTTP 201; queued automatically if anything is already running — one run at a time) | `RunRequest` (see below) | `{run_id, message}` |
+| `POST` | `/api/batch/start` | Start batch (1 model, N benchmarks) (HTTP 201; queues if anything is running) | `BatchRequest` | `{run_id, batch_id, message, summary}` |
+| `POST` | `/api/model-queue/start` | Start model queue (N models × M benchmarks) (HTTP 201; HTTP 409 if one is already running) | `ModelQueueRequest` | `{queue_id, message}` |
 | `GET` | `/api/model-queue/active` | Get active model queue status | — | `{queue_id, models, current_model_index, ...}` |
 | `POST` | `/api/model-queue/halt` | Halt the active model queue | — | `{status}` |
 | `POST` | `/api/model-queue/skip` | Skip current model in queue | — | `{status}` |
 | `GET` | `/api/run/{id}/status` | Live run status | — | `{run_id, status, accuracy, avg_tps, ...}` |
-| `GET` | `/api/poll` | Combined telemetry + progress | `?active_run_id=N` | `{telemetry, run_progress, batch_progress, live_turn, active_runs}` |
+| `GET` | `/api/poll` | Combined telemetry + progress | `?active_run_id=N` | `{telemetry, run_progress, batch_progress, live_turn, active_runs, resume_queue}` |
 | `GET` | `/api/poll/stream` | Same as `/poll` as SSE stream (3s heartbeat) | `?active_run_id=N` | `text/event-stream` |
 | `POST` | `/api/run/{id}/pause` | Pause a run | — | `{status}` |
-| `POST` | `/api/run/{id}/resume` | Resume a run | `ResumeRequest` | `{status}` |
-| `POST` | `/api/run/{id}/halt` | Halt a run (cannot resume) | — | `{status}` |
+| `POST` | `/api/run/{id}/resume` | Resume a run — starts immediately only when idle, otherwise queued FIFO and started when the active run finishes | `ResumeRequest` | `{status}` |
+| `GET` | `/api/resume-queue` | List queued runs (FIFO — fresh runs + resumes): `{queue: [{run_id, model_name, benchmark_name, batch_id, position}]}` | — | `{queue}` |
+| `POST` | `/api/run/{id}/cancel-resume` | Cancel a queued run (never auto-starts; restores a visible, resumable status — PAUSED if it never started) | — | `{status}` (404 missing, 409 not queued) |
+| `POST` | `/api/resume-queue/{id}/move` | Move a queued run up/down in the FIFO queue | `{direction: "up" \| "down"}` | `{status}` (409 not queued / at edge) |
+| `POST` | `/api/run/{id}/halt` | Halt a run (resumable later via resume) | — | `{status}` |
+| `POST` | `/api/run/{id}/retry-failed` | Re-run only the failed samples of the run itself, in place (HTTP 201; 409 wrong state / no failures / runtime-generated benchmark) | Optional `{api_url, api_key}` (cloud-provider auth) | `{run_id, parent_run_id (null), retried, message}` |
 | `GET` | `/api/provider` | Saved default provider endpoint | — | `{url, set}` |
 | `POST` | `/api/provider` | Validate + probe + save default endpoint | `{url, api_key?}` (key probe-only) | `{url, reachable, latency_ms, models_loaded}` |
 | `GET` | `/api/provider/health` | Backend reachable? (`?api_url=` overrides default) | — | `{reachable, latency_ms, models_loaded, models}` |
@@ -44,9 +48,13 @@ All three share a `BaseRunParams` base:
   "system_prompt": "",
   "quick_test": false,
   "disable_repetition_detection": false,
-  "context_length": null
+  "context_length": null,
+  "stream_timeout": 300,
+  "stream_retries": 1
 }
 ```
+
+`stream_timeout` (30–3600s, default 300) is the max silence from the model before a sample is declared stalled; `stream_retries` (0–5, default 1) is how many extra attempts a stalled stream gets. Both are optional — omit them for defaults — and the server clamps out-of-range values. Set them in the app under Settings → Connection resilience (defaults for new runs) or per run in the Run tab's advanced settings.
 
 `BatchRequest` replaces `benchmark` with `benchmarks: ["HumanEval", "MMLU-Pro"]`.
 `ModelQueueRequest` adds `models: ["model-a", "model-b"]`.
@@ -61,11 +69,12 @@ Omit `api_url` to use the saved default provider (`POST /api/provider`); omit `a
 | `GET` | `/api/runs/{id}` | Full run details + per-sample results (samples paginated via `?sample_offset=N&sample_limit=N`, `sample_limit=0` = all) |
 | `DELETE` | `/api/runs?run_ids=1,2` | Delete multiple runs (canonical path; empty/invalid IDs → HTTP 400) |
 | `GET` | `/api/runs/{id}/card` | Copy-paste Trusted Card block for a run |
+| `GET` | `/api/runs/{id}/telemetry` | Per-run hardware telemetry: sampled CPU/RAM/GPU/VRAM (5s), peak/raw stats + derived metrics (`tokens_per_gb_vram`, `avg_tps_per_gb_vram` — derived, not official). `max_points` 0=raw (cap 20,000), 50-2000, default 600. Old runs → `enabled:true` + empty series, HTTP 200 |
 | `GET` | `/api/runs/{id}/diff/{task_id}` | Side-by-side diff for a task |
 | `GET` | `/api/runs/{id}/depth-results` | Per-depth results for NIAHS runs |
 | `PATCH` | `/api/runs/{id}/notes` | Update run notes/annotations |
 | `GET` | `/api/batch/{id}` | Batch summary + charts |
-| `GET` | `/api/comparison` | Cross-run comparison (`?run_ids=1,2,3`) |
+| `GET` | `/api/comparison` | Cross-run comparison (`?run_ids=1,2,3`) — returns `{accuracy, latency, tokens}` records in the requested order; tokens include `Median Tokens/Sample`, accuracy includes `Skipped`; merge/export on `Run ID` keeps rows suffix-free |
 | `GET` | `/api/export/runs/{id}` | Export run as CSV/JSON/Excel |
 | `GET` | `/api/export/batch/{id}` | Export batch as CSV/JSON/Excel |
 | `GET` | `/api/export/history` | Export all history as CSV/JSON/Excel |
@@ -98,28 +107,50 @@ Omit `api_url` to use the saved default provider (`POST /api/provider`); omit `a
 | `POST` | `/api/hf-token` | Set HuggingFace token |
 | `POST` | `/api/docker/build` | Build Docker sandbox image (`benchmax-sandbox`) |
 | `GET` | `/api/docker/status` | Docker availability + image status |
+| `GET` | `/api/lan` | Runtime LAN-access switch state (loopback only; returns `{enabled, password_set}`) |
+| `POST` | `/api/lan` | Flip the runtime LAN-access switch (loopback only; `{enabled}` body; off refuses all non-loopback requests even with a valid Bearer token — no restart needed) |
 | `GET` | `/api/health` | Health check |
 | `GET` | `/api/telemetry` | System telemetry snapshot |
 | `GET` | `/api/benchmarks` | List all benchmarks |
 | `GET` | `/api/version` | App version + GitHub-release update status (`?refresh=true` bypasses the 24h cache) |
 | `POST` | `/api/run/check` | Pre-flight dataset/runtime check |
-| `POST` | `/api/shutdown` | Shut down server (localhost only) |
+| `POST` | `/api/shutdown` | Shut down server (localhost only; the empty token is never accepted from LAN or from cross-origin browser pages — LAN clients must pass the admin token) |
+| `GET` | `/api/mcp/info` | MCP access info (mounted, endpoint, tool list, stdio/remote commands — for the Settings tab) |
+| `POST` | `/api/mcp/install` | Write/remove the `benchmax` entry in MCP client configs (loopback only) | `{clients?: ["all"|"claude"|"opencode"|"cursor"|"vscode"], url?, remote?, uninstall?}` | `{status, action, configs}` |
 | `GET` | `/api/auth/status` | LAN gate state (open — backing for the login screen) |
 | `POST` | `/api/auth/setup` | Set the LAN password (localhost only) |
 | `POST` | `/api/auth/login` | Verify LAN password, issue Bearer token |
 
+## Custom Benchmarks
+
+User-authored benchmark definitions stored as JSON in `records/custom_benchmarks/<slug>.json`.
+No Python required — scoring reuses the built-in scorers (`mcq`, `mcq_multi`, `exact`,
+`exact_multi`, `constraint`, `free_form`); no code execution, no Docker.
+
+| Method | Endpoint | Description |
+|--------|----------|-------------|
+| `GET` | `/api/custom-benchmarks` | List custom benchmarks (metadata: name, slug, samples, updated) |
+| `POST` | `/api/custom-benchmarks` | Create a definition (HTTP 201; invalid → HTTP 400 `{errors: [...]}`) |
+| `POST` | `/api/custom-benchmarks/validate` | Validate a definition without writing anything |
+| `GET` | `/api/custom-benchmarks/{slug}` | Full JSON document |
+| `PUT` | `/api/custom-benchmarks/{slug}` | Update (URL slug wins over body slug) |
+| `DELETE` | `/api/custom-benchmarks/{slug}` | Delete (run history untouched) |
+
+Created benchmarks appear in `GET /api/benchmarks` with an additive `"custom": true` field and
+in the Run tab under the **Custom** category without a server restart.
+
 ## Error Responses & Status Codes
 
-- `201` — `POST /api/run/start`, `/api/batch/start`, `/api/model-queue/start` on success.
-- `400` — empty/unparseable bulk delete (`DELETE /api/runs`, `/api/leaderboard` with no valid IDs).
-- `404` — unknown run (`GET /run/{id}/status`, `PATCH /runs/{id}/notes`, `GET /runs/{id}/card`), empty export (nothing to download).
-- `409` — run control refused for the current status (pause a completed run, resume a running run).
-- `429` — server busy: 4 benchmark runs already active (`MAX_CONCURRENT_RUNS`); the response names the PENDING row so it can be resumed later.
-- `500` — everything else. The body is always the generic `{"detail": "Internal server error"}`; detailed tracebacks are logged server-side only (prevents API key/path leakage).
+- `201` — `POST /api/run/start`, `/api/batch/start`, `/api/model-queue/start`, `POST /api/custom-benchmarks`, `POST /api/run/{id}/retry-failed` on success.
+- `400` — empty selection (`benchmarks: []` / `models: []`), unknown benchmark name on run/batch/model-queue start; empty/unparseable bulk delete (`DELETE /api/runs`, `/api/leaderboard` with no valid IDs); invalid custom-benchmark definition (`POST`/`PUT /api/custom-benchmarks*` — body is `{detail: {errors: [...]}}` listing every problem found).
+- `404` — unknown run (`GET /run/{id}/status`, `PATCH /runs/{id}/notes`, `GET /runs/{id}/card`), empty export (nothing to download), unknown custom-benchmark slug.
+- `409` — run control refused for the current status (pause a completed run, resume a running run, halt a finished run); `POST /api/run/{id}/retry-failed` on an active run, a run with no failures, or a runtime-generated benchmark (NIAHS/RULER); `POST /api/model-queue/start` while a queue is already running.
+- `429` — reserved for the historical contract (currently unused): a run start when `MAX_CONCURRENT_RUNS` was already saturated. Fresh runs and resumes now queue automatically and start one at a time; nothing is refused for busyness.
+- `500` — unrecognized service failure. The body carries the raw message (the UI surfaces it as an error toast); detailed tracebacks are logged server-side.
 
 ## CLI Reference
 
-`cli.py` wraps every endpoint — 48 commands for scripting and agent automation:
+`cli.py` wraps every endpoint — 52 commands for scripting and agent automation:
 
 ```powershell
 py cli.py serve                                            # Start the server (auto-starts if not running)
@@ -136,7 +167,7 @@ py cli.py results --run-id 1 --json                        # Results as JSON
 | `shutdown` | Stop the server |
 | `version` | Show CLI version |
 | `connect --url URL` | Connect to LM Studio / API |
-| `benchmarks` | List all 30 benchmarks |
+| `benchmarks` | List all 35 benchmarks |
 | `datasets` | Show dataset install status |
 | `install-dataset NAME` | Install a benchmark dataset |
 | `install-all` | Install all missing datasets |
@@ -154,8 +185,12 @@ py cli.py results --run-id 1 --json                        # Results as JSON
 | `diff --run-id N --task-id T` | Show answer diff |
 | `comparison --run-ids 1,2,3` | Compare runs |
 | `pause --run-id N` | Pause a run |
-| `resume --run-id N` | Resume a run |
+| `resume --run-id N` | Resume a run (starts now if idle, otherwise queued FIFO) |
+| `resume-queue` | Show runs queued to start (FIFO) |
+| `cancel-resume --run-id N` | Cancel a queued run (the run never auto-starts) |
+| `queue-move --run-id N --direction up\|down` | Move a queued run in the queue |
 | `halt --run-id N` | Halt a run |
+| `retry-failed --run-id N` | Re-run only the failed samples of a finished run in place — the same run is re-opened for just the failures and re-scored, no child run is created (`--api-url`/`--api-key` for cloud-backed parents; `--only-skipped` retries solely the Docker-unavailable skipped samples, e.g. HumanEval when Docker was down; `--wait` to block) |
 | `export --run-id N --format CSV` | Export results |
 | `export-selected --run-ids 1,2 --format CSV` | Export selected runs |
 | `export-batch --batch-id UUID` | Export batch results |
@@ -204,7 +239,7 @@ Register an HTTP(S) URL once; every run that reaches COMPLETED/FAILED/HALTED fir
 
 ## MCP Server
 
-BenchMax speaks the Model Context Protocol two ways (16 tools: benchmarks/history/results/status/control/telemetry plus `set_endpoint`, `get_endpoint`, `list_models`, `check_endpoint_health`, `register_webhook`, `list_webhooks`, `delete_webhook`):
+BenchMax speaks the Model Context Protocol two ways (20 tools: benchmarks/history/results/status/control/resume-queue/cancel-resume/move/retry-failed/telemetry plus `set_endpoint`, `get_endpoint`, `list_models`, `check_endpoint_health`, `register_webhook`, `list_webhooks`, `delete_webhook`):
 
 - **Stdio** (same machine): `.venv\Scripts\python mcp_server.py` — point any MCP client at it.
 - **Remote** (LAN included): `http://127.0.0.1:8000/mcp` (Streamable HTTP, LAN clients need the Bearer token).

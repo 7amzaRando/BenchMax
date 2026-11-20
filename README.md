@@ -1,97 +1,185 @@
 # BenchMax
 
-**Local LLM Benchmarking Suite** — Score any LLM on 30 standardized benchmarks. Works with LM Studio, Ollama, OpenAI, and any OpenAI-compatible endpoint.
+**Local-first LLM benchmarking — 35 benchmarks, 42,488 samples, one dashboard.**
 
-**[Official Site](https://7amzarando.github.io/BenchMax/)** · [Docs](https://7amzarando.github.io/BenchMax/docs/) · [GitHub](https://github.com/7amzaRando/BenchMax)
+Works with LM Studio, Ollama, OpenAI, and any OpenAI-compatible endpoint.
 
-[![Python 3.11+](https://img.shields.io/badge/Python_3.11-3776AB?style=flat&logo=python&logoColor=white)](https://www.python.org/)
+**[Official Site](https://7amzarando.github.io/BenchMax/)** · **[Docs](https://7amzarando.github.io/BenchMax/docs/)** · **[Releases](https://github.com/7amzaRando/BenchMax/releases)** · **[Issues](https://github.com/7amzaRando/BenchMax/issues)**
+
+[![Python 3.11+](https://img.shields.io/badge/Python_3.11+-3776AB?style=flat&logo=python&logoColor=white)](https://www.python.org/)
 [![FastAPI](https://img.shields.io/badge/FastAPI-009688?style=flat&logo=fastapi&logoColor=white)](https://fastapi.tiangolo.com/)
 [![React 19](https://img.shields.io/badge/React_19-61DAFB?style=flat&logo=react&logoColor=black)](https://react.dev/)
 [![License: AGPL v3](https://img.shields.io/badge/License-AGPL%20v3-blue.svg)](LICENSE)
 [![CI](https://github.com/7amzaRando/BenchMax/actions/workflows/ci.yml/badge.svg)](https://github.com/7amzaRando/BenchMax/actions/workflows/ci.yml)
+[![Latest release](https://img.shields.io/github/v/release/7amzaRando/BenchMax)](https://github.com/7amzaRando/BenchMax/releases)
+
+---
+
+## Project Phoenix
+
+BenchMax has been quiet since v2.0.3. **Project Phoenix** is the comeback release: two months of work landed in one upgrade, without changing the core promise — every question is asked, graded, and stored on your machine.
+
+| New in Project Phoenix | What it does |
+|---|---|
+| **ZebraLogic** | 1,000 machine-verified logic-grid puzzles, graded on the exact JSON grid |
+| **IFBench** | 300 held-out instruction-following prompts, scored by the official Allen AI verifiers |
+| **CRUXEval** | 1,600 code-execution reasoning tasks (output prediction + input generation) |
+| **XSTest** | 450 over-refusal prompts, scored with a documented binary refusal heuristic |
+| **RULER** | 11 synthetic long-context task types at the context length you choose |
+| **SciCode** | 80 multi-step scientific coding problems, graded against numeric H5 targets |
+| **Retry failed** | Re-score only the failed samples — back into the same run, not a duplicate |
+| **Per-run telemetry** | CPU / RAM / GPU / VRAM sampled every 5 seconds and charted per run |
+| **Custom benchmarks** | Author JSON benchmarks in the UI and score them with the built-in graders |
+| **Live queue control** | Every run is FIFO; reorder or cancel a queued run without restarting |
+| **Seven themes** | Light, Dark, Obsidian, Nord, Classic, Oak, Walnut — plus a `Ctrl K` command palette |
+| **Hardening pass** | Host-header allowlist, SSRF guards, login lockout, export sanitization, digest-pinned sandbox base image |
 
 ---
 
 ## Why BenchMax
 
-- **Full eval suite, one click** — code, math, reasoning, knowledge, instruction following, function calling, safety, vision, long-context, and agentic tool-use tasks.
-- **Runs entirely on your machine** — results stay local in SQLite, no cloud account needed. Only the 5 code benchmarks need Docker; the other 25 run with zero setup.
-- **Live speed metrics** — time-to-first-token, tokens/sec, and CPU/RAM/GPU telemetry stream into the dashboard while a run is in progress.
-- **Built for comparing models** — batch queues, multi-model load/unload queues, pause/resume from the exact sample, head-to-head charts, and a community leaderboard.
+- **A full eval suite, not a demo.** 35 benchmarks and 42,488 samples across code, math, reasoning, knowledge, instruction following, tool calling, safety, vision, long context, and agentic tasks.
+- **Everything stays local.** Runs, answers, diffs, token counts, and hardware telemetry live in SQLite. No cloud account, no API key for the app itself.
+- **Speed is measured, not guessed.** Time-to-first-token, tokens/sec, thinking vs answer tokens, and per-run hardware charts are captured for every sample.
+- **Built for comparing models.** Batch queues, multi-model load/unload queues, pause/resume from the exact sample, retries, head-to-head charts, and exports.
+- **Agent-ready.** A 52-command CLI, a 20-tool MCP server, a REST API, and run-completion webhooks.
+- **Extensible.** Drop a JSON benchmark into Settings and run it with the same scorers — no Python and no rebuild.
 - **Free and open source** (AGPL v3) by [**Rando**](https://github.com/7amzaRando).
 
 ---
 
 ## Screenshots
 
-![Run Benchmark tab](images/Run-Tab.png)
-![History and results](images/History.png)
-![Multi-turn conversation viewer](images/Multi-Turn-Convo-Viewer.png)
-![Hardware monitoring](images/Hardware-Tab.png)
+![Run Benchmark tab](images/Run_Tab.png)
+![History and results](images/History_Tab.png)
+![Hardware monitoring](images/Hardware_Tab.png)
+![Settings](images/Settings_Tab.png)
+![Leaderboard](images/Leaderboard_Tab.png)
 
 ---
 
 ## Quick Start
 
-Requires Python 3.11+ and Node.js 18+ (for the one-time frontend build).
+Requires **Python 3.11+** and **Node.js 22+** (Node is only needed for the one-time frontend build).
 
 ```powershell
 git clone https://github.com/7amzaRando/BenchMax.git
 cd BenchMax
 python -m venv .venv
-.venv\Scripts\pip install -r backend\requirements.txt
+.venv\Scripts\pip install -r backend\requirements.lock
 cd frontend
-npm install; npm run build
+npm ci
+npm run build
 cd ..
 .\run.bat
 ```
 
-Open **http://localhost:8000**, connect to your provider (LM Studio, Ollama, OpenAI, …), pick a benchmark, and press Start.
+Open **http://localhost:8000**, connect to your provider (LM Studio, Ollama, OpenAI, OpenRouter, Groq, DeepSeek, AIMLAPI, or SiliconFlow), pick a benchmark, and press **Start**.
 
-Prefer a standalone app? `.\build.bat` produces `dist\BenchMax.exe` (no Python needed). Code benchmarks need Docker Desktop plus one click on **Build Docker Image** in the Connection tab. No build machine? Every `v*.*.*` tag auto-builds the .exe via GitHub Actions — download it from **GitHub Releases**.
+Prefer a standalone app? `.\build.bat` produces `dist\BenchMax.exe` (no Python needed). Every version tag (`vX.Y.Z`) also builds one on GitHub Actions and attaches it to the release.
 
----
-
-## Benchmarks
-
-30 benchmarks across code generation, math, reasoning, knowledge, instruction following, tool calling, safety, vision, long context, and agentic tasks — including HumanEval, MMLU-Pro (12k questions), IFEval, BFCL (4.7k function calls), HellaSWAG (10k), and multi-turn agents like GAIA and Tau3-Airline.
-
-Full list with sample counts and scoring methods: **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)**.
+**Docker is optional.** Six code benchmarks — HumanEval, BigCodeBench (both subsets), LiveCodeBench, Aider Polyglot, and SciCode — run in the `benchmax-sandbox` container. The other 29 run with zero setup. Build the image once from **Connection → Build Docker Image** (Docker Desktop required). LiveBench's coding slice and CRUXEval's input tasks use Docker when it is available and skip cleanly when it is not.
 
 ---
 
-## What you get
+## The Benchmark Suite
+
+35 benchmarks · 42,488 samples · 10 categories.
+
+| Category | Benchmarks | Samples |
+|---|---:|---:|
+| Knowledge | 4 | 15,242 |
+| Reasoning | 5 | 12,499 |
+| Tool-Use | 4 | 5,011 |
+| Coding | 8 | 3,632 |
+| Composite | 4 | 1,886 |
+| Long-Context | 3 | 1,567 |
+| Vision | 1 | 1,200 |
+| Instruction | 2 | 841 |
+| Safety | 2 | 600 |
+| Speed | 2 | 10 |
+| **Total** | **35** | **42,488** |
+
+Highlights include MMLU-Pro (12,032 questions), HellaSWAG (10,042), BFCL (4,696 function calls), Long Context Memory (1,542), CRUXEval (1,600), LiveBench (1,436), ARC-Challenge (1,172), BigCodeBench (1,140 + 148 hard), ZebraLogic (1,000), TruthfulQA (817), IFEval (541), XSTest (450), IFBench (300), Aider Polyglot (225), LiveCodeBench (175), GAIA (165), HumanEval (164), Tau3-Airline (50), and SciCode (80 problems / 341 steps).
+
+Quick Test mode loads a small mini dataset for every benchmark, so you can validate a model or a pipeline in minutes. Four full datasets are downloaded on demand rather than bundled — MMMU-Pro images, LiveCodeBench, SciCode's numeric targets, and Long Context Memory — and install from **Connection → Datasets**.
+
+Samples that cannot be graded — Docker unavailable, no upstream test suite, or a runtime-generated skip — are recorded as **skipped** and excluded from accuracy, token averages, and the leaderboard. Only graded samples count.
+
+Full list with sample counts, scoring methods, and license notes: **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)**.
+
+---
+
+## The App
 
 | Tab | What it does |
-|-----|-------------|
-| **Connection** | Provider presets, endpoint config, dataset installer |
-| **Run Benchmark** | Single, batch, or multi-model runs with progress bar, ETA, live token stats |
-| **Hardware** | Real-time CPU/RAM/GPU/VRAM gauges (pausable) |
-| **History & Results** | Past runs, answer diffs, exports, comparison and latency charts |
+|---|---|
+| **Connection** | Provider presets, endpoint config, model list, Docker status, dataset installer |
+| **Run Benchmark** | Single, batch, or multi-model runs with live progress, ETA, accuracy, TPS, TTFT, and token stats |
+| **Hardware** | Real-time CPU / RAM / GPU / VRAM gauges, pausable |
+| **History & Results** | Run list + detail pane, answer diffs, per-run telemetry, charts, exports, retries |
 | **Leaderboard** | Local rankings plus optional online sync |
+| **Settings** | Run defaults, resilience, themes, polling intervals, LAN access, MCP, custom benchmarks, data import/export |
 
-Scripting and agents: a 48-command CLI (`py cli.py run --model M --benchmark HumanEval --wait`), a 16-tool MCP server (`py cli.py install-mcp`) and a
-53-endpoint REST API with Swagger UI at `/docs`. Details: **[docs/API.md](docs/API.md)**.
+### Automation
+
+- **CLI** — 52 commands covering the whole API, with `--json` and `--wait` for scripts.
+  ```powershell
+  py cli.py run --model qwen3.5-0.8b --benchmark HumanEval --quick-test --wait
+  ```
+- **MCP** — 20 tools for Claude, OpenCode, Cursor, and VS Code; register with `py cli.py install-mcp`.
+- **REST API** — 73 handlers across 65 paths (75 including health and shutdown), mirrored under `/api/v1/*`, with Swagger UI at `/docs`.
+- **Webhooks** — one background POST whenever a run completes, fails, or is halted.
+
+Details: **[docs/API.md](docs/API.md)** and **[docs/AGENT_GUIDE.md](docs/AGENT_GUIDE.md)**.
 
 ---
 
 ## Architecture
 
+```text
+Browser (React 19 + TypeScript)
+        │
+        ▼
+FastAPI single process @ :8000
+        ├── SQLite (WAL): runs, results, per-run telemetry
+        ├── LM Studio / any OpenAI-compatible API (streaming SSE)
+        └── Docker benchmax-sandbox (6 code benchmarks, optional)
 ```
-Browser → http://localhost:8000 → FastAPI → LM Studio / any OpenAI-compatible API
-                                     ├── SQLite (runs, results, batches)
-                                     └── Docker sandbox (code benchmarks only)
+
+No worker processes, no message queue, no cloud dependency. The server serves the built SPA and the API on one port. The sandbox runs with `--cap-drop ALL --network none --security-opt no-new-privileges`; Aider Polyglot's three crates.io samples are the only exception, with the host pinned to loopback.
+
+A deeper map — module boundaries, run lifecycle, invariants, and sharp edges — is in **[docs/PROJECT_MAP.md](docs/PROJECT_MAP.md)**.
+
+---
+
+## Development
+
+```powershell
+# Backend (1,020 tests)
+.venv\Scripts\python -m pytest -q
+.venv\Scripts\python -m pytest -q -m docker      # 20 Docker-graded tests
+.venv\Scripts\ruff check .
+
+# Frontend (147 tests)
+cd frontend
+npm test
+npx tsc --noEmit
+npm run build
 ```
+
+The backend suite uses temporary databases and never touches `records/benchmax.db`. Docker-marked tests skip automatically when the `benchmax-sandbox` image is missing.
 
 ---
 
 ## Docs
 
 | Doc | Contents |
-|-----|----------|
-| [docs/BENCHMARKS.md](docs/BENCHMARKS.md) | Every benchmark: categories, sample counts, scoring |
+|---|---|
+| [docs/PROJECT_MAP.md](docs/PROJECT_MAP.md) | Visual architecture map — diagrams, module map, invariants |
+| [docs/BENCHMARKS.md](docs/BENCHMARKS.md) | Every benchmark: categories, sample counts, scoring, skips |
 | [docs/API.md](docs/API.md) | REST endpoints, request schemas, CLI reference |
-| [docs/CONFIGURATION.md](docs/CONFIGURATION.md) | Requirements, env vars, Docker setup |
+| [docs/CONFIGURATION.md](docs/CONFIGURATION.md) | Requirements, environment variables, Docker setup |
 | [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md) | Common errors and fixes |
 | [docs/AGENT_GUIDE.md](docs/AGENT_GUIDE.md) | CLI workflows for AI agents |
 
@@ -100,3 +188,5 @@ Browser → http://localhost:8000 → FastAPI → LM Studio / any OpenAI-compati
 ## License
 
 Copyright (C) 2026 [Rando](https://github.com/7amzaRando) — **GNU AGPL v3** (see [LICENSE](LICENSE)). A commercial license is available on request; sponsorship and commercial inquiries via GitHub.
+
+Third-party notices and vendored-component attributions are in [NOTICE.md](NOTICE.md).

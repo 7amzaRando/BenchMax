@@ -24,10 +24,18 @@ Coverage map (which modules each test file covers):
 - test_ops_extended.py ... backend/operations.py (pause/halt/resume/delete/export/diff),
                            backend/benchmarks/base.py + multi_turn_base.py loops
 """
-import tempfile
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+
+# Capture pristine module defaults at import time, before any test mutates
+# them — restored by _reset_process_globals so leaderboard credentials never
+# leak between tests. Only backend.ops.state is safe to import this early
+# (it pulls in nothing but threading).
+from backend.ops import state as _ops_state_defaults
+
+_LB_SUPABASE_KEY_DEFAULT = _ops_state_defaults._LB_SUPABASE_KEY
+_LB_API_URL_DEFAULT = _ops_state_defaults._LB_API_URL
 
 
 @pytest.fixture(scope="session", autouse=True)
@@ -60,10 +68,11 @@ def _isolated_test_db(tmp_path_factory):
 
 @pytest.fixture(autouse=True)
 def _clean_test_db(_isolated_test_db):
-    """Wipe runs/results before each test so tests never see each other's rows."""
+    """Wipe runs/results/telemetry before each test so tests never see each other's rows."""
     import backend.database as dbmod
     sess = dbmod.SessionLocal()
     try:
+        sess.query(dbmod.RunTelemetry).delete()
         sess.query(dbmod.Result).delete()
         sess.query(dbmod.Run).delete()
         sess.commit()
@@ -73,11 +82,45 @@ def _clean_test_db(_isolated_test_db):
     # Cleanup after too (keeps tmp DB small; no-op if already empty)
     sess = dbmod.SessionLocal()
     try:
+        sess.query(dbmod.RunTelemetry).delete()
         sess.query(dbmod.Result).delete()
         sess.query(dbmod.Run).delete()
         sess.commit()
     finally:
         sess.close()
+
+
+def _reset_extended_globals():
+    """Reset process globals beyond the original fixture scope.
+
+    Covers the caches/registries the audit flagged as leaking between tests:
+    live-start stamps, telemetry GPU/cache state, run-sampler threads,
+    the custom-benchmark dir cache, the update-check TTL cache and the
+    leaderboard Supabase credentials.
+    """
+    from backend.benchmarks import base as _base
+    from backend.telemetry import monitor as _monitor
+    from backend.telemetry import run_sampler as _sampler
+    from backend.ops import custom as _custom
+    from backend.ops import update as _update
+    from backend.ops import state as _state
+
+    with _base._live_started_lock:
+        _base._live_started.clear()
+    with _monitor._telemetry_cache_lock:
+        _monitor._telemetry_cache.clear()
+    _monitor._wmi_static_cache = None
+    # Stop any live sampler threads before clearing the registry so their
+    # exit paths don't resurrect entries.
+    for _rid in _sampler.active_sampler_ids():
+        _sampler.stop_run_sampler(_rid)
+    with _sampler._lock:
+        _sampler._samplers.clear()
+    _custom._dir_cache["ts"] = 0.0
+    _custom._dir_cache["items"] = []
+    _update.clear_version_cache()
+    _state._LB_SUPABASE_KEY = _LB_SUPABASE_KEY_DEFAULT
+    _state._LB_API_URL = _LB_API_URL_DEFAULT
 
 
 @pytest.fixture(autouse=True)
@@ -89,7 +132,8 @@ def _reset_process_globals():
     EMA smoothing and telemetry history live in module globals and would
     otherwise leak between tests (order-dependent failures). Dataset cache
     is intentionally preserved (content-addressed, expensive to reload).
-    Run-slot semaphore is drained back to full capacity.
+    Run-slot semaphore is drained back to full capacity. Also resets the
+    extended caches/registries via _reset_extended_globals().
     """
     from backend.ops import state as _state
     from backend.benchmarks import base as _base
@@ -102,6 +146,8 @@ def _reset_process_globals():
         _state._halt_events.clear()
     with _state._active_threads_lock:
         _state._active_threads.clear()
+    with _state._resume_queue_lock:
+        del _state._resume_queue[:]
     with _state._model_queue_lock:
         _state._model_queue_state.update({
             "queue_id": None, "models": [], "current_model_index": 0,
@@ -123,12 +169,14 @@ def _reset_process_globals():
     with _base._live_stats_lock:
         _base._live_stats.clear()
     _mtb._live_turn_states.clear()
+    _reset_extended_globals()
     yield
     with _base._live_progress_lock:
         _base._live_progress.clear()
     with _base._live_stats_lock:
         _base._live_stats.clear()
     _mtb._live_turn_states.clear()
+    _reset_extended_globals()
 
 
 @pytest.fixture

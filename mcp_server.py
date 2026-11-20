@@ -37,28 +37,38 @@ def _api(method: str, path: str, body: dict | None = None, params: dict | None =
 
 @mcp.tool()
 def list_benchmarks() -> dict:
-    """List all 30 BenchMax benchmarks with descriptions."""
+    """List all 35 built-in BenchMax benchmarks (plus any user-authored custom ones)."""
     return _api("GET", "/api/benchmarks")
 
 
 @mcp.tool()
 def run_benchmark(model: str, benchmark: str, quick_test: bool = True,
-                  max_tokens: int = 2048, temperature: float | None = None) -> dict:
+                  max_tokens: int = 2048, temperature: float | None = None,
+                  stream_timeout: float | None = None, stream_retries: int | None = None) -> dict:
     """Start a benchmark run. Returns run_id — poll get_status, don't block."""
     body: dict = {"model": model, "benchmark": benchmark,
                   "quick_test": quick_test, "max_tokens": max_tokens}
     if temperature is not None:
         body["temperature"] = temperature
+    if stream_timeout is not None:
+        body["stream_timeout"] = stream_timeout
+    if stream_retries is not None:
+        body["stream_retries"] = stream_retries
     return _api("POST", "/api/run/start", body)
 
 
 @mcp.tool()
 def run_batch(model: str, benchmarks: list[str], quick_test: bool = True,
-              max_tokens: int = 2048) -> dict:
+              max_tokens: int = 2048, stream_timeout: float | None = None,
+              stream_retries: int | None = None) -> dict:
     """Run several benchmarks on one model. Returns batch_id."""
-    return _api("POST", "/api/batch/start",
-                {"model": model, "benchmarks": benchmarks,
-                 "quick_test": quick_test, "max_tokens": max_tokens})
+    body: dict = {"model": model, "benchmarks": benchmarks,
+                  "quick_test": quick_test, "max_tokens": max_tokens}
+    if stream_timeout is not None:
+        body["stream_timeout"] = stream_timeout
+    if stream_retries is not None:
+        body["stream_retries"] = stream_retries
+    return _api("POST", "/api/batch/start", body)
 
 
 @mcp.tool()
@@ -74,8 +84,49 @@ def control_run(run_id: int, action: str) -> dict:
     if action not in ("pause", "resume", "halt"):
         return {"error": "action must be pause, resume, or halt"}
     if action == "resume":
-        return _api("POST", f"/api/run/{run_id}/resume")
+        return _api("POST", f"/api/run/{run_id}/resume", body={})
     return _api("POST", f"/api/run/{run_id}/{action}")
+
+
+@mcp.tool()
+def retry_failed_samples(run_id: int, api_url: str = "", api_key: str = "",
+                         only_skipped: bool = False) -> dict:
+    """Re-run only the failed samples of a finished run, in place.
+    The same run is re-opened for just the failed samples and re-scored — no
+    child run is created; history/leaderboard/stats reflect the retry
+    automatically. Returns run_id - poll get_status.
+    Pass api_url/api_key for cloud-backed parents (keys are never persisted).
+    only_skipped=True retries solely the Docker-unavailable skipped samples,
+    not genuine failures."""
+    return _api("POST", f"/api/run/{run_id}/retry-failed",
+                body={"api_url": api_url, "api_key": api_key, "only_skipped": only_skipped})
+
+
+@mcp.tool()
+def resume_queue() -> dict:
+    """List runs queued to start, FIFO. Both resumed runs and fresh runs queue
+    here — they start one at a time automatically when the active run finishes.
+    The list stays empty on an idle server (a resume on idle starts immediately)."""
+    return _api("GET", "/api/resume-queue")
+
+
+@mcp.tool()
+def cancel_resume(run_id: int) -> dict:
+    """Cancel a queued run — remove it from the queue so it never auto-starts.
+    The run goes back to a visible, resumable status (PAUSED if it never
+    started) and can be resumed again at any time."""
+    return _api("POST", f"/api/run/{run_id}/cancel-resume")
+
+
+@mcp.tool()
+def move_queued_resume(run_id: int, direction: str) -> dict:
+    """Move a queued run up or down in the FIFO queue. direction is 'up'
+    (starts sooner) or 'down' (starts later). The queue is adjustable live —
+    the freshly-queued run jumps the line, or drops behind earlier runs."""
+    direction = (direction or "").lower()
+    if direction not in ("up", "down"):
+        return {"error": "direction must be 'up' or 'down'"}
+    return _api("POST", f"/api/resume-queue/{run_id}/move", body={"direction": direction})
 
 
 @mcp.tool()
@@ -86,9 +137,17 @@ def get_results(run_id: int) -> dict:
 
 @mcp.tool()
 def list_history(limit: int = 20, status: str = "") -> dict:
-    """List past runs, newest first. status filters e.g. COMPLETED."""
+    """List past runs, newest first. status (e.g. COMPLETED) filters client-side —
+    the server has no status filter on /api/runs."""
     params: dict = {"limit": max(1, min(limit, 500))}
-    return _api("GET", "/api/runs", params=params)
+    d = _api("GET", "/api/runs", params=params)
+    if status:
+        want = status.upper()
+        runs = d.get("runs")
+        if isinstance(runs, list):
+            d = {**d, "runs": [r for r in runs
+                               if str(r.get("status", r.get("Status", ""))).upper() == want]}
+    return d
 
 
 @mcp.tool()

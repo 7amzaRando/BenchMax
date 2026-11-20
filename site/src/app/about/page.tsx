@@ -44,7 +44,7 @@ export default function AboutPage() {
               Most tests run with zero extra setup; coding tests use a safe sandbox with a clear setup guide.
             </p>
             <p>
-              Today BenchMax includes <strong className="text-foreground">30 benchmarks</strong> and <strong className="text-foreground">40k samples</strong> across code, knowledge, math, reasoning, instruction following, safety, tool use, speed, long documents, vision, truthfulness and composite scoring. Everything runs locally, with no cloud calls during evaluation.
+              Today BenchMax includes <strong className="text-foreground">35 benchmarks</strong> and <strong className="text-foreground">40k samples</strong> across code, knowledge, math, reasoning, instruction following, safety, tool use, speed, long documents, vision, truthfulness and composite scoring. Everything runs locally, with no cloud calls during evaluation.
             </p>
           </div>
         </div>
@@ -59,7 +59,7 @@ export default function AboutPage() {
                 </div>
                 <div>
                   <h3 className="text-lg font-semibold">Rando</h3>
-                  <p className="text-sm text-muted-fg mt-1 leading-relaxed">Developer and maintainer of BenchMax: backend, frontend, all 30 benchmarks, graders, sandbox, CLI and this site.</p>
+                  <p className="text-sm text-muted-fg mt-1 leading-relaxed">Developer and maintainer of BenchMax: backend, frontend, all 35 benchmarks, graders, sandbox, CLI and this site.</p>
                   <a href="https://github.com/7amzaRando" target="_blank" rel="noopener noreferrer" className="inline-flex items-center gap-1.5 text-sm text-primary hover:underline mt-3">
                     github.com/7amzaRando <ExternalLink className="w-3.5 h-3.5" />
                   </a>
@@ -100,7 +100,7 @@ export default function AboutPage() {
           </div>
           <div className="rounded-xl bg-card border border-border p-4 mt-3">
             <p className="text-sm text-muted-fg leading-relaxed">
-              <strong className="text-foreground">Benchmark datasets:</strong> HumanEval (OpenAI), MMLU-Pro (TIGER-Lab), IFEval (Google), AIME (AoPS/MATH), BigCodeBench (BigCode), BFCL (Berkeley), UncensorBench, LiveBench, LiveCodeBench, TruthfulQA, HellaSWAG / WinoGrande / ARC (Allen AI), CommonSenseQA (Talmor et al.), Aider Polyglot (Exercism), LongBench-v2 (THUDM), MMMU-Pro, LOCOMO, GAIA, Tau3-Airline (tau3-bench), and BenchMax originals (Personal, Lite, Code, Reason, Tectonic, NIAHS, ToolCall, Speed Tests).
+              <strong className="text-foreground">Benchmark datasets:</strong> HumanEval (OpenAI), MMLU-Pro (TIGER-Lab), IFEval (Google), AIME (AoPS/MATH), BigCodeBench (BigCode), BFCL (Berkeley), UncensorBench, LiveBench, LiveCodeBench, TruthfulQA, HellaSWAG / WinoGrande / ARC / IfBench (Allen AI), ZebraLogic (WildEval/ZebraLogic), XSTest (Paul Röttger et al.), CommonSenseQA (Talmor et al.), Aider Polyglot (Exercism), MMMU-Pro, LOCOMO, GAIA, Tau3-Airline (tau3-bench), CRUXEval (Meta), SciCode (SciCode Team), RULER (NVIDIA, synthetic), and BenchMax originals (Personal, Lite, Code, Reason, Tectonic, NIAHS, ToolCall, Speed Tests).
             </p>
           </div>
         </div>

@@ -4,7 +4,7 @@
 
 - **Python 3.11+** (for source builds) — or use the standalone .exe (`.\build.bat` → `dist\BenchMax.exe`, no Python needed; release tags also auto-build it via GitHub Actions, see **GitHub Releases**)
 - **Node.js 18+** — for the one-time frontend build only (`cd frontend && npm install && npm run build`)
-- **Docker Desktop** — only for the 5 code benchmarks (HumanEval, BigCodeBench ×2, LiveCodeBench, Aider Polyglot) via the `benchmax-sandbox` image (Python 3.11, Node 20, GCC, Java 17, Go 1.22, Rust 1.75), plus LiveBench's coding questions. Build it from the Connection tab (**Build Docker Image**) or `py cli.py build-docker`. Everything else runs host-local with no Docker — without it, LiveBench coding questions are skipped (other categories unaffected).
+- **Docker Desktop** — only for the 6 code benchmarks (HumanEval, BigCodeBench ×2, LiveCodeBench, Aider Polyglot, SciCode) via the `benchmax-sandbox` image (Python 3.11, Node 22, GCC, Java 17, Go 1.22, Rust 1.75, h5py + scipy + sympy + matplotlib for SciCode), plus LiveBench's coding questions and CRUXEval's input-generation questions. Build it from the Connection tab (**Build Docker Image**) or `py cli.py build-docker`. Aider Polyglot grades offline by default; only the 3 Rust samples that depend on crates.io run with network (host pinned to loopback). Everything else runs host-local with no Docker — without it, the Docker-backed code samples are recorded as skipped (excluded from correctness/token averages), never failed; use `py cli.py retry-failed --run-id N --only-skipped` to re-grade just the Docker-affected samples once Docker is back.
 - **An API endpoint** — LM Studio (`localhost:1234`), Ollama (`localhost:11434`), OpenAI, Groq, etc. 8 provider presets ship in the Connection tab.
 
 Without the frontend build, the API endpoints work but the browser UI will not load.
@@ -22,6 +22,13 @@ Without the frontend build, the API endpoints work but the browser UI will not l
 | `BENCHMAX_LOG_LEVEL` | `INFO` | Log level for `backend/logging_setup.py` (`DEBUG`/`INFO`/`WARNING`) |
 | `BENCHMAX_JSON_LOGS` | (unset) | Set to `true` for JSON structured log output |
 | `BENCHMAX_LOG_FILE` | (unset) | Write logs to this file path |
+| `BENCHMAX_TELEMETRY_ENABLED` | `true` | Records per-run hardware telemetry (CPU/RAM/GPU/VRAM) every N seconds while a run is active. Set to `false` to disable without a code change |
+| `BENCHMAX_TELEMETRY_INTERVAL` | `5` | Seconds between run-telemetry samples; `0` disables sampling |
+| `BENCHMAX_TELEMETRY_MAX_SECONDS` | `21600` | Hard cap on sampler lifetime per run (6 h) so a stuck run cannot fill the disk |
+
+## Per-run hardware telemetry
+
+While any benchmark run is active, a background sampler records CPU, RAM, GPU, and VRAM every `BENCHMAX_TELEMETRY_INTERVAL` seconds into the `run_telemetry` table. View it in History → run details (charts + peak chips: Peak VRAM / Peak GPU temp / Tokens per GB VRAM / TPS per GB VRAM) or `GET /api/runs/{id}/telemetry?max_points=600`. Rows are stored only for runs made with telemetry enabled; older runs return `enabled: true` with an empty series. Sampling costs ~1.2 MB per 8-hour run (one row per 5 s). Derived metrics (tokens per GB VRAM, TPS per GB VRAM) are computed against the peak VRAM of that run — a derived number, not a vendor spec. GPU temperature is recorded only when the driver exposes it (NVIDIA GPUs; AMD has no readable counter, so it is stored as missing, not 0).
 
 ## LAN access & password
 
@@ -33,18 +40,21 @@ By default BenchMax listens on `127.0.0.1` — only your own PC can reach it, an
 
 Notes:
 
+- There is a runtime **LAN access** switch in Settings → Access & secrets (stored in `records/.lan_enabled`, managed via loopback-only `POST /api/lan`): turn it off to refuse *every* non-loopback request instantly — even valid tokens — and all existing LAN sessions are logged out. No restart needed; your own PC is never locked out. The switch does not change which interface the server binds to — without `BENCHMAX_HOST=0.0.0.0`, network visitors can't reach the server regardless of the switch.
 - The password is stored as a one-way hash in `records/.lan_password` (never plaintext). Changing it logs out all LAN sessions immediately.
 - Forgot the password? Stop the server, delete `records/.lan_password`, start it again, and run `py cli.py set-password` to choose a new one.
 - Only share on networks you trust (home WiFi). The connection is plain HTTP — the password keeps strangers out, but don't expose it to the internet.
+- Shutting down over the network requires the admin token (printed once in the server startup output). The empty-token shortcut is loopback-only and is rejected from LAN clients and from cross-origin browser pages; a LAN visitor gets HTTP 401.
 
 ## Concurrency & single-process
 
-BenchMax runs up to 4 benchmark runs at once (`MAX_CONCURRENT_RUNS` in `backend/ops/state.py`). Starting a 5th returns HTTP 429 and saves the run as PENDING so it can be resumed later. Batch/queue/halt state lives in process memory — always run a single worker (never `uvicorn --workers 4`); `BENCHMAX_WORKERS` set to anything but `1` logs a warning at startup.
+BenchMax runs benchmarks one at a time, never concurrently. Starting a second run (from Run tab, Batch, `py cli.py run`/`batch`, MCP, or a resume) while something is active queues it FIFO instead of starting it — it auto-starts when the active run finishes. The queue is adjustable live: move runs up/down (`py cli.py queue-move --run-id N --direction up|down`, the ↑↓ buttons in the History tab's "Queued to run" strip) or cancel them (`py cli.py cancel-resume --run-id N`; the ✕ button; Ctrl+click the row) — a cancelled run never auto-starts and goes back to a visible, resumable status. The multi-model queue waits for an active run to finish before loading its first model. Batch/queue/halt state lives in process memory — always run a single worker (never `uvicorn --workers 4`); `BENCHMAX_WORKERS` set to anything but `1` logs a warning at startup.
 
 ## Storage
 
 - SQLite DB: `records/benchmax.db` (WAL mode) — runs, results, batch persistence.
 - Logs: `records/*.log` (JSON + human-readable, rotated) plus `uvicorn` console output.
+- Generated exports (`run_*`/`batch_*`/`all_history_*`/`comparison_*` CSV/XLSX/JSON/MD) accumulate in `records/`; on startup BenchMax keeps only the 50 newest generated exports and prunes older ones (user files that don't match the generated naming pattern are never touched).
 
 ## Backup & restore
 

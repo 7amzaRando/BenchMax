@@ -70,7 +70,7 @@ py cli.py install-mcp --client all`}</CodeBlock>
           </div>
           <div className="rounded-xl bg-card border border-border p-4">
             <h3 className="font-semibold text-sm mb-1">What it provides</h3>
-            <p className="text-sm text-muted-fg">16 tools: list benchmarks, start runs, check status, pause/halt/resume, get results, compare runs, view history, check telemetry, manage the provider endpoint, list models, check health, manage webhooks. The Settings tab shows live MCP status with copy-paste config snippets for each app.</p>
+            <p className="text-sm text-muted-fg">20 tools: <code className="text-foreground">list_benchmarks</code>, <code className="text-foreground">run_benchmark</code>, <code className="text-foreground">run_batch</code>, <code className="text-foreground">get_status</code>, <code className="text-foreground">control_run</code> (pause/resume/halt), <code className="text-foreground">retry_failed_samples</code>, <code className="text-foreground">resume_queue</code>, <code className="text-foreground">cancel_resume</code>, <code className="text-foreground">move_queued_resume</code>, <code className="text-foreground">get_results</code>, <code className="text-foreground">list_history</code>, <code className="text-foreground">compare_runs</code>, <code className="text-foreground">get_telemetry</code>, <code className="text-foreground">set_endpoint</code>, <code className="text-foreground">get_endpoint</code>, <code className="text-foreground">list_models</code>, <code className="text-foreground">check_endpoint_health</code>, <code className="text-foreground">register_webhook</code>, <code className="text-foreground">list_webhooks</code>, <code className="text-foreground">delete_webhook</code>. The Settings tab shows live MCP status with copy-paste config snippets for each app.</p>
           </div>
           <div className="rounded-xl bg-card border border-border p-4">
             <h3 className="font-semibold text-sm mb-1">Manual stdio usage</h3>
@@ -116,12 +116,12 @@ python mcp_server.py
       <section className="mb-10">
         <h2 className="text-2xl font-bold tracking-tight mb-4">Docker sandbox</h2>
         <p className="text-sm text-muted-fg mb-4">
-          5 benchmarks require Docker. 25 run without it. (LiveBench is mixed: only its coding subset needs the sandbox.) The image is <code className="text-foreground">benchmax-sandbox</code> (Python 3.11 + Node 20 + GCC + Java 17 + Go 1.22 + Rust 1.75, ~6.14 GB, <code className="text-foreground">--cap-drop ALL</code>, network blocked except Aider Polyglot which needs it for package downloads). Clear error if Docker is unavailable.
+          6 benchmarks require Docker. 30 run fully without it (LiveBench and CRUXEval are mixed: only some questions need the sandbox). The image is <code className="text-foreground">benchmax-sandbox</code> (Python 3.11 + Node 22 + GCC + Java 17 + Go 1.22 + Rust 1.75, ~6.14 GB, <code className="text-foreground">--cap-drop ALL</code>; network is blocked, and Aider Polyglot runs offline by default — only the 3 Rust samples that need crates.io get network, with the host pinned to loopback). Clear error if Docker is unavailable.
         </p>
         <div className="space-y-3">
           <div className="rounded-xl bg-card border border-border p-4">
             <h3 className="font-semibold text-sm mb-1">Which benchmarks need Docker?</h3>
-            <p className="text-sm text-muted-fg">HumanEval, BigCodeBench, BigCodeBench-Hard, LiveCodeBench, Aider Polyglot. Everything else (MMLU-Pro, IFEval, BFCL, GAIA, …) is host-local.</p>
+            <p className="text-sm text-muted-fg">HumanEval, BigCodeBench, BigCodeBench-Hard, LiveCodeBench, Aider Polyglot, SciCode. Everything else (MMLU-Pro, IFEval, BFCL, GAIA, …) is host-local (LiveBench coding and CRUXEval input-generation need the sandbox only for part of the run).</p>
           </div>
           <div className="rounded-xl bg-card border border-border p-4">
             <h3 className="font-semibold text-sm mb-2">Build & check</h3>

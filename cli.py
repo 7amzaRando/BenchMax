@@ -9,7 +9,12 @@ Usage:
     py cli.py run --model qwen3.5-0.8b --benchmark HumanEval --quick-test --wait
     py cli.py results --run-id 1
 """
-import argparse, json, sys, time, os, subprocess
+import argparse
+import json
+import sys
+import time
+import os
+import subprocess
 from pathlib import Path
 
 CLI_CONFIG = Path(__file__).parent / ".cli_config.json"
@@ -222,8 +227,6 @@ def _ensure_server(base):
 def _poll_run(client, run_id, *, interval=3.0):
     terminal = {"COMPLETED", "FAILED", "HALTED"}
     start = time.time()
-    last_idx = 0
-    last_time = start
     while True:
         d = _get(client, f"/api/run/{run_id}/status")
         if not isinstance(d, dict):
@@ -273,7 +276,7 @@ def _poll_batch(client, batch_id, *, interval=3.0):
 
 
 def _poll_queue(client, *, interval=5.0):
-    terminal = ("completed", "halted", "error")
+    terminal = ("completed", "halted", "failed", "idle")
     while True:
         d = _get(client, "/api/model-queue/active")
         st = d.get("status", "unknown")
@@ -445,7 +448,9 @@ def _build_run_body(args, saved=None):
             "max_tokens": getattr(args, "max_tokens", 2048),
             "system_prompt": getattr(args, "system_prompt", "") or "",
             "quick_test": getattr(args, "quick_test", False),
-            "disable_repetition_detection": getattr(args, "no_repetition_detection", False)}
+            "disable_repetition_detection": getattr(args, "no_repetition_detection", False),
+            "stream_timeout": getattr(args, "stream_timeout", None),
+            "stream_retries": getattr(args, "stream_retries", None)}
     return body
 
 
@@ -534,11 +539,11 @@ def cmd_results(args):
         if samples:
             print(f"\nSamples ({len(samples)}):")
             for s in samples:
-                correct = s.get("Correct")
-                status = _green("PASS") if correct else _red("FAIL")
+                passed = str(s.get("Correct", "")).startswith("✅")
+                status = _green("PASS") if passed else _red("FAIL")
                 tps = f"{s.get('TPS', 0):.1f} tps" if s.get("TPS") else ""
                 tokens = s.get("Tokens", "")
-                print(f"  [{status}] {s.get('Task ID', '?')}  {tps}  {tokens} tokens")
+                print(f"  [{status}] {s.get('Task', '?')}  {tps}  {tokens} tokens")
 
 
 def cmd_history(args):
@@ -573,7 +578,7 @@ def cmd_history(args):
             st = r.get("Status", "?")
             if st == "COMPLETED":
                 st_display = _green(st)
-            elif st in ("FAILED", "HALTED"):
+            elif st in ("FAILED", "HALTED", "ERROR"):
                 st_display = _red(st)
             elif st == "RUNNING":
                 st_display = _yellow(st)
@@ -689,7 +694,7 @@ def cmd_telemetry(args):
             _out(d)
             return
         gpu = d.get("gpu_name", "N/A") if d.get("gpu_available") else "N/A"
-        print(f"\n--- System Telemetry ---")
+        print("\n--- System Telemetry ---")
         _out({
             "CPU": f"{d.get('cpu_percent', 0):.1f}%",
             "RAM": f"{d.get('ram_used_gb', 0):.1f}/{d.get('ram_total_gb', 0):.1f} GB ({d.get('ram_percent', 0):.1f}%)",
@@ -704,12 +709,54 @@ def cmd_pause(args):
         _out(_post(c, f"/api/run/{args.run_id}/pause"))
 
 
+def cmd_resume_queue(args):
+    with _client(args.server) as c:
+        d = _get(c, "/api/resume-queue")
+        if _json_mode:
+            _out(d)
+            return
+        q = d.get("queue", [])
+        if not q:
+            print("Resume queue is empty.")
+            return
+        print("Queued to resume (FIFO — starts one at a time):")
+        for e in q:
+            print(f"  #{e.get('position', '?')}  run #{e['run_id']}  {e.get('benchmark_name', '?')}  ({e.get('model_name', '?')})")
+
+
+def cmd_cancel_resume(args):
+    with _client(args.server) as c:
+        try:
+            _out(_post(c, f"/api/run/{args.run_id}/cancel-resume"))
+        except httpx.HTTPStatusError as e:
+            detail = ""
+            try:
+                detail = e.response.json().get("detail", "")
+            except Exception:
+                detail = e.response.text
+            sys.exit(f"Error: {detail or e}")
+
+
+def cmd_queue_move(args):
+    with _client(args.server) as c:
+        try:
+            _out(_post(c, f"/api/resume-queue/{args.run_id}/move", {"direction": args.direction}))
+        except httpx.HTTPStatusError as e:
+            detail = ""
+            try:
+                detail = e.response.json().get("detail", "")
+            except Exception:
+                detail = e.response.text
+            sys.exit(f"Error: {detail or e}")
+
+
 def cmd_resume(args):
     saved = _load_config()
     body = {"api_url": args.api_url or saved.get("api_url", ""),
             "api_key": args.api_key or saved.get("api_key", ""),
             "temperature": args.temperature, "max_tokens": args.max_tokens,
-            "system_prompt": args.system_prompt or ""}
+            "system_prompt": args.system_prompt or "",
+            "stream_timeout": args.stream_timeout, "stream_retries": args.stream_retries}
     if not body["api_url"]:
         sys.exit("Error: No API URL saved. Run: py cli.py connect --url http://127.0.0.1:1234")
     with _client(args.server) as c:
@@ -719,6 +766,24 @@ def cmd_resume(args):
 def cmd_halt(args):
     with _client(args.server) as c:
         _out(_post(c, f"/api/run/{args.run_id}/halt"))
+
+
+def cmd_retry_failed(args):
+    with _client(args.server) as c:
+        body = {}
+        if args.api_url:
+            body["api_url"] = args.api_url
+        if args.api_key:
+            body["api_key"] = args.api_key
+        if args.only_skipped:
+            body["only_skipped"] = True
+        d = _post(c, f"/api/run/{args.run_id}/retry-failed", body)
+        print(f"Run #{d.get('run_id', '?')} started - retrying {d.get('retried', '?')} failed samples in place.")
+        if args.wait and d.get("run_id"):
+            result = _poll_run(c, d["run_id"])
+            _show_result(result)
+        elif not _json_mode:
+            _out(d)
 
 
 def cmd_serve(args):
@@ -812,24 +877,42 @@ def build_parser():
         description="BenchMax CLI — LLM benchmarking from the command line",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
-commands:
+commands (49):
   health                        Check server status
    connect --url URL             Connect to LM Studio / OpenAI-compatible API
    models                        List loaded models
+   provider                      Show the default provider endpoint
    provider-set --url URL        Set the default provider endpoint
    provider-health               Check the LLM backend is serving
    webhook-add --url URL         Notify this URL when runs finish
+   webhooks                      List run-completion webhooks
+   webhook-delete --id ID        Delete a run-completion webhook
   benchmarks                    List all benchmarks
   datasets                      Show dataset install status
+  install-dataset / install-all Install (all) datasets
+  hf-token                      Get/set HuggingFace token
   run --model M --benchmark B   Run a single benchmark
   batch --model M --benchmarks  Run multiple benchmarks on one model
   model-queue --models M1 M2    Run benchmarks across multiple models
   status --run-id N             Check run progress
+  poll                          Poll live telemetry
+  model-queue-active            Check model queue status
+  model-queue-halt / model-queue-skip  Control the model queue
   results --run-id N            Show run results
   history                       List all past runs
+  diff --run-id N --task-id T   Show answer diff
   pause/resume/halt --run-id N  Control a running benchmark
-  export --run-id N             Export results to CSV/JSON
+  resume-queue                  Show runs queued to start (FIFO)
+  cancel-resume --run-id N      Cancel a queued run so it never starts
+  queue-move --run-id N --direction up|down  Move a queued run in the queue
+  retry-failed --run-id N       Re-run only the failed samples of a finished run
+  comparison --run-ids 1,2,3    Compare runs
+  export / export-batch / export-history / export-selected  Export results
+  batch-status --batch-id ID    Check batch status
   leaderboard                   View leaderboard
+  leaderboard-delete / leaderboard-clear  Delete entries
+  leaderboard-sync              Sync leaderboard online
+  leaderboard-settings          Get/set leaderboard settings
   telemetry                     Show CPU/RAM/GPU stats
   build-docker                  Build Docker sandbox image
   docker-status                 Check Docker availability
@@ -865,7 +948,7 @@ examples:
     common.add_argument("--yes", action="store_true")
 
     sub.add_parser("health", parents=[common], help="Check server status")
-    sd = sub.add_parser("shutdown", parents=[common], help="Stop the server")
+    sub.add_parser("shutdown", parents=[common], help="Stop the server")
     sv = sub.add_parser("serve", parents=[common], help="Start the server")
     sv.add_argument("--port", type=int, default=8000)
     sv.add_argument("--host", default="127.0.0.1", help="Use 0.0.0.0 to share on the network (LAN visitors need the LAN password)")
@@ -913,6 +996,8 @@ examples:
     run_p.add_argument("--quick-test", action="store_true", default=False, help="Use 5-sample mini dataset")
     run_p.add_argument("--full", action="store_true", help="Use full dataset (default)")
     run_p.add_argument("--no-repetition-detection", action="store_true")
+    run_p.add_argument("--stream-timeout", type=float, default=None, help="Max seconds without stream data before a sample is declared stalled (30-3600, default 300)")
+    run_p.add_argument("--stream-retries", type=int, default=None, help="Extra attempts per stalled stream (0-5, default 1)")
     run_p.add_argument("--wait", action="store_true", help="Block until done")
 
     # batch
@@ -927,6 +1012,8 @@ examples:
     batch_p.add_argument("--quick-test", action="store_true", default=False, help="Use 5-sample mini dataset")
     batch_p.add_argument("--full", action="store_true", help="Use full dataset (default)")
     batch_p.add_argument("--no-repetition-detection", action="store_true")
+    batch_p.add_argument("--stream-timeout", type=float, default=None, help="Max seconds without stream data before a sample is declared stalled (30-3600, default 300)")
+    batch_p.add_argument("--stream-retries", type=int, default=None, help="Extra attempts per stalled stream (0-5, default 1)")
     batch_p.add_argument("--wait", action="store_true", help="Block until done")
 
     # model-queue
@@ -941,6 +1028,8 @@ examples:
     mq_p.add_argument("--quick-test", action="store_true", default=False, help="Use 5-sample mini dataset")
     mq_p.add_argument("--full", action="store_true", help="Use full dataset (default)")
     mq_p.add_argument("--no-repetition-detection", action="store_true")
+    mq_p.add_argument("--stream-timeout", type=float, default=None, help="Max seconds without stream data before a sample is declared stalled (30-3600, default 300)")
+    mq_p.add_argument("--stream-retries", type=int, default=None, help="Extra attempts per stalled stream (0-5, default 1)")
     mq_p.add_argument("--wait", action="store_true", help="Block until done")
 
     st = sub.add_parser("status", parents=[common], help="Check run progress")
@@ -963,8 +1052,28 @@ examples:
     re.add_argument("--temperature", type=float, default=None)
     re.add_argument("--max-tokens", type=int, default=None)
     re.add_argument("--system-prompt", default="")
+    re.add_argument("--stream-timeout", type=float, default=None, help="Max seconds without stream data before a sample is declared stalled (30-3600)")
+    re.add_argument("--stream-retries", type=int, default=None, help="Extra attempts per stalled stream (0-5)")
     ha = sub.add_parser("halt", parents=[common], help="Halt a run")
     ha.add_argument("--run-id", type=int, required=True)
+    sub.add_parser("resume-queue", parents=[common], help="List runs queued to start (FIFO)")
+    cr = sub.add_parser("cancel-resume", parents=[common],
+                        help="Cancel a queued run so it never auto-starts")
+    cr.add_argument("--run-id", type=int, required=True)
+    qm = sub.add_parser("queue-move", parents=[common],
+                        help="Move a queued run up/down in the queue")
+    qm.add_argument("--run-id", type=int, required=True)
+    qm.add_argument("--direction", choices=["up", "down"], required=True,
+                    help="up = starts sooner, down = starts later")
+
+    rf = sub.add_parser("retry-failed", parents=[common],
+                        help="Re-run only the failed samples of a finished run as a new child run")
+    rf.add_argument("--run-id", type=int, required=True)
+    rf.add_argument("--api-url", default="", help="Provider base URL for the child run (default: stored/default)")
+    rf.add_argument("--api-key", default="", help="Provider API key for the child run (never persisted)")
+    rf.add_argument("--only-skipped", action="store_true",
+                    help="Retry only Docker-unavailable skipped samples (not genuine failures)")
+    rf.add_argument("--wait", action="store_true", help="Block until the retry run finishes")
 
     res = sub.add_parser("results", parents=[common], help="Show run results")
     res.add_argument("--run-id", type=int, required=True)
@@ -1000,7 +1109,7 @@ examples:
     sub.add_parser("leaderboard", parents=[common], help="View leaderboard")
     ld = sub.add_parser("leaderboard-delete", parents=[common], help="Delete from leaderboard")
     ld.add_argument("--run-id", type=int, required=True)
-    lc = sub.add_parser("leaderboard-clear", parents=[common], help="Clear leaderboard")
+    sub.add_parser("leaderboard-clear", parents=[common], help="Clear leaderboard")
     ls = sub.add_parser("leaderboard-sync", parents=[common], help="Sync leaderboard online")
     ls.add_argument("--api-key", default="")
     lset = sub.add_parser("leaderboard-settings", parents=[common], help="Get/set leaderboard settings")
@@ -1043,6 +1152,8 @@ COMMANDS = {
     "leaderboard-clear": cmd_leaderboard_clear, "leaderboard-sync": cmd_leaderboard_sync,
     "leaderboard-settings": cmd_leaderboard_settings, "telemetry": cmd_telemetry,
     "pause": cmd_pause, "resume": cmd_resume, "halt": cmd_halt,
+    "resume-queue": cmd_resume_queue, "cancel-resume": cmd_cancel_resume, "queue-move": cmd_queue_move,
+    "retry-failed": cmd_retry_failed,
     "build-docker": cmd_build_docker, "docker-status": cmd_docker_status, "version": cmd_version,
     "set-password": cmd_set_password, "update-check": cmd_update_check,
     "install-mcp": cmd_install_mcp,

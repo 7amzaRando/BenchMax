@@ -61,7 +61,7 @@ py cli.py results --run-id 1 --json
 
 | Command | What it does | Example |
 |---------|-------------|---------|
-| `benchmarks` | List all 30 benchmarks | `py cli.py benchmarks` |
+| `benchmarks` | List all 35 benchmarks | `py cli.py benchmarks` |
 | `datasets` | Show install status | `py cli.py datasets` |
 
 ### Run a Benchmark
@@ -88,6 +88,7 @@ py cli.py results --run-id 1 --json
 
 ```bash
 py cli.py batch --model deepseek-r1 --benchmarks HumanEval MMLU-Pro AIME --wait
+py cli.py batch-status --batch-id UUID   # check batch status
 ```
 
 ### Model Queue (Multiple Models x Benchmarks)
@@ -106,8 +107,12 @@ py cli.py model-queue-active  # check progress
 | `status` | Check progress | `py cli.py status --run-id 1` |
 | `status --wait` | Block until done | `py cli.py status --run-id 1 --wait` |
 | `pause` | Pause | `py cli.py pause --run-id 1` |
-| `resume` | Resume | `py cli.py resume --run-id 1` |
+| `resume --run-id N` | Resume a run (starts now if idle, otherwise starts one at a time as runs finish) | `py cli.py resume --run-id 1` |
+| `resume-queue` | Show runs queued to start (FIFO) | `py cli.py resume-queue` |
+| `cancel-resume --run-id N` | Cancel a queued run (never starts) | `py cli.py cancel-resume --run-id 1` |
+| `queue-move --run-id N --direction up\|down` | Move a queued run in the queue | `py cli.py queue-move --run-id 1 --direction up` |
 | `halt` | Stop permanently | `py cli.py halt --run-id 1` |
+| `retry-failed` | Re-run only the failed samples of a finished run in place — the same run is re-opened for just the failures, no child run (409 on an active run, no failures, or NIAHS/RULER; `--only-skipped` retries just the Docker-unavailable skipped samples) | `py cli.py retry-failed --run-id 1 --wait` (add `--only-skipped` for Docker-skipped samples; `--api-url`/`--api-key` for cloud-backed parents - keys are never persisted) |
 | `poll` | Live telemetry | `py cli.py poll --run-id 1` |
 
 ### Results & History
@@ -150,7 +155,8 @@ py cli.py leaderboard-settings --api-key YOUR_KEY
 py cli.py install-dataset HumanEval
 py cli.py install-all
 py cli.py hf-token --token hf_...
-py cli.py build-docker   # sandbox image for the 5 code benchmarks
+py cli.py build-docker   # sandbox image for the 6 code benchmarks
+py cli.py docker-status  # Docker daemon/image availability probe
 ```
 
 ### System
@@ -168,16 +174,20 @@ py cli.py telemetry    # CPU/RAM/GPU stats
 | `HumanEval` | Coding | 164 |
 | `MMLU-Pro` | Knowledge MCQ | 12,032 |
 | `IFEval` | Instruction Following | 541 |
+| `IfBench` | Instruction Following | 300 |
 | `AIME` | Math | 90 |
+| `ZebraLogic` | Logic-Grid Puzzles | 1,000 |
 | `BigCodeBench` | Coding | 1,140 |
 | `BigCodeBench-Hard` | Coding (hard) | 148 |
 | `BFCL` | Function Calling | 4,696 |
 | `UncensorBench` | Safety & Refusal | 150 |
-| `LongBench-v2` | Long-Context QA | 503 |
+| `XSTest` | Over-Refusal | 450 |
+| `CRUXEval` | Code Execution Reasoning | 1,600 (800 output + 800 input; input tasks need Docker) |
 | `Aider Polyglot` | Code Editing (6 langs) | 225 |
 | `MMMU-Pro` | Multimodal Vision | 1,200 |
 | `LiveBench` | Meta-Benchmark | 1,436 |
 | `LiveCodeBench` | Live Code Gen | 175 |
+| `SciCode` | Scientific Coding | 80 (341 steps; Docker + `scicode_test_data.h5` ~1 GB required for grading) |
 | `BenchMax Personal` | Composite Score | 100 |
 | `BenchMax Lite` | All-Round | 50 |
 | `BenchMax Code` | Coding MCQ | 100 |
@@ -192,6 +202,7 @@ py cli.py telemetry    # CPU/RAM/GPU stats
 | `CommonSenseQA` | Commonsense QA | 1,221 |
 | `Long Context Memory` | Memory Recall | 1,542 |
 | `NIAHS` | Needle-in-Haystack | 3 (5 depths each) |
+| `RULER` | Long-Context Synthetic | 22 (2 reps x 11 tasks; quick test 11; context length via the slider) |
 | `GAIA` | Multi-Step Reasoning | ~165 |
 | `Tau3-Airline` | Agentic Tool Use | 50 |
 | `BenchMax ToolCall` | Tool Use | 100 |
@@ -293,5 +304,6 @@ Every command supports `--json`. Use this for programmatic parsing.
 10. Export to CSV for spreadsheets, JSON for code
 11. Code benchmarks use Docker sandbox (`benchmax-sandbox` — Docker-only, clear error if unavailable). Ensure Docker Desktop is running and image is built (`GET /api/docker/status`).
 12. Aider Polyglot uses Docker `benchmax-sandbox` (network-allowed container) — no separate runtime download; `py cli.py build-docker` builds the image
-13. At most 4 runs execute at once — a 5th start is rejected with HTTP 429 and saved as PENDING (resume it later); pause/halt/resume on a missing run is 404, on a wrong-state run is 409
+13. Benchmark runs never overlap — a start (run/batch/retry/resume) while something is active is queued FIFO and auto-starts when the active run finishes; the multi-model queue waits for idle before loading its first model; `py cli.py resume-queue` lists the queue, `queue-move` reorders it (↑/↓ buttons in the History tab strip), `cancel-resume` removes an entry; pause/halt/resume on a missing run is 404, on a wrong-state run is 409
 14. Same API under `/api/v1/*` (e.g. `GET /api/v1/poll`); bulk delete via `DELETE /api/runs?run_ids=1,2` (the `/api/leaderboard` delete paths are deprecated aliases)
+15. Unattended quality loop: `py cli.py run ... --wait` then `py cli.py retry-failed --run-id N --wait` — only the failed samples re-run, scored back into the same run; run status exposes `effective_accuracy`/`retry_count` for the run (merged chain for legacy child runs; runtime-generated benchmarks like NIAHS and RULER refuse retries with 409)

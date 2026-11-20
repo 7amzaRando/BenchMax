@@ -10,10 +10,9 @@ from unittest.mock import MagicMock
 from backend.lm_studio.client import LMStudioClient
 
 
-def _client_with_buffer(text: str) -> LMStudioClient:
+def _client_with_buffer(text: str, phase: str = "reasoning") -> LMStudioClient:
     c = LMStudioClient(base_url="http://127.0.0.1:1234/v1")
-    c._rep_buffer = text
-    c._rep_consecutive_count = 0
+    c._rep_buffers[phase] = text
     return c
 
 
@@ -35,7 +34,7 @@ class TestRepetition:
     def test_short_buffer_never_flags(self):
         c = _client_with_buffer("abc " * 50)  # 200 chars < 400 minimum
         assert c._check_repetition() is False
-        assert c._rep_consecutive_count == 0
+        assert c._rep_consecutive["reasoning"] == 0
 
     def test_verbatim_loop_confirms_after_three(self):
         tail = "x" * 200
@@ -44,7 +43,7 @@ class TestRepetition:
         # Rebuild so tail-in-body holds: last 200 chars must appear earlier
         frag = "LOOP-FRAGMENT-" * 14  # 210 chars
         frag = frag[:200]
-        c._rep_buffer = ("prefix " + frag + " middle ") * 4 + frag
+        c._rep_buffers["reasoning"] = ("prefix " + frag + " middle ") * 4 + frag
         assert c._check_repetition() is False  # 1st event
         assert c._check_repetition() is False  # 2nd event
         assert c._check_repetition() is True  # 3rd consecutive confirms
@@ -56,11 +55,11 @@ class TestRepetition:
         assert c._check_repetition() is False
         # Genuinely varied buffer (unique numbered sentences) breaks the streak.
         # NOTE: must not repeat a 150+ char fragment 3x, or strategy C fires.
-        c._rep_buffer = " ".join(
+        c._rep_buffers["reasoning"] = " ".join(
             f"Sentence {i}: the river bends past willow {i * 7} under cloud {i * 13}."
             for i in range(40))
         assert c._check_repetition() is False
-        assert c._rep_consecutive_count == 0
+        assert c._rep_consecutive["reasoning"] == 0
 
     def test_normal_prose_does_not_flag(self):
         prose = ("The quick brown fox jumps over the lazy dog. " * 40)[:1200]
@@ -68,10 +67,132 @@ class TestRepetition:
         assert c._check_repetition() is False
 
     def test_none_response_guard_documented(self):
-        # _check_repetition operates on str buffer; empty buffer is the
-        # degenerate case and must never flag.
+        # Empty buffer is the degenerate case and must never flag.
         c = _client_with_buffer("")
         assert c._check_repetition() is False
+
+    def test_strategy_b_adjacent_similarity_reasoning_phase(self):
+        # Near-identical adjacent 200-char blocks (2 chars drifted): A can't
+        # fire (tail not an exact substring), only B can.
+        block = " ".join(f"token{i}word{i % 7}" for i in range(45))[:200]
+        drifted = block[:50] + "ZZ" + block[52:]
+        assert drifted != block
+        filler = " ".join(f"filler{i}word{i}" for i in range(60))
+        c = _client_with_buffer(filler + " " + block + drifted, phase="reasoning")
+        assert c._check_repetition() is False   # 1st
+        assert c._check_repetition() is False   # 2nd
+        assert c._check_repetition() is True    # 3rd (reasoning threshold = 3)
+        assert c._rep_trigger["strategy"] == "B"
+        assert c._rep_trigger["phase"] == "reasoning"
+
+    def test_strategy_b_disabled_in_content_phase(self):
+        # Same near-identical adjacent blocks must NOT flag in content phase
+        # (boilerplate false-positive guard): falls through with no trigger.
+        block = " ".join(f"token{i}word{i % 7}" for i in range(45))[:200]
+        drifted = block[:50] + "ZZ" + block[52:]
+        filler = " ".join(f"filler{i}word{i}" for i in range(60))
+        c = _client_with_buffer(filler + " " + block + drifted, phase="content")
+        for _ in range(4):
+            assert c._check_repetition("content") is False
+
+    def test_content_phase_requires_four_consecutive(self):
+        frag = "LOOP-FRAGMENT-" * 14
+        frag = frag[:200]
+        c = _client_with_buffer(("prefix " + frag + " middle ") * 4 + frag, phase="content")
+        assert c._check_repetition("content") is False   # 1st
+        assert c._check_repetition("content") is False   # 2nd
+        assert c._check_repetition("content") is False   # 3rd — reasoning passes at 3, content must not
+        assert c._check_repetition("content") is True    # 4th confirms
+
+    def test_strategy_c_fragment_count(self):
+        frag = ("alpha bravo charlie delta echo foxtrot golf hotel india juliet "
+                "kilo lima mike november oscar papa quebec romeo sierra tango uniform "
+                "victor whiskey xray yankee zulu")[:160]
+        assert len(frag) == 160
+        body = frag + " SEP-ALPHA " + frag + " SEP-BRAVO " + frag
+        tail = "X" * 40 + frag          # tail[-150:] == last 150 chars of frag
+        c = _client_with_buffer(body + tail, phase="reasoning")
+        assert c._check_repetition() is False
+        assert c._check_repetition() is False
+        assert c._check_repetition() is True
+        assert c._rep_trigger["strategy"] == "C"
+
+    def test_strategy_d_shingle_frequency(self):
+        phrase = "the meticulous auditor examines every single ledger entry before approval"
+        # Five occurrences separated by unique filler — tail won't be a substring,
+        # no 150-char fragment hits 3x, adjacent blocks are dissimilar.
+        parts = [phrase, "zebra quixotic mango turbine",
+                 "platypus walnut copper", phrase, "platinum orchard basil",
+                 "falcon granite trumpet", phrase, "cobalt lantern velvet",
+                 "quarry ember harpoon", phrase, "juniper cascade cinder",
+                 "saffron megabit tallow", phrase]
+        buf = (" ".join(parts) + " ") * 1 + " closing unique words: " + " ".join(
+            f"unique{i}payload{i}" for i in range(60))
+        assert len(buf) >= 400
+        c = _client_with_buffer(buf, phase="reasoning")
+        assert c._check_repetition() is False
+        assert c._check_repetition() is False
+        assert c._check_repetition() is True
+        assert c._rep_trigger["strategy"] == "D"
+
+    def test_strategy_p_period_repeat(self):
+        def block(tag: str) -> str:
+            words = [f"item{i:02d}alpha{i}" for i in range(32)]
+            words[27] = f"midpayload{tag}"  # drift inside the repeated tail region
+            return " ".join(words)
+        buf = block("a") + " " + block("b") + " " + block("c")
+        assert len(buf) >= 900
+        c = _client_with_buffer(buf, phase="content")  # content phase: B disabled
+        for _ in range(3):
+            assert c._check_repetition("content") is False
+        assert c._check_repetition("content") is True
+        assert c._rep_trigger["strategy"] == "P"
+
+    def test_shingle_helper_near_miss_never_fires(self):
+        words = [f"word{i}" for i in range(200)]
+        assert LMStudioClient._shingle_repeat(words) is False
+
+    def test_noise_lines_stripped(self):
+        text = ('{\n'
+                '  "key": {\n'
+                '  real payload content stays here\n'
+                '  },\n'
+                '  import os\n'
+                '  another real payload line\n'
+                '}')
+        stripped = LMStudioClient._strip_noise_lines(text)
+        assert "real payload content stays here" in stripped
+        assert "another real payload line" in stripped
+        assert "import os" not in stripped
+        assert "\"key\"" not in stripped
+
+    def test_content_grace_window_suppresses_check(self):
+        c = LMStudioClient(base_url="http://127.0.0.1:1234/v1")
+        c._rep_check_interval = 1
+        c._rep_grace_content = 10000  # grace never elapses during this test
+        frag = "LOOP-FRAGMENT-" * 14
+        frag = frag[:200]
+        loop_text = (("prefix " + frag + " middle ") * 4 + frag)
+        for _ in range(3):
+            c._ingest_rep_text(loop_text, "content")
+        assert c._repetition_detected is False
+        # Grace lifted: the buffered verbatim loop now confirms.
+        c._rep_grace_content = 0
+        for _ in range(4):
+            c._ingest_rep_text(frag, "content")
+        assert c._repetition_detected is True
+
+    def test_reasoning_and_content_buffers_are_independent(self):
+        frag = "LOOP-FRAGMENT-" * 14
+        frag = frag[:200]
+        loop_text = ("prefix " + frag + " middle ") * 4 + frag
+        c = _client_with_buffer(loop_text, phase="content")
+        # Content buffer flags on its own; reasoning buffer untouched.
+        for _ in range(4):
+            c._check_repetition("content")
+        assert c._rep_consecutive["content"] >= 4
+        assert c._rep_buffers["reasoning"] == ""
+        assert c._rep_consecutive["reasoning"] == 0
 
 
 class TestReasoningParsing:
@@ -89,6 +210,73 @@ class TestReasoningParsing:
         thinking, answer = c._parse_reasoning_and_answer("Just the answer")
         assert thinking == ""
         assert answer == "Just the answer"
+
+    # ── Literal <think>…</think> tags streamed as raw content (marker-less
+    # reasoning). Graders must never see the reasoning; the answer must
+    # survive intact. Regression coverage for the empty-answer bug found in
+    # audit: these returned ("", "") before the tag-aware fallback existed.
+    def test_literal_think_tags_extract_answer(self):
+        c = LMStudioClient()
+        thinking, answer = c._parse_reasoning_and_answer(
+            "<think>\n2+2=4, so the choice is B.\n</think>\nAnswer: B")
+        assert thinking == "2+2=4, so the choice is B."
+        assert answer == "Answer: B"
+
+    def test_literal_think_tags_no_newlines(self):
+        c = LMStudioClient()
+        thinking, answer = c._parse_reasoning_and_answer(
+            "<think>reasoning here</think>The answer is 42")
+        assert thinking == "reasoning here"
+        assert answer == "The answer is 42"
+
+    def test_literal_think_tags_reasoning_never_in_answer(self):
+        c = LMStudioClient()
+        thinking, answer = c._parse_reasoning_and_answer(
+            "<think>Options: A, B, C, D. All wrong except B.</think>\n\n**B**")
+        assert answer == "**B**"
+        assert "Options" not in answer
+
+    def test_literal_think_tags_multiple_blocks(self):
+        c = LMStudioClient()
+        thinking, answer = c._parse_reasoning_and_answer(
+            "<think>\nfirst attempt\n</think>\n<think>\nwait, reconsider\n</think>\nThe answer is C")
+        assert thinking == "first attempt\nwait, reconsider"
+        assert answer == "The answer is C"
+
+    def test_unclosed_think_tag_yields_empty_answer(self):
+        # Cut off mid-thinking: no answer exists — must stay empty so the
+        # scorer reports NO_ANSWER instead of grading the reasoning.
+        c = LMStudioClient()
+        thinking, answer = c._parse_reasoning_and_answer(
+            "<think>\nLet me reason through this forever")
+        assert answer == ""
+
+    def test_inline_line_markers_still_win(self):
+        # LM Studio's inline format (LF-separated "thinking"/"response" lines)
+        # predates tag extraction and must keep its exact behavior.
+        c = LMStudioClient()
+        thinking, answer = c._parse_reasoning_and_answer(
+            "<think>\nthinking\nblah blah reasoning\nresponse\nAnswer: 42")
+        assert thinking == "blah blah reasoning"
+        assert answer == "Answer: 42"
+
+    def test_prose_mention_of_think_tag_is_not_a_block(self):
+        # "<think>" in running prose (not leading the text) is a topic mention,
+        # not a reasoning block — the full text remains the answer (untagged path).
+        text = "Models like <think> tags separate reasoning. The answer is B."
+        c = LMStudioClient()
+        thinking, answer = c._parse_reasoning_and_answer(text)
+        assert thinking == ""
+        assert answer == text
+
+    def test_untagged_markerless_output_is_all_answer(self):
+        # Marker-less reasoning (no tags, no line markers) cannot be split —
+        # the whole text is the answer, unchanged from legacy behavior.
+        c = LMStudioClient()
+        text = "Step 1: consider A. Step 2: consider B. The answer is B."
+        thinking, answer = c._parse_reasoning_and_answer(text)
+        assert thinking == ""
+        assert answer == text
 
 
 class TestClientLoopSwitch:
@@ -141,6 +329,11 @@ class _FakeStreamResp:
     async def aiter_lines(self):
         for line in self._lines:
             yield line
+
+    async def aiter_raw(self):
+        # Mirror httpx.Response.aiter_raw(): yields raw bytes, line-terminated.
+        for line in self._lines:
+            yield (line + "\n").encode("utf-8")
 
     async def aread(self):
         return b"fake error body"
@@ -201,6 +394,16 @@ class TestGenerateCompletion:
         assert out["thinking_content"] == "plan "
         assert out["answer_content"] == "Final"
         assert out["raw_response"].startswith("<think>")
+        assert out["stop_reason"] == "stop"
+
+    def test_finish_reason_length_propagates(self):
+        lines = [_content_chunk(None, reasoning="plan "),
+                 _sse_data({"choices": [{"delta": {}, "finish_reason": "length"}]}),
+                 "data: [DONE]"]
+        c, _ = self._client(lines)
+        out = _run(c.generate_completion("q", model_name="m"))
+        assert out["stop_reason"] == "length"
+        assert out["answer_content"] == ""
 
     def test_max_completion_tokens_alias_wins(self):
         c, fake = self._client(["data: [DONE]"])
@@ -269,3 +472,114 @@ class TestGenerateCompletion:
         assert fake.stream_payloads[0]["json"]["messages"] == [
             {"role": "user", "content": "hello"}]
         assert out["answer_content"] == "hi"
+
+    def test_tools_in_payload(self):
+        c, fake = self._client(["data: [DONE]"])
+        _run(c.generate_chat_completion(
+            [{"role": "user", "content": "hello"}], model_name="m",
+            tools=[{"type": "function", "function": {"name": "search",
+                                                     "description": "d",
+                                                     "parameters": {}}}]))
+        payload = fake.stream_payloads[0]["json"]
+        assert payload["tools"][0]["function"]["name"] == "search"
+        assert payload["tool_choice"] == "auto"
+
+    def test_native_tool_calls_assembled(self):
+        def _tool_chunk(idx, id=None, type=None, function=None, finish=None):
+            tc = {"index": idx}
+            if id:
+                tc["id"] = id
+            if type:
+                tc["type"] = type
+            if function:
+                tc["function"] = function
+            chunk = {"choices": [{"delta": {"tool_calls": [tc]}}]}
+            if finish:
+                chunk["choices"][0]["finish_reason"] = finish
+            return _sse_data(chunk)
+
+        lines = [
+            _tool_chunk(0, id="call_1", type="function",
+                        function={"name": "sea", "arguments": ""}),
+            _tool_chunk(0, function={"name": "rch"}),
+            _tool_chunk(0, function={"arguments": '{"que'}),
+            _tool_chunk(0, function={"arguments": 'ry": "x"}'}),
+            _tool_chunk(0, finish="tool_calls"),
+            "data: [DONE]",
+        ]
+        c, _ = self._client(lines)
+        out = _run(c.generate_chat_completion(
+            [{"role": "user", "content": "hello"}], model_name="m",
+            tools=[{"type": "function", "function": {"name": "search"}}]))
+        assert out["stop_reason"] == "tool_calls"
+        calls = out["tool_calls"]
+        assert len(calls) == 1
+        assert calls[0]["id"] == "call_1"
+        assert calls[0]["function"]["name"] == "search"
+        assert calls[0]["function"]["arguments"] == {"query": "x"}
+        assert calls[0]["function"]["raw_arguments"] == '{"query": "x"}'
+
+    def test_malformed_tool_arguments_preserved(self):
+        def _tool_chunk(idx, id=None, function=None, finish=None):
+            tc = {"index": idx}
+            if id:
+                tc["id"] = id
+            if function:
+                tc["function"] = function
+            chunk = {"choices": [{"delta": {"tool_calls": [tc]}}]}
+            if finish:
+                chunk["choices"][0]["finish_reason"] = finish
+            return _sse_data(chunk)
+
+        lines = [
+            _tool_chunk(0, id="call_9", function={"name": "search",
+                                                  "arguments": "not-json"}),
+            _tool_chunk(0, finish="tool_calls"),
+            "data: [DONE]",
+        ]
+        c, _ = self._client(lines)
+        out = _run(c.generate_chat_completion(
+            [{"role": "user", "content": "hello"}], model_name="m",
+            tools=[{"type": "function", "function": {"name": "search"}}]))
+        assert out["tool_calls"][0]["function"]["arguments"] == {
+            "__raw_arguments__": "not-json"}
+
+
+class TestStreamResilience:
+    """Stalled-stream retry: one transient failure recovers, repeat failure
+    raises a descriptive (non-blank) error instead of bare httpx.ReadTimeout."""
+
+    def _scripted_client(self, behaviors, monkeypatch):
+        import httpx as _httpx
+        from unittest.mock import MagicMock
+        import backend.lm_studio.client as _lc
+        monkeypatch.setattr(_lc, "_STREAM_RETRY_BACKOFF_SECS", 0.0)
+
+        class _ScriptedHTTP:
+            def __init__(self):
+                self.stream_calls = 0
+
+            def stream(self, method, url, json=None, timeout=None):
+                self.stream_calls += 1
+                mode = behaviors[min(self.stream_calls - 1, len(behaviors) - 1)]
+                if mode == "timeout":
+                    raise _httpx.ReadTimeout("timed out")
+                return _FakeStreamResp([_content_chunk("hi"), "data: [DONE]"])
+
+        c = LMStudioClient(base_url="http://127.0.0.1:1234/v1")
+        fake = _ScriptedHTTP()
+        c._get_client = MagicMock(return_value=fake)
+        return c, fake
+
+    def test_transient_timeout_retried_once(self, monkeypatch):
+        c, fake = self._scripted_client(["timeout", "ok"], monkeypatch)
+        out = _run(c.generate_completion("q", model_name="m"))
+        assert out["answer_content"] == "hi"
+        assert fake.stream_calls == 2
+
+    def test_repeat_timeout_raises_descriptive_error(self, monkeypatch):
+        import pytest as _pt
+        c, fake = self._scripted_client(["timeout", "timeout"], monkeypatch)
+        with _pt.raises(RuntimeError, match="ReadTimeout.*300s"):
+            _run(c.generate_completion("q", model_name="m"))
+        assert fake.stream_calls == 2

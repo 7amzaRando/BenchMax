@@ -68,6 +68,21 @@ export const commandCategories: CommandCategory[] = [
         description: 'Resume a paused, halted, or failed run.',
         example: 'py cli.py resume --run-id 42',
       },
+      {
+        name: 'resume-queue',
+        description: 'Show runs queued to start (FIFO).',
+        example: 'py cli.py resume-queue',
+      },
+      {
+        name: 'cancel-resume',
+        description: 'Cancel a queued run (never starts; returns to a visible, resumable status).',
+        example: 'py cli.py cancel-resume --run-id 42',
+      },
+      {
+        name: 'queue-move',
+        description: 'Move a queued run up or down in the FIFO queue.',
+        example: 'py cli.py queue-move --run-id 42 --direction up',
+      },
     ],
   },
   {
@@ -82,6 +97,11 @@ export const commandCategories: CommandCategory[] = [
         name: 'halt',
         description: 'Halt a run permanently (can be resumed later).',
         example: 'py cli.py halt --run-id 42',
+      },
+      {
+        name: 'retry-failed',
+        description: 'Re-run only the failed samples of a finished run in place — the same run is re-opened for just the failures, no child run. Refused for active runs, runs without failures, and runtime-generated benchmarks (NIAHS, RULER).',
+        example: 'py cli.py retry-failed --run-id 42 --wait',
       },
     ],
   },

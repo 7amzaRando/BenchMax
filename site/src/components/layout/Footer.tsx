@@ -3,7 +3,7 @@ import { Zap, Github, ExternalLink } from 'lucide-react'
 
 const FOOTER_LINKS: Record<string, { href: string; label: string; external?: boolean }[]> = {
   Product: [
-    { href: '/benchmarks/', label: '30 Benchmarks' },
+    { href: '/benchmarks/', label: '35 benchmarks' },
     { href: '/features/', label: 'Features' },
     { href: '/results/', label: 'Results' },
   ],
@@ -34,11 +34,11 @@ export default function Footer() {
               <span className="text-lg font-bold tracking-tight gradient-text">BenchMax</span>
             </Link>
             <p className="text-sm text-muted-fg leading-relaxed max-w-xs">
-              Local LLM benchmarking: 30 tests, 40k questions, 8 providers. Safe sandboxed code tests. Free and open source.
+              Local LLM benchmarking: 35 tests, 40k questions, 8 providers. Safe sandboxed code tests. Free and open source.
             </p>
             <div className="mt-4 flex flex-wrap gap-2">
               <span className="pill bg-white/[0.06] border-white/[0.08] text-muted-fg">AGPL v3</span>
-              <span className="pill bg-primary/10 border-primary/20 text-primary">v2.0.3</span>
+              <span className="pill bg-primary/10 border-primary/20 text-primary">v3.0.0</span>
             </div>
           </div>
 
