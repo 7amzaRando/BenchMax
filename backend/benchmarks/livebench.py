@@ -1,10 +1,13 @@
 import ast
+import csv
 import json
 import re
 import logging
+from html.parser import HTMLParser
 from typing import Dict, Any, List, Optional
 
 from backend.benchmarks.base import BaseBenchmark
+from backend.benchmarks.scoring import answer_text
 from backend.benchmarks.aime import extract_aime_answer
 from backend.benchmarks.ifeval_official import instructions_registry
 
@@ -21,10 +24,10 @@ def _extract_answer_numbers(text: str) -> Optional[List[int]]:
     """
     m = re.search(r"[Aa]nswer\s*:\s*(.*)", text)
     if m:
-        nums = [int(x) for x in re.findall(r"\d+", m.group(1))]
+        nums = [int(x) for x in re.findall(r"-?\d+", m.group(1))]
         if nums:
             return nums
-    nums = [int(x) for x in re.findall(r"\d+", text)]
+    nums = [int(x) for x in re.findall(r"-?\d+", text)]
     return nums or None
 
 
@@ -52,30 +55,195 @@ def _extract_answer_parts(text: str) -> List[str]:
     return []
 
 
-def _extract_json_answer(text: str):
-    """Extract a JSON value from a data-analysis response (fence or Answer: or raw)."""
-    m = re.search(r"```(?:json)?\s*([\s\S]*?)\s*```", text, re.IGNORECASE)
-    if m:
-        try:
-            return json.loads(m.group(1))
-        except (json.JSONDecodeError, ValueError):
-            pass
-    m = re.search(r"[Aa]nswer\s*:\s*([\s\S]+)", text)
-    if m:
-        try:
-            return json.loads(m.group(1).strip())
-        except (json.JSONDecodeError, ValueError):
-            pass
-    try:
-        return json.loads(text.strip())
-    except (json.JSONDecodeError, ValueError):
+def _norm_cell(v) -> str:
+    return re.sub(r"\s+", " ", str(v)).strip()
+
+
+def _norm_row(row) -> Dict[str, str]:
+    return {str(k).strip(): _norm_cell(v) for k, v in row.items()}
+
+
+def _json_to_table(data):
+    """Normalize a JSON value to a list of flat dicts. Returns None if not table-like."""
+    if isinstance(data, list):
+        if data and all(isinstance(r, dict) for r in data):
+            return [_norm_row(r) for r in data]
+        return []  # empty list is a legitimate (empty) table
+    if isinstance(data, dict):
+        values = list(data.values())
+        if values and all(isinstance(v, list) for v in values):
+            lengths = {len(v) for v in values}
+            if len(lengths) == 1:
+                n = next(iter(lengths))
+                return [_norm_row({k: data[k][i] for k in data}) for i in range(n)]
+            return None
+        if all(not isinstance(v, (list, dict)) for v in values):
+            return [_norm_row(data)]  # single flat record
         return None
+    return None
+
+
+def _parse_delimited(text: str, delim: str):
+    lines = [l for l in text.strip().splitlines() if l.strip()]
+    if not lines:
+        return None
+    rows = list(csv.reader(lines, delimiter=delim))
+    header, body = rows[0], rows[1:]
+    if not header:
+        return None
+    header = [_norm_cell(h) for h in header]
+    out = []
+    for cells in body:
+        if len(cells) != len(header):
+            return None
+        out.append({h: _norm_cell(c) for h, c in zip(header, cells)})
+    return out
+
+
+class _HTMLTableParser(HTMLParser):
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.rows, self._row, self._cell = [], [], []
+        self._in_cell = False
+
+    def handle_starttag(self, tag, attrs):
+        t = tag.lower()
+        if t == "tr":
+            self._row = []
+        elif t in ("td", "th"):
+            self._cell, self._in_cell = [], True
+
+    def handle_data(self, data):
+        if self._in_cell:
+            self._cell.append(data)
+
+    def handle_endtag(self, tag):
+        t = tag.lower()
+        if t in ("td", "th") and self._in_cell:
+            self._row.append(_norm_cell(" ".join(self._cell)))
+            self._in_cell = False
+        elif t == "tr" and self._row:
+            self.rows.append(self._row)
+            self._row = []
+
+
+def _parse_html_table(text: str):
+    parser = _HTMLTableParser()
+    parser.feed(text)
+    parser.close()
+    rows = parser.rows
+    if not rows:
+        return None
+    header = rows[0]
+    if not header:
+        return None
+    out = []
+    for r in rows[1:]:
+        if len(r) != len(header):
+            return None
+        out.append({h: c for h, c in zip(header, r)})
+    return out
+
+
+def _parse_table_body(text: str):
+    """Parse a table from raw text (already fence/Answer:-stripped)."""
+    text = (text or "").strip()
+    if not text:
+        return None
+    try:
+        table = _json_to_table(json.loads(text))
+        if table is not None:
+            return table
+    except Exception:
+        pass
+    lines = [l for l in text.splitlines() if l.strip()]
+    try:
+        objs = [json.loads(l) for l in lines]
+        if objs and all(isinstance(o, dict) for o in objs):
+            return [_norm_row(o) for o in objs]
+    except Exception:
+        pass
+    if "<table" in text.lower():
+        try:
+            table = _parse_html_table(text)
+            if table is not None:
+                return table
+        except Exception:
+            pass
+    best = None
+    for delim in (",", "\t"):
+        try:
+            table = _parse_delimited(text, delim)
+        except Exception:
+            table = None
+        if table is not None:
+            width = len(table[0]) if table else 1
+            if best is None or width > best[1]:
+                best = (delim, width, table)
+    return best[2] if best else None
+
+
+def _parse_table(text: str):
+    """Parse a table from model/expected text: JSON (list/dict/columnar),
+    NDJSON, HTML <table>, or CSV/TSV. Tolerates ``` fences and an
+    'Answer:' marker. Returns a list of flat dicts, or None."""
+    text = (text or "").strip()
+    if not text:
+        return None
+    candidates = []
+    m = re.search(r"```(?:json|csv|tsv)?\s*([\s\S]*?)\s*```", text, re.IGNORECASE)
+    if m:
+        candidates.append(m.group(1).strip())
+    al = re.search(r"[Aa]nswer\s*:\s*([\s\S]*)", text)
+    if al:
+        candidates.append(al.group(1).strip())
+    candidates.append(text)
+    for cand in candidates:
+        if not cand:
+            continue
+        table = _parse_table_body(cand)
+        if table is not None:
+            return table
+    return None
+
+
+def _rows_multiset(rows):
+    return sorted(json.dumps(sorted(r.items())) for r in rows)
+
+
+def _looks_like_scalar(text: str) -> bool:
+    """CTA (column-class) samples answer with a single class name — no newlines,
+    no table/JSON structure."""
+    s = (text or "").strip()
+    if not s or "\n" in s:
+        return False
+    if "<table" in s.lower():
+        return False
+    if "," in s or "\t" in s:
+        return False
+    if s.startswith(("{", "[")):
+        return False
+    return True
+
+
+def _norm_scalar(text: str) -> str:
+    s = (text or "").strip()
+    m = re.search(r"[Aa]nswer\s*:\s*(.+)", s)
+    if m:
+        s = m.group(1).strip()
+    s = re.sub(r"```", "", s)
+    return re.sub(r"\s+", " ", s).strip().strip("`\"'").strip().lower()
+
+class _SkipSample(RuntimeError):
+    """Sentinel — the sample was never graded (Docker died mid-run)."""
+
 
 class LiveBenchBenchmark(BaseBenchmark):
     """
     6-category meta-benchmark:
-    - MCQ (regex A-D), math (extract number via AIME answer parser), code (safe_executor),
-      language (string match), data (string match), instruction (rule-based IFEval CHECKERS).
+    - MCQ (regex A-D), math (extract number via AIME answer parser), code (Docker + unittest),
+      language (string match), data_analysis (tolerant JSON/NDJSON/CSV/TSV/HTML table match),
+      instruction (rule-based IFEval CHECKERS).
     """
     def __init__(self, db, client, quick_test=False):
         super().__init__(db, client, quick_test)
@@ -189,6 +357,22 @@ class LiveBenchBenchmark(BaseBenchmark):
             )
         # Coding — safe_executor with unittest suite injected after model-generated code
         if category == "coding":
+            test_suite = str(sample.get("test", "") or "").strip()
+            if not test_suite:
+                # Upstream LiveBench coding samples ship no vendored tests —
+                # the category cannot be graded in this harness. Record skipped
+                # (excluded from stats), never as a wrong answer.
+                return "", self._result(
+                    question_text, {},
+                    extracted_code="",
+                    correct=False,
+                    error_message=(
+                        "Skipped: no test suite bundled for this LiveBench coding "
+                        "sample (upstream hidden tests are not vendored)"
+                    ),
+                    scoring_details={"category": "coding", "skipped": True,
+                                     "skip_reason": "no_test_suite"},
+                )
             if not self._docker_usable():
                 # Skip BEFORE generation: no LLM time/tokens wasted on a
                 # sample that cannot be graded without the Docker sandbox.
@@ -239,10 +423,13 @@ class LiveBenchBenchmark(BaseBenchmark):
             instruction = cls(instr_id)
             accepted = instruction.get_instruction_args_keys()
             kw = {k: v for k, v in kw.items() if k in accepted and v is not None}
+            if accepted and not kw:
+                logger.debug(
+                    "LiveBench %s%s: kwargs present but every accepted key is None "
+                    "— verifier falls back to random defaults (untraceable constraint)",
+                    instr_id, warn_suffix,
+                )
             instruction.build_description(**kw)
-            args = instruction.get_instruction_args()
-            if args and "prompt" in args:
-                instruction.build_description(prompt=prompt)
             return bool(response.strip() and instruction.check_following(response))
         except Exception as e:
             logger.warning("LiveBench IFEval %s%s: %s", instr_id, warn_suffix, e)
@@ -285,26 +472,28 @@ class LiveBenchBenchmark(BaseBenchmark):
     def _grade_math(sample: Dict[str, Any], answer_content: str):
         """Grade integer math via Answer:-line parse with AIME fallback."""
         expected_raw = str(sample.get("answer", "")).strip()
-        expected_nums = [int(x) for x in re.findall(r"\d+", expected_raw)]
+        expected_nums = [int(x) for x in re.findall(r"-?\d+", expected_raw)]
         actual_nums = _extract_answer_numbers(answer_content)
         if bool(expected_nums) and actual_nums is not None and actual_nums == expected_nums:
             return True, None, answer_content
-        val = extract_aime_answer(answer_content)
+        # The AIME extractor is unsigned (AIME answers are 0-999), so the
+        # fallback cannot arbitrate a sign — only apply it when neither side
+        # carries a negative number, otherwise "-5" would grade as "5".
+        sign_safe = all(n >= 0 for n in expected_nums) and \
+            (actual_nums is None or all(n >= 0 for n in actual_nums))
+        val = extract_aime_answer(answer_content) if sign_safe else None
         expected_single = expected_nums[-1] if expected_nums else None
         if expected_single is not None and val == expected_single:
             return True, None, answer_content
         return False, f"Expected {expected_raw}, got {actual_nums if actual_nums is not None else val}", answer_content
 
     def _grade_coding(self, sample: Dict[str, Any], question_text: str,
-                      answer_content: str, raw_response: str, gen: Dict[str, Any]):
+                      answer_content: str, gen: Dict[str, Any]):
         """Grade code via the Docker sandbox. Returns (correct, error, extracted)."""
         test_suite = sample.get("test", "") or ""
         entry_point = sample.get("entry_point", "") or "solution"
-        response_text = answer_content or raw_response
-        thinking = gen.get("thinking_content", "")
+        response_text = answer_content
         code_blocks = re.findall(r"```(?:python)?\s*(.*?)\s*```", response_text, re.DOTALL | re.IGNORECASE)
-        if not code_blocks and thinking:
-            code_blocks = re.findall(r"```(?:python)?\s*(.*?)\s*```", thinking, re.DOTALL | re.IGNORECASE)
         code = code_blocks[0].strip() if code_blocks else response_text.strip()
         if not code:
             return False, "No code extracted from model response", code
@@ -325,33 +514,48 @@ class LiveBenchBenchmark(BaseBenchmark):
             if result["passed"]:
                 return True, None, code
             return False, result["result"][:_ERROR_TRUNCATE_CHARS], code
+        except RuntimeError as e:
+            # Docker died mid-run — the sample was never graded: skip, don't fail.
+            raise _SkipSample(str(e))
         except Exception as e:
             return False, f"Execution error: {str(e)[:_EXEC_ERROR_TRUNCATE_CHARS]}", code
 
     @staticmethod
-    def _grade_list(sample: Dict[str, Any], answer_content: str, raw_response: str):
+    def _grade_list(sample: Dict[str, Any], answer_content: str):
         """Grade ordered comma-separated lists (reasoning/language)."""
         expected_parts = _split_list_answer(str(sample.get("answer", "")))
-        actual_parts = _extract_answer_parts(answer_content or raw_response)
+        actual_parts = _extract_answer_parts(answer_content)
         if bool(expected_parts) and actual_parts == expected_parts:
             return True, None, answer_content
         return False, f"Expected {expected_parts}, got {actual_parts}", answer_content
 
     @staticmethod
-    def _grade_data_analysis(sample: Dict[str, Any], answer_content: str, raw_response: str):
-        """Grade JSON table output structurally."""
-        try:
-            expected_json = json.loads(str(sample.get("answer", "")))
-        except (json.JSONDecodeError, ValueError):
-            expected_json = None
-        actual_json = _extract_json_answer(answer_content or raw_response)
-        if expected_json is None:
-            return False, "No parseable expected JSON in sample", answer_content
-        if actual_json is None:
-            return False, "No parseable JSON found in response", answer_content
-        if actual_json == expected_json:
+    def _grade_data_analysis(sample: Dict[str, Any], answer_content: str):
+        """Grade table output tolerant of JSON/NDJSON/CSV/TSV/HTML.
+
+        The dataset's own expected answers ship in several formats — the
+        old json.loads-only path was guaranteed to fail them. Comparison is
+        structural (cell-normalized); row order is honoured, with a multiset
+        fallback when only the order differs. CTA (column-class) answers are
+        single-word scalars and are compared as normalized strings.
+        """
+        expected_raw = str(sample.get("answer", "")).strip()
+        actual_raw = answer_content.strip()
+        if _looks_like_scalar(expected_raw):
+            if _norm_scalar(actual_raw) == _norm_scalar(expected_raw):
+                return True, None, answer_content
+            return False, f"Expected class '{expected_raw}', got '{_norm_scalar(actual_raw)[:80]}'", answer_content
+        expected = _parse_table(expected_raw)
+        actual = _parse_table(actual_raw)
+        if expected is None:
+            return False, "No parseable expected table in sample (dataset error)", answer_content
+        if actual is None:
+            return False, "No parseable table found in response", answer_content
+        if actual == expected:
             return True, None, answer_content
-        return False, "JSON output does not match expected table", answer_content
+        if len(actual) == len(expected) and _rows_multiset(actual) == _rows_multiset(expected):
+            return True, None, answer_content
+        return False, "Table output does not match expected table", answer_content
 
     @staticmethod
     def _grade_mcq(sample: Dict[str, Any], answer_content: str):
@@ -374,22 +578,35 @@ class LiveBenchBenchmark(BaseBenchmark):
 
         gen = await self._generate(prompt, params, model_name)
 
-        answer_content = gen.get("answer_content", "").strip()
-        raw_response = gen.get("raw_response", "")
+        # Score the final answer only — never the think block; split the raw
+        # text when the client didn't separate reasoning out.
+        response_text, _no_answer = answer_text(gen)
+        # Scored/displayed text is always the think-stripped answer; there is
+        # deliberately no separate raw_response fallback (COC rule 27).
+        answer_content = response_text
 
         if category == "instruction_following":
-            response = answer_content or raw_response
+            response = response_text
             correct, error_message, extracted = self._grade_instruction_following(
                 sample, prompt, questions, response)
         elif category == "math":
             correct, error_message, extracted = self._grade_math(sample, answer_content)
         elif category == "coding":
-            correct, error_message, extracted = self._grade_coding(
-                sample, question_text, answer_content, raw_response, gen)
+            try:
+                correct, error_message, extracted = self._grade_coding(
+                    sample, question_text, answer_content, gen)
+            except _SkipSample as e:
+                return self._result(
+                    prompt, gen,
+                    extracted_code="",
+                    correct=False,
+                    error_message=f"Skipped: Docker grading failed ({e})",
+                    scoring_details={"category": "coding", "skipped": True,
+                                     "skip_reason": "docker_unavailable"})
         elif category in ("reasoning", "language"):
-            correct, error_message, extracted = self._grade_list(sample, answer_content, raw_response)
+            correct, error_message, extracted = self._grade_list(sample, answer_content)
         elif category == "data_analysis":
-            correct, error_message, extracted = self._grade_data_analysis(sample, answer_content, raw_response)
+            correct, error_message, extracted = self._grade_data_analysis(sample, answer_content)
         else:
             correct, error_message, extracted = self._grade_mcq(sample, answer_content)
 

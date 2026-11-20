@@ -5,6 +5,7 @@ import threading
 from pathlib import Path
 from typing import Dict, Any, List
 from backend.benchmarks.base import BaseBenchmark
+from backend.benchmarks.scoring import answer_text
 
 logger = logging.getLogger(__name__)
 
@@ -102,7 +103,7 @@ class NIAHSBenchmark(BaseBenchmark):
         )
 
         gen = await self._generate(prompt, params, model_name)
-        response = (gen.get("answer_content") or gen.get("raw_response", "")).strip()
+        response, _no_answer = answer_text(gen)
 
         per_depth_correct: Dict[str, bool] = {}
         for d in depths:

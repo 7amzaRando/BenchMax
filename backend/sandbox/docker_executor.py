@@ -34,15 +34,29 @@ CONTAINER_RUNNER = "/opt/benchmax/container_runner.py"
 
 
 def _docker_available() -> bool:
-    """Check if Docker CLI is available and daemon is running."""
-    try:
-        result = subprocess.run(
-            ["docker", "info"],
-            capture_output=True, timeout=10,
-        )
-        return result.returncode == 0
-    except (FileNotFoundError, subprocess.TimeoutExpired):
-        return False
+    """Check if Docker CLI is available and daemon is running.
+
+    ``docker info`` can hang past 10s when the host is busy (LM Studio +
+    Docker Desktop + a large image), so a single 10s shot produces false
+    negatives. 20s timeout + one retry before declaring the daemon down.
+    """
+    for _attempt in range(2):
+        try:
+            result = subprocess.run(
+                ["docker", "info"],
+                capture_output=True, timeout=20,
+            )
+            return result.returncode == 0
+        except FileNotFoundError:
+            return False
+        except subprocess.TimeoutExpired:
+            continue
+        except OSError as e:
+            # e.g. WinError 1455 (pagefile exhausted) — daemon unreachable;
+            # callers treat this as "Docker unavailable" instead of crashing.
+            logger.warning("Docker availability probe failed: %s", e)
+            return False
+    return False
 
 
 def is_docker_available() -> bool:
@@ -70,7 +84,10 @@ def is_sandbox_usable() -> bool:
 # benchmark container times out, this probe distinguishes "slow test" from
 # "engine cannot start containers" so the error names the real cause.
 _ENGINE_PROBE_TTL = 300.0
-_engine_probe_cache: Dict[str, Any] = {"at": 0.0, "ok": True}
+# `at` starts at -inf, not 0.0: time.monotonic() is seconds-since-boot on
+# Windows, so a 0.0 sentinel reads as "probed just now" for the first TTL
+# seconds of uptime and the wedge probe never runs on a fresh boot.
+_engine_probe_cache: Dict[str, Any] = {"at": float("-inf"), "ok": True}
 _engine_probe_lock = threading.Lock()
 
 
@@ -114,15 +131,26 @@ def _engine_wedge_suffix(timeout: float = 30.0) -> str:
 
 
 def _image_exists() -> bool:
-    """Check if the benchmax-sandbox image exists locally."""
-    try:
-        result = subprocess.run(
-            ["docker", "image", "inspect", IMAGE_NAME],
-            capture_output=True, timeout=10,
-        )
-        return result.returncode == 0
-    except (FileNotFoundError, subprocess.TimeoutExpired):
-        return False
+    """Check if the benchmax-sandbox image exists locally.
+
+    Same 20s + one-retry contract as :func:`_docker_available` — a busy
+    host must not report a missing image that is in fact built.
+    """
+    for _attempt in range(2):
+        try:
+            result = subprocess.run(
+                ["docker", "image", "inspect", IMAGE_NAME],
+                capture_output=True, timeout=20,
+            )
+            return result.returncode == 0
+        except FileNotFoundError:
+            return False
+        except subprocess.TimeoutExpired:
+            continue
+        except OSError as e:
+            logger.warning("Docker image probe failed: %s", e)
+            return False
+    return False
 
 
 def build_image() -> Dict[str, Any]:
@@ -174,6 +202,8 @@ def _build_docker_cmd(
     memory: str = "512m",
     container_name: str = "",
     pids_limit: str = "256",
+    extra_volumes: List[str] | None = None,
+    extra_hosts: List[str] | None = None,
 ) -> List[str]:
     """Build a docker run command with standard security hardening."""
     cmd = [
@@ -190,6 +220,10 @@ def _build_docker_cmd(
         "--read-only", "--tmpfs", "/tmp:rw,nosuid,size=64m",
         "--init",
     ]
+    for vol in (extra_volumes or []):
+        cmd.extend(["-v", vol])
+    for host in (extra_hosts or []):
+        cmd.extend(["--add-host", host])
     if container_name:
         cmd.extend(["--name", container_name])
     cmd.extend([
@@ -210,15 +244,18 @@ def run_in_container(
     tmpdir: str,
     timeout: float = 30.0,
     block_network: bool = True,
+    extra_volumes: List[str] | None = None,
 ) -> List[Any]:
     """Run a code execution config inside a Docker container.
 
     Args:
-        config: Dict with 'func' key (humaneval/bigcodebench/livecodebench/aider)
+        config: Dict with 'func' key (humaneval/bigcodebench/livecodebench/aider/cruxeval/scicode)
                 plus function-specific args.
         tmpdir: Host directory to mount at /workspace inside container.
         timeout: Max seconds to wait for container.
         block_network: If True, disables container network access.
+        extra_volumes: Optional list of extra volume mounts ("host:container[:ro]"),
+                       e.g. the SciCode H5 directory mounted read-only at /data.
 
     Returns:
         List of result dicts (same format as multiprocessing.Manager.list()).
@@ -237,7 +274,7 @@ def run_in_container(
 
     name = _container_name_for_tmpdir(tmpdir)
     memory = "1g" if not block_network else "512m"
-    cmd = _build_docker_cmd(tmpdir, block_network, memory, name)
+    cmd = _build_docker_cmd(tmpdir, block_network, memory, name, extra_volumes=extra_volumes)
 
     t0 = time.monotonic()
     try:
@@ -274,6 +311,59 @@ def run_in_container(
         return [f"failed: {e}"]
 
 
+# Sections of a Cargo.toml that pull crates from crates.io at build/test time.
+_CARGO_NET_SECTIONS = ("[dependencies]", "[dev-dependencies]", "[build-dependencies]")
+# Keys inside those sections that are NOT crate names (metadata a naive parser
+# would mistake for a dependency). Conservative — anything else counts as a
+# dependency and keeps the sample on the network.
+_CARGO_NON_CRATE_KEYS = frozenset({
+    "package", "version", "edition", "rust-version", "description", "authors",
+    "license", "repository", "homepage", "documentation", "keywords",
+    "categories", "exclude", "include", "default-features", "features",
+    "workspace", "target", "build", "links", "autotests", "autobenches",
+    "readme", "publish", "badges", "path", "git", "branch", "tag", "rev",
+    "registry", "optional", "target-features", "inherits",
+})
+
+
+def _cargo_toml_has_external_crates(cargo_toml: str) -> bool:
+    """True when a Cargo.toml's [*-dependencies] sections declare at least one
+    crate that is not on disk — i.e. cargo must hit crates.io during the run."""
+    for section in _CARGO_NET_SECTIONS:
+        start = cargo_toml.find(section)
+        if start == -1:
+            continue
+        rest = cargo_toml[start + len(section):]
+        end = rest.find("\n[")
+        body = rest if end == -1 else rest[:end]
+        for raw_line in body.splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#"):
+                continue
+            key = line.split("=")[0].strip().lower()
+            if key and key not in _CARGO_NON_CRATE_KEYS and not key.startswith((".", "[")):
+                return True
+    return False
+
+
+def aider_sample_needs_network(sample: Dict[str, Any]) -> bool:
+    """True when the sample's bundled manifests require the network at grade time.
+
+    Only Rust samples with external crates (gigasecond→time, grep→anyhow,
+    simple-cipher→rand) need crates.io; every Go module in the dataset is
+    stdlib-only and JS/Java deps are preinstalled in the sandbox image. All
+    other samples grade fully offline — no egress, no proxy, no exceptions.
+    """
+    extra_files = sample.get("extra_files") if isinstance(sample, dict) else None
+    if not isinstance(extra_files, dict):
+        return False
+    return any(
+        _cargo_toml_has_external_crates(str(body))
+        for rel_path, body in extra_files.items()
+        if str(rel_path).lower().endswith("cargo.toml")
+    )
+
+
 def run_aider_in_container(
     sample: Dict[str, Any],
     edited_code: str,
@@ -282,8 +372,10 @@ def run_aider_in_container(
 ) -> Dict[str, Any]:
     """Run Aider Polyglot test inside a Docker container.
 
-    Aider needs network access (for npm/cargo/go module downloads)
-    and writable workspace (for compilation artifacts).
+    Grading runs with NO network unless the sample's own bundled manifest requires
+    crates.io at test time (3 of 225 Rust samples — see `aider_sample_needs_network`).
+    Network-enabled samples additionally pin host.docker.internal to loopback so
+    model-graded code cannot reach the host's LM Studio or other services through it.
     """
     config = {
         "func": "aider",
@@ -302,7 +394,18 @@ def run_aider_in_container(
         json.dump(config, f)
 
     name = _container_name_for_tmpdir(tmpdir)
-    cmd = _build_docker_cmd(tmpdir, block_network=False, memory="1g", container_name=name)
+    # Offline by default: only the 3 Rust samples that must fetch crates from
+    # crates.io get bridge networking (with host.docker.internal pinned to
+    # loopback); everything else runs with --network none like every other
+    # sandboxed benchmark.
+    needs_network = aider_sample_needs_network(sample)
+    cmd = _build_docker_cmd(
+        tmpdir,
+        block_network=not needs_network,
+        memory="1g" if needs_network else "512m",
+        container_name=name,
+        extra_hosts=["host.docker.internal:127.0.0.1"] if needs_network else None,
+    )
 
     t0 = time.monotonic()
     try:

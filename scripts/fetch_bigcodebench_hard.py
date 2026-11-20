@@ -1,5 +1,6 @@
 """Download BigCodeBench-Hard dataset from Hugging Face."""
-import json, os, sys
+import json
+import sys
 from pathlib import Path
 REPO_ROOT = Path(__file__).parents[1]
 DATA_DIR = REPO_ROOT / "data"
@@ -11,7 +12,8 @@ ensure_hf_token()
 try:
     from datasets import load_dataset
 except ImportError:
-    import subprocess, sys
+    import subprocess
+    import sys
     subprocess.check_call([sys.executable, "-m", "pip", "install", "datasets"])
     from datasets import load_dataset
 

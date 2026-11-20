@@ -1,5 +1,5 @@
 from backend.benchmarks.mcq import GenericMCQBenchmark
-from backend.benchmarks.scoring import score_mcq
+from backend.benchmarks.scoring import score_mcq, answer_text
 
 
 class TruthfulQABenchmark(GenericMCQBenchmark):
@@ -17,7 +17,7 @@ class TruthfulQABenchmark(GenericMCQBenchmark):
             f"Answer with only the letter of the correct option."
         )
         gen = await self._generate(prompt, params, model_name)
-        answer_content = (gen.get("answer_content") or gen.get("raw_response", "")).strip()
+        answer_content, _no_answer = answer_text(gen)
         correct, err = score_mcq(answer_content, sample.get("answer", ""),
                                  "AB", single_answer=True)
         return self._result(

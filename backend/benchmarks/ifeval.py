@@ -1,6 +1,7 @@
 import logging
 from typing import Dict, Any, List
 from backend.benchmarks.base import BaseBenchmark
+from backend.benchmarks.scoring import answer_text
 from backend.benchmarks.ifeval_official import instructions_registry
 
 import nltk
@@ -8,7 +9,13 @@ for _pkg in ["punkt", "punkt_tab"]:
     try:
         nltk.data.find(f"tokenizers/{_pkg}")
     except LookupError:
-        nltk.download(_pkg, quiet=True)
+        try:
+            nltk.download(_pkg, quiet=True)
+        except Exception:
+            # Offline box with no cached punkt — verifiers that tokenize will
+            # raise LookupError inside check_following and fail closed (0).
+            logger = logging.getLogger(__name__)
+            logger.warning("IFEval: punkt tokenizer unavailable (offline?) — IFEval verifiers will fail closed")
 
 logger = logging.getLogger(__name__)
 
@@ -34,7 +41,7 @@ class IFEvalBenchmark(BaseBenchmark):
 
         gen = await self._generate(prompt, params, model_name)
 
-        response = (gen.get("answer_content") or gen.get("raw_response", "")).strip()
+        response, _no_answer = answer_text(gen)
 
         is_following = []
         for index, instr_id in enumerate(instruction_ids):
@@ -48,9 +55,6 @@ class IFEvalBenchmark(BaseBenchmark):
                 kw = dict(kwargs_list[index]) if index < len(kwargs_list) and isinstance(kwargs_list[index], dict) else {}
                 kw = {k: v for k, v in kw.items() if k in accepted and v is not None}
                 instruction.build_description(**kw)
-                args = instruction.get_instruction_args()
-                if args and "prompt" in args:
-                    instruction.build_description(prompt=prompt)
                 if response.strip() and instruction.check_following(response):
                     is_following.append(True)
                 else:

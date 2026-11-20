@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Dict, Any, List
 
 from backend.benchmarks.base import BaseBenchmark, resolve_data_file
+from backend.benchmarks.scoring import answer_text, NO_ANSWER_ERROR
 from backend.sandbox.safe_executor import check_correctness_aider
 
 logger = logging.getLogger(__name__)
@@ -34,8 +35,7 @@ def _cpp_test_rel(src_name: str, test_rel: str | None = None) -> str:
 
 
 # Languages covered by the Docker image (benchmax-sandbox has all toolchains
-# at system paths). Sorted for display.
-SORTED_LANGUAGES = sorted(["cpp", "go", "java", "javascript", "python", "rust"])
+# at system paths).
 
 
 def _write_temp_workspace(sample: Dict[str, Any], edited_code: str, tmpdir: str) -> None:
@@ -134,11 +134,13 @@ class AiderPolyglotBenchmark(BaseBenchmark):
         ]
 
         for pat in patterns:
-            m = pat.search(raw_text)
-            if m:
-                code = m.group(m.lastindex).strip()
-                if code:
-                    return code
+            matches = [m for m in pat.finditer(raw_text)
+                       if (m.group(pat.groups) or "").strip()]
+            if matches:
+                # Last fenced block wins: models that iterate (partial fix,
+                # then the final complete file) must be graded on the final
+                # answer, matching zebralogic's last-block rule.
+                return matches[-1].group(pat.groups).strip()
 
         lines = raw_text.strip().split("\n")
         code_lines = []
@@ -196,15 +198,10 @@ class AiderPolyglotBenchmark(BaseBenchmark):
         )
 
         raw_response = gen["raw_response"]
-        answer_content = gen.get("answer_content", "")
-        thinking_content = gen.get("thinking_content", "")
 
-        candidates = [
-            self._extract_edited_code(answer_content),
-            self._extract_edited_code(raw_response),
-        ]
-        if thinking_content:
-            candidates.append(self._extract_edited_code(thinking_content))
+        # Grade only the think-stripped answer — never the reasoning stream.
+        answer_content, no_answer = answer_text(gen)
+        candidates = [self._extract_edited_code(answer_content)]
 
         edited_code = next((c for c in candidates if c and len(c) > 10), "")
 
@@ -212,20 +209,37 @@ class AiderPolyglotBenchmark(BaseBenchmark):
             return {
                 "prompt": prompt, "raw_response": raw_response,
                 "extracted_code": "", "correct": False,
-                "error_message": "No code extracted from model response",
+                "error_message": (NO_ANSWER_ERROR if no_answer else "No code extracted from model response"),
                 "elapsed_time": gen["elapsed_time"],
                 "tps": gen["tps"], "ttft": gen["ttft"],
                 "thinking_tokens": gen["thinking_tokens"],
                 "response_tokens": gen["response_tokens"],
                 "prompt_tokens": gen.get("prompt_tokens", 0),
-                "scoring_details": {"category": sample.get("language", "unknown")},
+                "scoring_details": {"category": sample.get("language", "unknown"), "attempts": 1},
             }
 
         _t0 = time.monotonic()
-        tr = check_correctness_aider(
-            sample, edited_code,
-            timeout=300,
-        )
+        try:
+            tr = check_correctness_aider(
+                sample, edited_code,
+                timeout=300,
+            )
+        except RuntimeError as e:
+            # Docker unreachable: never graded — skip, don't fail.
+            logger.warning("Aider %s: Docker unavailable mid-run (%s) — skipping",
+                           sample.get("source_path", ""), e)
+            return {
+                "prompt": prompt, "raw_response": raw_response,
+                "extracted_code": edited_code, "correct": False,
+                "error_message": f"Skipped: {e}",
+                "elapsed_time": gen["elapsed_time"],
+                "tps": gen["tps"], "ttft": gen["ttft"],
+                "thinking_tokens": gen["thinking_tokens"],
+                "response_tokens": gen["response_tokens"],
+                "prompt_tokens": gen.get("prompt_tokens", 0),
+                "scoring_details": {"category": sample.get("language", "unknown"), "attempts": 1,
+                                     "skipped": True, "skip_reason": "docker_unavailable"},
+            }
         _test_secs_1 = time.monotonic() - _t0
 
         if tr["success"]:
@@ -238,7 +252,7 @@ class AiderPolyglotBenchmark(BaseBenchmark):
                 "thinking_tokens": gen["thinking_tokens"],
                 "response_tokens": gen["response_tokens"],
                 "prompt_tokens": gen.get("prompt_tokens", 0),
-                "scoring_details": {"category": sample.get("language", "unknown")},
+                "scoring_details": {"category": sample.get("language", "unknown"), "attempts": 1},
             }
 
         test_output = (tr.get("stdout", "") + "\n" + tr.get("stderr", ""))[:3000]
@@ -262,26 +276,33 @@ class AiderPolyglotBenchmark(BaseBenchmark):
             model_name=model_name,
         )
 
-        # Same 3-candidate extraction as attempt 1 (answer → raw → thinking).
-        answer2 = gen2.get("answer_content", "")
-        raw2 = gen2.get("raw_response", "")
-        thinking2 = gen2.get("thinking_content", "")
-        edited_code2 = next(
-            (c for c in [
-                self._extract_edited_code(answer2),
-                self._extract_edited_code(raw2),
-                self._extract_edited_code(thinking2) if thinking2 else "",
-            ] if c and len(c) > 10),
-            "",
-        )
-        if not edited_code2:
+        # Same answer-only extraction as attempt 1 (never the reasoning stream).
+        answer2, _no_answer2 = answer_text(gen2)
+        edited_code2 = self._extract_edited_code(answer2)
+        if not edited_code2 or len(edited_code2) <= 10:
             edited_code2 = edited_code
 
         _t1 = time.monotonic()
-        tr2 = check_correctness_aider(
-            sample, edited_code2,
-            timeout=300,
-        )
+        try:
+            tr2 = check_correctness_aider(
+                sample, edited_code2,
+                timeout=300,
+            )
+        except RuntimeError as e:
+            logger.warning("Aider %s (retry): Docker unavailable (%s) — skipping",
+                           sample.get("source_path", ""), e)
+            return {
+                "prompt": prompt, "raw_response": raw_response,
+                "extracted_code": edited_code2, "correct": False,
+                "error_message": f"Skipped: {e}",
+                "elapsed_time": gen["elapsed_time"] + gen2.get("elapsed_time", 0.0),
+                "tps": gen["tps"], "ttft": gen["ttft"],
+                "thinking_tokens": (gen["thinking_tokens"] + gen2.get("thinking_tokens", 0)),
+                "response_tokens": (gen["response_tokens"] + gen2.get("response_tokens", 0)),
+                "prompt_tokens": (gen.get("prompt_tokens", 0) + gen2.get("prompt_tokens", 0)),
+                "scoring_details": {"category": sample.get("language", "unknown"), "attempts": 2,
+                                     "skipped": True, "skip_reason": "docker_unavailable"},
+            }
         _test_secs_2 = time.monotonic() - _t1
 
         total_elapsed = (
@@ -289,10 +310,11 @@ class AiderPolyglotBenchmark(BaseBenchmark):
             + _test_secs_1 + _test_secs_2
         )
         total_resp = gen["response_tokens"] + gen2.get("response_tokens", 0)
-        # Combined throughput across both LLM calls; TTFT is first-token
-        # latency of the initial attempt.
+        total_think = gen["thinking_tokens"] + gen2.get("thinking_tokens", 0)
+        # Combined throughput across both LLM calls (all generated tokens);
+        # TTFT is first-token latency of the initial attempt.
         combined_tps = (
-            total_resp / (gen["elapsed_time"] + gen2["elapsed_time"])
+            (total_resp + total_think) / (gen["elapsed_time"] + gen2["elapsed_time"])
             if (gen["elapsed_time"] + gen2["elapsed_time"]) > 0
             else gen2["tps"]
         )
@@ -313,5 +335,5 @@ class AiderPolyglotBenchmark(BaseBenchmark):
             ),
             "response_tokens": total_resp,
             "prompt_tokens": gen.get("prompt_tokens", 0) + gen2.get("prompt_tokens", 0),
-            "scoring_details": {"category": sample.get("language", "unknown")},
+            "scoring_details": {"category": sample.get("language", "unknown"), "attempts": 2},
         }

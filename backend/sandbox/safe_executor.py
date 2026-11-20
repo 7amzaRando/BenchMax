@@ -16,6 +16,7 @@ is killed via TerminateProcess.
 
 import logging
 import os
+import json
 import secrets
 import shutil
 import tempfile
@@ -57,7 +58,8 @@ def _cleanup_dir(path: str):
             return
 
 
-def _run_child_in_sandbox(target_func, args, timeout, block_child_processes, block_network):
+def _run_child_in_sandbox(target_func, args, timeout, block_network,
+                          extra_volumes=None):
     """Common pattern: create tmpdir in parent, run child, clean up in parent.
 
     Docker-only: all code execution runs in the benchmax-sandbox container.
@@ -86,6 +88,8 @@ def _run_child_in_sandbox(target_func, args, timeout, block_child_processes, blo
         "_unsafe_execute_humaneval": "humaneval",
         "_unsafe_execute_bigcodebench": "bigcodebench",
         "_unsafe_execute_livecodebench": "livecodebench",
+        "_unsafe_execute_cruxeval": "cruxeval",
+        "_unsafe_execute_scicode": "scicode",
     }
     executor_name = func_to_executor.get(func_name)
     if not executor_name:
@@ -107,9 +111,23 @@ def _run_child_in_sandbox(target_func, args, timeout, block_child_processes, blo
     elif executor_name == "livecodebench":
         code, input_output, exec_timeout = args
         config.update({"code": code, "input_output": input_output, "timeout": exec_timeout})
+    elif executor_name == "cruxeval":
+        code, crux_args, output, exec_timeout = args
+        config.update({"code": code, "args": crux_args, "output": output, "timeout": exec_timeout})
+    elif executor_name == "scicode":
+        problem_id, dependencies, steps, step_timeout = args
+        config.update({
+            "problem_id": problem_id,
+            "dependencies": dependencies,
+            "steps": steps,
+            # The host H5 directory is mounted read-only at /data by _run_child_in_sandbox
+            "h5_path": "/data/scicode_test_data.h5",
+            "step_timeout": step_timeout,
+        })
 
     try:
-        result = run_in_container(config, tmpdir, timeout, block_network)
+        result = run_in_container(config, tmpdir, timeout, block_network,
+                                  extra_volumes=extra_volumes)
         return result
     except Exception as e:
         raise RuntimeError(f"Docker execution failed for {executor_name}: {e}") from e
@@ -131,14 +149,22 @@ def _unsafe_execute_livecodebench(*args):
     raise RuntimeError("Host execution removed — Docker-only (benchmax-sandbox).")
 
 
+def _unsafe_execute_cruxeval(*args):
+    raise RuntimeError("Host execution removed — Docker-only (benchmax-sandbox).")
+
+
+def _unsafe_execute_scicode(*args):
+    raise RuntimeError("Host execution removed — Docker-only (benchmax-sandbox).")
+
+
 def check_correctness_humaneval(
     entry_point, prompt, completion, test_suite,
-    timeout=10.0, block_child_processes=True, block_network=True,
+    timeout=10.0, block_network=True,
 ) -> Dict[str, Any]:
     result = _run_child_in_sandbox(
         _unsafe_execute_humaneval,
         (entry_point, prompt, completion, test_suite, timeout),
-        timeout, block_child_processes, block_network,
+        timeout, block_network,
     )
     if not result:
         result.append("timed out")
@@ -147,12 +173,12 @@ def check_correctness_humaneval(
 
 def check_correctness_bigcodebench(
     code, test_code,
-    timeout=10.0, block_child_processes=True, block_network=True,
+    timeout=10.0, block_network=True,
 ) -> Dict[str, Any]:
     result = _run_child_in_sandbox(
         _unsafe_execute_bigcodebench,
         (code, test_code, timeout),
-        timeout, block_child_processes, block_network,
+        timeout, block_network,
     )
     if not result:
         result.append({"result": "timed out", "details": []})
@@ -165,16 +191,83 @@ def check_correctness_bigcodebench(
 
 def check_correctness_livecodebench(
     code, input_output,
-    timeout=10.0, block_child_processes=True, block_network=True,
+    timeout=10.0, block_network=True,
 ) -> Dict[str, Any]:
+    try:
+        n_tests = len(json.loads(input_output).get("inputs", []))
+    except Exception:
+        n_tests = 1
+    # The inner SIGALRM arms per test case; the outer subprocess wall must
+    # cover the whole sequential suite (dataset median is 43 cases) — otherwise
+    # correct-but-unhurried solutions are killed wholesale at ~20s.
+    outer_timeout = timeout * (n_tests + 1) + 15
     result = _run_child_in_sandbox(
         _unsafe_execute_livecodebench,
         (code, input_output, timeout),
-        timeout, block_child_processes, block_network,
+        outer_timeout, block_network,
     )
     if not result:
         result.append("timed out")
     return {"passed": result[0] == "passed", "result": result[0]}
+
+
+def check_correctness_cruxeval(code, args, output, timeout=3.0) -> Dict[str, Any]:
+    """CRUXEval input-generation check.
+
+    ``args`` is the candidate argument-list string (e.g. ``'"ba", "nana"'``).
+    The assertion runs inside the sandbox image — never on the host.
+
+    Timeouts are belt-and-braces: an inner SIGALRM (~4s granularity, Linux
+    containers) plus an outer subprocess kill at ``timeout + 5`` passed here
+    (docker_executor adds another 10s of slack, ~``timeout + 15`` wall) with
+    ``_kill_container`` fallback.
+    """
+    result = _run_child_in_sandbox(
+        _unsafe_execute_cruxeval,
+        (code, args, output, timeout),
+        timeout + 5, True,
+    )
+    if not result:
+        result.append("timed out")
+    return {"passed": bool(result) and result[0] == "passed",
+            "result": result[0] if result else "timed out"}
+
+
+def check_correctness_scicode(problem_id, dependencies, steps, h5_path,
+                              step_timeout=60.0) -> Dict[str, Any]:
+    """Grade every sub-step of one SciCode problem in the sandbox image.
+
+    ``steps`` is a list of ``{step_id, code, test_cases}`` dicts where ``code``
+    is the code accumulated THROUGH that step (step k carries steps 1..k).
+    Steps with empty ``test_cases`` are reported as skipped. The H5 file's
+    directory is mounted read-only at /data inside the container.
+    """
+    h5_dir = os.path.dirname(os.path.abspath(h5_path))
+    if not os.path.isfile(h5_path):
+        raise RuntimeError(
+            f"SciCode numeric test data not found at {h5_path}. "
+            "Run 'scripts/fetch_scicode.py' to download it, or place test_data.h5 there."
+        )
+    if os.path.basename(os.path.abspath(h5_path)) != "scicode_test_data.h5":
+        # The container path is hardcoded to /data/scicode_test_data.h5
+        # (container_runner.py) — a differently-named H5 would mount fine and
+        # then fail obscurely with an h5py file-not-found inside the container.
+        raise RuntimeError(
+            f"SciCode H5 must be named 'scicode_test_data.h5' (mounted at "
+            f"/data/scicode_test_data.h5 in the sandbox); got {h5_path!r}."
+        )
+    outer_timeout = step_timeout * (len(steps) + 2) + 60
+    result = _run_child_in_sandbox(
+        _unsafe_execute_scicode,
+        (problem_id, dependencies, steps, step_timeout),
+        outer_timeout, True,
+        extra_volumes=[f"{h5_dir}:/data:ro"],
+    )
+    if not result:
+        return {"steps": [{"step_id": s.get("step_id"), "passed": False, "error": "timed out"} for s in steps]}
+    payload = result[0] if isinstance(result[0], dict) else {}
+    return {"steps": payload.get("steps", [{"step_id": s.get("step_id"), "passed": False,
+                                            "error": str(result[0])} for s in steps])}
 
 
 def check_correctness_aider(sample, edited_code, timeout=300) -> Dict[str, Any]:
@@ -205,5 +298,47 @@ def check_correctness_aider(sample, edited_code, timeout=300) -> Dict[str, Any]:
         return result
     except Exception as e:
         raise RuntimeError(f"Docker Aider execution failed: {e}") from e
+    finally:
+        _cleanup_dir(tmpdir)
+
+
+def run_python_in_sandbox(code: str, timeout: float = 10.0) -> Dict[str, object]:
+    """Run arbitrary Python in the benchmax-sandbox container and capture output.
+
+    Unlike the check_correctness_* functions this does NOT raise when Docker is
+    unavailable — it returns a dict with ok=False and a message, so agentic
+    tools (e.g. GAIA's python tool) degrade gracefully instead of crashing the
+    conversation loop. The sandbox is network-blocked with all capabilities
+    dropped; the code is untrusted model output.
+    """
+    if not (SANDBOX_USE_DOCKER and DOCKER_AVAILABLE):
+        return {"ok": False, "stdout": "",
+                "stderr": "Docker sandbox unavailable (SANDBOX_USE_DOCKER=False or Docker not installed)",
+                "exit_code": -1}
+    if not docker_daemon_running():
+        return {"ok": False, "stdout": "",
+                "stderr": "Docker daemon not running — start Docker Desktop to use the python tool",
+                "exit_code": -1}
+
+    tmpdir = tempfile.mkdtemp(prefix=f"bm_py_{secrets.token_hex(4)}_")
+    try:
+        config = {"func": "python", "tmpdir": "/workspace",
+                  "code": code, "timeout": float(timeout)}
+        out = run_in_container(config, tmpdir, timeout, block_network=True)
+        item = out[0] if isinstance(out, list) and out else {}
+        if isinstance(item, str):
+            # e.g. "timed out" / "failed: ..." strings from the container runner
+            return {"ok": False, "stdout": "", "stderr": item, "exit_code": -1}
+        if not isinstance(item, dict):
+            return {"ok": False, "stdout": "",
+                    "stderr": f"unexpected sandbox result: {item!r}",
+                    "exit_code": -1}
+        item.setdefault("stdout", "")
+        item.setdefault("stderr", "")
+        item.setdefault("exit_code", -1)
+        item["ok"] = item.get("exit_code") == 0
+        return item
+    except Exception as e:
+        return {"ok": False, "stdout": "", "stderr": f"sandbox error: {e}", "exit_code": -1}
     finally:
         _cleanup_dir(tmpdir)

@@ -12,6 +12,13 @@ sys.path.insert(0, str(Path(__file__).parent.parent))
 DATA_DIR = Path(__file__).parent.parent / "data"
 RAW_BASE = "https://raw.githubusercontent.com/Aider-AI/polyglot-benchmark/main"
 
+# Pinned per-exercise JS toolchain configs from the upstream repo reference
+# presets (e.g. @exercism/babel-preset-javascript) that are NOT installed in
+# the benchmax-sandbox image and are never npm-installed — keeping them in
+# extra_files makes every affected JS sample fail before a single test runs.
+# The harness writes its own generic babel config when none is pinned.
+_SKIP_EXTRA_FILES = {"package.json", "babel.config.js", ".babelrc", "jest.config.js"}
+
 # Read GitHub token from Token-Stuff.md or environment
 GITHUB_TOKEN = os.environ.get("GITHUB_TOKEN", None)
 if not GITHUB_TOKEN:
@@ -34,7 +41,7 @@ def _make_request(url, accept_json=False, retries=3):
             return json.loads(data) if accept_json else data
         except urllib.error.HTTPError as e:
             if e.code == 403:
-                print(f"  Rate limited, waiting 10s...")
+                print("  Rate limited, waiting 10s...")
                 time.sleep(10)
             elif attempt == retries - 1:
                 print(f"  WARN: Failed to fetch {url}: {e}")
@@ -138,6 +145,8 @@ def fetch_exercise(lang, ex_name):
     extra_files = {}
     all_solution_files = source_files[1:]  # extra solution files beyond the main one
     for sf in all_solution_files:
+        if os.path.basename(sf) in _SKIP_EXTRA_FILES:
+            continue
         content = fetch_text(f"{base}/{sf}")
         if content:
             extra_files[sf] = content
@@ -145,6 +154,8 @@ def fetch_exercise(lang, ex_name):
     # Get editor/invalidator files if present
     for key in ("editor", "invalidator"):
         for f in config.get("files", {}).get(key, []):
+            if os.path.basename(f) in _SKIP_EXTRA_FILES:
+                continue
             content = fetch_text(f"{base}/{f}")
             if content:
                 extra_files[f] = content

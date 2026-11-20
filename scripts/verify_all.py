@@ -1,5 +1,8 @@
 """Run all verification checks: graders, datasets, compilers, and imports."""
-import json, os, subprocess, sys
+import json
+import os
+import subprocess
+import sys
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 
@@ -68,7 +71,7 @@ def test_bfcl_data():
 
 
 def test_imports():
-    from backend.main import app
+    from backend.main import app  # noqa: F401 — import-time side effect is the test
     check("FastAPI app import", True)
 
 

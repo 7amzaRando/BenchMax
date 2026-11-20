@@ -3,6 +3,7 @@ import logging
 import re
 from typing import Dict, Any, List
 from backend.benchmarks.base import BaseBenchmark
+from backend.benchmarks.scoring import answer_text, NO_ANSWER_ERROR
 from backend.sandbox.safe_executor import check_correctness_livecodebench
 
 logger = logging.getLogger(__name__)
@@ -76,19 +77,13 @@ class LiveCodeBenchBenchmark(BaseBenchmark):
 
         gen = await self._generate(prompt, params, model_name)
 
-        raw_response = gen.get("raw_response", "")
-        answer_content = gen.get("answer_content", "") or ""
-
+        # Grade only the think-stripped answer — never the reasoning stream.
+        answer_content, no_answer = answer_text(gen)
         extracted_code = _extract_code(answer_content)
-        if not extracted_code:
-            extracted_code = _extract_code(raw_response)
-        if not extracted_code:
-            thinking = gen.get("thinking_content", "")
-            extracted_code = _extract_code(thinking)
 
         cat = sample.get("difficulty", "unknown")
         if not extracted_code:
-            return self._result(prompt, gen, error_message="No valid Python code extracted",
+            return self._result(prompt, gen, error_message=NO_ANSWER_ERROR if no_answer else "No valid Python code extracted",
                                 scoring_details={"category": cat, "platform": sample.get("platform", ""), "difficulty": cat})
 
         input_output = sample.get("input_output", "{}")
@@ -103,6 +98,11 @@ class LiveCodeBenchBenchmark(BaseBenchmark):
             error_msg = None if result["passed"] else result["result"]
             if error_msg:
                 error_msg = error_msg[:1500]
+        except RuntimeError as e:
+            return self._result(prompt, gen, extracted_code=extracted_code,
+                                error_message=f"Skipped: {e}",
+                                scoring_details={"category": cat, "platform": sample.get("platform", ""), "difficulty": cat,
+                                                  "skipped": True, "skip_reason": "docker_unavailable"})
         except Exception as e:
             return self._result(prompt, gen, extracted_code=extracted_code,
                                 error_message=f"Execution error: {str(e)[:500]}",
@@ -116,7 +116,7 @@ class LiveCodeBenchBenchmark(BaseBenchmark):
         import html as html_mod
         code = result_data.get("extracted_code", "")
         raw = result_data.get("raw_response", "")
-        parts = ["<p><strong>LiveCodeBench — Test-Based Scoring</strong></p>"]
+        parts = ['<div class="diff-panel"><p><strong>LiveCodeBench — Test-Based Scoring</strong></p>']
         title = sample.get("question_title", "")
         content = sample.get("question_content", "")
         if title or content:
@@ -126,7 +126,7 @@ class LiveCodeBenchBenchmark(BaseBenchmark):
             if content:
                 q = str(content)
                 q = (q[:3000] + "…") if len(q) > 3000 else q
-                parts.append(f"<pre>{html_mod.escape(q)}</pre>")
+                parts.append(f'<pre class="diff-code" style="max-height:200px;margin-bottom:12px">{html_mod.escape(q)}</pre>')
         io_str = sample.get("input_output", "{}")
         try:
             io = json.loads(io_str) if isinstance(io_str, str) else (io_str or {})
@@ -135,14 +135,15 @@ class LiveCodeBenchBenchmark(BaseBenchmark):
             outputs = io.get("outputs", []) or []
             parts.append(f"<p>Function: <code>{html_mod.escape(str(fn_name))}</code> — {len(inputs)} test case(s)</p>")
             for i, (inp, out) in enumerate(zip(inputs, outputs)):
-                parts.append(f"<pre><b>Test {i}:</b>\n  Input:    {html_mod.escape(str(inp))}\n  Expected: {html_mod.escape(str(out))}</pre>")
+                parts.append(f'<pre class="diff-code" style="max-height:150px;margin:6px 0"><b>Test {i}:</b>\n  Input:    {html_mod.escape(str(inp))}\n  Expected: {html_mod.escape(str(out))}</pre>')
         except Exception:
             logger.warning("Could not parse LiveCodeBench test cases", exc_info=True)
             parts.append("<p>Could not parse test cases.</p>")
         if code:
             parts.append("<p><strong>Extracted Code:</strong></p>")
-            parts.append(f"<pre>{html_mod.escape(code)}</pre>")
+            parts.append(f'<pre class="diff-code">{html_mod.escape(code)}</pre>')
         elif raw:
             parts.append("<p><strong>Raw Response:</strong></p>")
-            parts.append(f"<pre>{html_mod.escape(raw[:2000])}</pre>")
+            parts.append(f'<pre class="diff-code">{html_mod.escape(raw[:2000])}</pre>')
+        parts.append("</div>")
         return "".join(parts)

@@ -5,7 +5,7 @@ import sys
 from pathlib import Path
 from typing import Dict, Any, List
 from backend.benchmarks.base import BaseBenchmark
-from backend.benchmarks.scoring import score_mcq
+from backend.benchmarks.scoring import score_mcq, answer_text
 
 logger = logging.getLogger(__name__)
 
@@ -58,8 +58,7 @@ class MMMUProBenchmark(BaseBenchmark):
 
         gen = await self._generate(prompt, params, model_name, images=images if images else None)
 
-        ac = gen.get("answer_content", "").strip()
-        answer_content = (ac if ac else gen.get("raw_response", "")).strip()
+        answer_content, _no_answer = answer_text(gen)
         if not letters:
             return self._result(
                 prompt, gen,

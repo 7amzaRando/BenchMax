@@ -1,6 +1,4 @@
 """Tests for WritingSpeedTestBenchmark and CodingSpeedTestBenchmark."""
-import json
-from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
 # Test imports work without LM Studio running

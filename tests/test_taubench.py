@@ -252,7 +252,6 @@ class TestConversationLoop:
         bench = Tau3AirlineBenchmark(MagicMock(), MagicMock(), quick_test=True)
         bench._get_model_context_limit = AsyncMock(return_value=32768)
         bench._load_shared()
-        import copy
         user_id = next(iter(Tau3AirlineBenchmark._base_db["users"]))
         agent_text = (
             '{"name": "get_user_details", "arguments": {"user_id": "%s"}}\n###STOP###'
@@ -267,13 +266,63 @@ class TestConversationLoop:
         assert "not found" not in tool_turns[0]["content"]
         assert result["correct"] is True  # read-only -> DB unchanged
 
+    def test_stalled_conversation_breaks_early_and_scores_incorrect(self):
+        """Verbatim repeated agent + user messages must not burn the turn cap
+        or score as success (run #67 looped 30x with zero progress)."""
+        bench = _bench(side_effect=_router(
+            "Please provide your user ID.",
+            "Hello! I'm the customer, reservation EHGLP3."))
+        result = _run_async(bench.evaluate_sample(
+            _sample(max_turns=30),
+            {"temperature": 0.0, "max_completion_tokens": 512}, "test"))
+        details = result["scoring_details"]
+        assert details["termination"] == "stalled"
+        assert details["turns_used"] < 30
+        assert details["tool_calls_made"] == 0
+        assert result["correct"] is False
+
+    def test_stall_with_tool_calls_still_graded_on_db(self):
+        """The no-engagement guard is narrow: agents that at least call
+        tools are graded on end-state DB, not auto-failed."""
+        agent_text = '```tool\n{"name": "get_user_details", "arguments": {"user_id": "nobody"}}\n```'
+        bench = _bench(side_effect=_router(agent_text, "Keep trying."))
+        result = _run_async(bench.evaluate_sample(
+            _sample(max_turns=30),
+            {"temperature": 0.0, "max_completion_tokens": 512}, "test"))
+        details = result["scoring_details"]
+        assert details["termination"] == "stalled"
+        assert details["tool_calls_made"] >= 1
+        # Read-only gold (empty reference actions) + untouched DB -> DB match.
+        assert details["db_match"] is True
+
     def test_tool_error_loop_aborts(self):
+        """Identical erroring tool calls are a stall — the loop ends early
+        (before the 10-error cap) and scores incorrect."""
         bench = _bench(side_effect=_router(
             '```tool\n{"name": "get_user_details", "arguments": {"user_id": "nobody"}}\n```',
             "Keep trying."))
         result = _run_async(bench.evaluate_sample(
-            # Unmet communicate_info so the aborted run scores incorrect
-            # (an untouched DB alone would legitimately match gold).
+            _sample(max_turns=30, communicate_info=["refund confirmation code XYZ"]),
+            {"temperature": 0.0, "max_completion_tokens": 512}, "test"))
+        assert result["scoring_details"]["termination"] == "stalled"
+        assert result["correct"] is False
+
+    def test_varied_tool_errors_hit_consecutive_error_cap(self):
+        """Varying args/user text avoids the stall detector, so the
+        consecutive-tool-error guard still aborts after 10 errors."""
+        counter = {"n": 0}
+
+        async def _varying(messages, **kwargs):
+            system = messages[0].get("content", "") if messages else ""
+            counter["n"] += 1
+            n = counter["n"]
+            if "<scenario>" in system:
+                return _mock_gen(f"Different answer #{n}.")
+            return _mock_gen(
+                '```tool\n{"name": "get_user_details", "arguments": {"user_id": "nobody%d"}}\n```' % n)
+
+        bench = _bench(side_effect=_varying)
+        result = _run_async(bench.evaluate_sample(
             _sample(max_turns=30, communicate_info=["refund confirmation code XYZ"]),
             {"temperature": 0.0, "max_completion_tokens": 512}, "test"))
         assert result["scoring_details"]["termination"] == "too_many_tool_errors"

@@ -3,23 +3,67 @@
 GAIA evaluates models on real-world questions requiring multi-step reasoning,
 tool use (web search, file parsing, calculation), and autonomous problem solving.
 
-This implementation extends MultiTurnBenchmark and provides two tools:
-- calculator: evaluate math expressions safely
-- search: look up facts from a built-in knowledge base
-
-The model must chain tool calls across multiple turns to reach the answer.
-Scoring: Exact match after normalization (lowercase, strip, collapse whitespace).
+Official-protocol implementation (gaia-benchmark/leaderboard):
+- Tools: calculator (safe AST math), search (real web search: Wikipedia +
+  DuckDuckGo, no API key), fetch_url (reads a page as text), python (runs in the
+  benchmax-sandbox Docker image, network blocked).
+- System prompt is the official GAIA prompt verbatim (FINAL ANSWER template),
+  plus the tools spec sent natively in the request (OpenAI tool calling);
+  a prompt-fence ```tool protocol is kept as an automatic fallback when the
+  serving stack rejects native tools (remembered per run).
+- Scoring is the official question_scorer (see gaia_scorer.py): numbers /
+  comma-separated lists / normalized strings. A response without the
+  "FINAL ANSWER:" marker scores 0 — strict official grading, no mercy
+  fallback — so numbers are comparable to the leaderboard methodology.
+- Questions with an attachment are now answerable: the 38 files were fetched into
+  data/gaia_attachments/ (scripts/fetch_gaia_attachments.py; needs an HF account
+  that accepted the GAIA terms). Images go to vision-capable models as base64
+  image inputs; spreadsheets/pdf/docx/zip/etc. are extracted to text and injected
+  into the turn-0 user message. The three .mp3 questions (audio) are skipped
+  with skip_reason="audio_attachment" — we have no transcription path. Samples
+  whose attachment file is absent (not downloaded) are skipped with
+  skip_reason="attachment_required".
 """
+import socket
+import ipaddress
 import ast
+import base64
 import json
 import operator
 import re
+import html
+import asyncio
 import logging
-from typing import Any, Dict, List
+import zipfile
+from pathlib import Path
+from urllib.parse import quote, parse_qs, unquote, urlparse, urljoin
+from typing import Any, Dict, List, Optional
+
+import httpx
 
 from backend.benchmarks.multi_turn_base import MultiTurnBenchmark
+from backend.benchmarks.scoring import answer_text
+from backend.benchmarks.gaia_scorer import question_scorer
+from backend.sandbox.safe_executor import run_python_in_sandbox
 
 logger = logging.getLogger(__name__)
+_UA = "BenchMax/2.0 (local LLM benchmark app)"
+# fetch_url documents are served by sites that routinely reject bot-like UAs —
+# a full browser UA materially widens what the model can read.
+_BROWSER_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+               "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36")
+# Markers of anti-bot / challenge shells masquerading as HTTP 200 pages.
+_BLOCKED_MARKERS = (
+    "client challenge",
+    "just a moment",
+    "attention required",
+    "cf-chl",
+    "challenge-platform",
+    "access denied",
+    "captcha",
+    "checking your browser",
+)
+_ATT_DIR = Path(__file__).parents[2] / "data" / "gaia_attachments"
 
 # Safe math operators for calculator tool
 _SAFE_OPS = {
@@ -36,7 +80,11 @@ _SAFE_OPS = {
 
 
 def _safe_eval(expr: str) -> float:
-    """Evaluate a math expression safely (no imports, no function calls)."""
+    """Evaluate a math expression safely (no imports, no function calls).
+
+    Pow operands are range-checked so a model-emitted ``9**9**9**9`` can't
+    balloon into a multi-gigabyte bignum before the except clause runs.
+    """
     tree = ast.parse(expr.strip(), mode="eval")
 
     def _eval(node):
@@ -47,6 +95,16 @@ def _safe_eval(expr: str) -> float:
                 return node.value
             raise ValueError(f"Not a number: {node.value!r}")
         elif isinstance(node, ast.BinOp):
+            if isinstance(node.op, ast.Pow):
+                base = _eval(node.left)
+                exp = _eval(node.right)
+                if abs(exp) > 100 or abs(base) > 10**12:
+                    raise ValueError("Pow operand too large")
+                if abs(exp) >= 2 and abs(base) > 10**6:
+                    result = abs(base) ** abs(exp)
+                    if result > 10**15:
+                        raise ValueError("Pow result too large")
+                return operator.pow(base, exp)
             op = _SAFE_OPS.get(type(node.op))
             if op is None:
                 raise ValueError(f"Unsupported operator: {type(node.op).__name__}")
@@ -62,102 +120,343 @@ def _safe_eval(expr: str) -> float:
     return _eval(tree)
 
 
-# Built-in knowledge base for search tool (simulated web search)
-# Maps lowercase keys to fact strings. In a real implementation this would
-# query a search engine; here we provide facts needed by the hard samples.
-_KNOWLEDGE_BASE = {
-    "eiffel tower height": "The Eiffel Tower is 330 meters tall (including antenna). Without antenna, it is 300 meters.",
-    "eiffel tower location": "The Eiffel Tower is located in Paris, France, on the Champ de Mars.",
-    "eiffel tower built": "The Eiffel Tower was built from 1887 to 1889 for the 1889 World's Fair.",
-    "population of france": "The population of France is approximately 68 million people (2024 estimate).",
-    "population of paris": "The population of Paris proper is approximately 2.1 million. The metro area has about 12 million.",
-    "area of france": "The total area of France is approximately 643,801 square kilometers.",
-    "largest country by area": "Russia is the largest country by area at 17.1 million sq km.",
-    "speed of light": "The speed of light in vacuum is 299,792,458 meters per second.",
-    "avogadro number": "Avogadro's number is approximately 6.022 x 10^23.",
-    "water boiling point": "Water boils at 100 degrees Celsius (212 Fahrenheit) at standard pressure.",
-    "water density": "The density of water is approximately 1000 kg/m^3 at 4 degrees Celsius.",
-    "g earth": "The acceleration due to gravity on Earth is approximately 9.81 m/s^2.",
-    "g moon": "The acceleration due to gravity on the Moon is approximately 1.62 m/s^2.",
-    "earth mass": "The mass of Earth is approximately 5.972 x 10^24 kg.",
-    "earth radius": "The radius of Earth is approximately 6,371 km.",
-    "australia population": "The population of Australia is approximately 26 million.",
-    "australia capital": "The capital of Australia is Canberra.",
-    "japan population": "The population of Japan is approximately 125 million.",
-    "japan capital": "The capital of Japan is Tokyo.",
-    "deeper mariana": "The Challenger Deep in the Mariana Trench is approximately 10,935 meters deep.",
-    "atomic number gold": "Gold has atomic number 79.",
-    "atomic number silver": "Silver has atomic number 47.",
-    "atomic number iron": "Iron has atomic number 26.",
-    "tallest building": "The Burj Khalifa in Dubai is the tallest building at 828 meters.",
-    "longest river": "The Nile River is the longest river at approximately 6,650 km.",
-    "boiling point celsius": "Water boils at 100 degrees Celsius at standard pressure.",
-    "freezing point celsius": "Water freezes at 0 degrees Celsius at standard pressure.",
-}
+
+def _attachment_kind(file_name: str) -> str:
+    ext = Path(file_name).suffix.lower()
+    if ext in {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"}:
+        return "image"
+    if ext in {".mp3", ".m4a", ".wav", ".ogg"}:
+        return "audio"
+    if ext in {".xlsx", ".xls", ".xlsm"}:
+        return "spreadsheet"
+    if ext in {".csv", ".tsv", ".parquet"}:
+        return "table"
+    if ext == ".pdf":
+        return "pdf"
+    if ext in {".docx", ".pptx", ".doc", ".ppt"}:
+        return "office"
+    if ext == ".zip":
+        return "archive"
+    return "text"  # .txt/.md/.py/.jsonld/.xml/.pdb/.yaml/...
 
 
-def _normalize_answer(text: str) -> str:
-    """Normalize an answer for comparison: lowercase, strip, collapse whitespace."""
-    if not text:
-        return ""
-    text = text.lower().strip()
-    text = re.sub(r"\s+", " ", text)
-    text = text.rstrip(".")
-    return text
+def _extract_spreadsheet(path: Path) -> str:
+    import pandas as pd
+    try:
+        sheets = pd.read_excel(path, sheet_name=None, nrows=200)
+    except Exception as e:
+        return f"(could not read spreadsheet: {e})"
+    parts = []
+    for name, df in list(sheets.items())[:10]:
+        parts.append(f"### Sheet {name!r} ({df.shape[0]} rows x {df.shape[1]} cols)\n"
+                     + df.head(200).to_csv(index=False))
+    return "\n\n".join(parts)[:12000]
 
 
-def _extract_final_answer(response: str) -> str:
-    """Extract the final answer from a model response.
+def _extract_zip(path: Path) -> Optional[str]:
+    import io
+    import pandas as pd
+    out: List[str] = []
+    try:
+        with zipfile.ZipFile(path) as zf:
+            for n in zf.namelist()[:40]:
+                low = n.lower()
+                try:
+                    if low.endswith(".xlsx") or low.endswith(".xls"):
+                        sheets = pd.read_excel(io.BytesIO(zf.read(n)),
+                                               sheet_name=None, nrows=200)
+                        for nm, df in list(sheets.items())[:5]:
+                            out.append(f"### {n} / sheet {nm!r}\n"
+                                       + df.head(200).to_csv(index=False))
+                    elif low.endswith((".txt", ".md", ".xml", ".json", ".jsonld",
+                                       ".yaml", ".yml", ".py", ".pdb")):
+                        out.append(f"### {n}\n"
+                                   + zf.read(n).decode("utf-8", errors="replace")[:4000])
+                except Exception as e:
+                    out.append(f"### {n}: unreadable ({e})")
+    except Exception as e:
+        return f"(could not read zip: {e})"
+    return "\n\n".join(out)[:14000] or None
 
-    Looks for common answer patterns:
-    - "Answer: ..." or "The answer is ..."
-    - Number in bold (**226,611**)
-    - "approximately X" pattern
-    - Last standalone number in the response
-    - Last line if short
-    - Full response if short enough
+
+def _extract_office(path: Path) -> Optional[str]:
+    # .docx/.pptx are zip+XML: pull text from w:t / a:t runs without extra deps.
+    try:
+        texts: List[str] = []
+        with zipfile.ZipFile(path) as zf:
+            for n in zf.namelist():
+                if not n.endswith(".xml"):
+                    continue
+                if not (n.startswith("word/") or n.startswith("ppt/slides/")):
+                    continue
+                blob = zf.read(n).decode("utf-8", errors="replace")
+                runs = re.findall(r"<[^>]*\bt[^>]*>([^<]*)</[^>]*t[^>]*>", blob)
+                if runs:
+                    texts.append(" ".join(r for r in runs if r.strip()))
+        return " ".join(texts)[:12000] or None
+    except Exception as e:
+        return f"(could not read office document: {e})"
+
+
+def _extract_attachment_text(path: Path, kind: str) -> Optional[str]:
+    """Best-effort text extraction for text-like attachments. Never raises."""
+    try:
+        if kind in ("spreadsheet", "table"):
+            if path.suffix.lower() in (".xlsx", ".xls", ".xlsm"):
+                return _extract_spreadsheet(path)
+            return path.read_text(encoding="utf-8", errors="replace")[:12000]
+        if kind == "pdf":
+            from pypdf import PdfReader
+            reader = PdfReader(str(path))
+            return "\n".join((p.extract_text() or "") for p in reader.pages)[:12000]
+        if kind == "office":
+            return _extract_office(path)
+        if kind == "archive":
+            return _extract_zip(path)
+        return path.read_text(encoding="utf-8", errors="replace")[:12000]
+    except Exception as e:
+        return f"(could not read attachment: {e})"
+
+
+def _attachment_for(sample_row: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    file_name = sample_row.get("file_name", "") or ""
+    if not file_name:
+        return None
+    rel = sample_row.get("file_path") or file_name
+    p = _ATT_DIR / rel
+    if not p.exists():
+        p = _ATT_DIR / file_name  # tolerate layout drift
+    if not p.exists():
+        return None
+    return {"path": str(p), "name": file_name, "kind": _attachment_kind(file_name)}
+
+
+def _image_b64(path: str) -> Optional[str]:
+    try:
+        with open(path, "rb") as f:
+            return base64.b64encode(f.read()).decode("ascii")
+    except Exception:
+        return None
+
+
+
+def _strip_html(text: str) -> str:
+    """Remove scripts/styles/tags and collapse whitespace to plain text."""
+    text = re.sub(r"<script[\s\S]*?</script>|<style[\s\S]*?</style>", " ",
+                  text, flags=re.IGNORECASE)
+    text = re.sub(r"<[^>]+>", " ", text)
+    return re.sub(r"\s+", " ", html.unescape(text)).strip()
+
+
+def _wiki_search(query: str, limit: int = 5) -> List[str]:
+    r = httpx.get(
+        "https://en.wikipedia.org/w/api.php",
+        params={"action": "query", "list": "search",
+                "srsearch": query[:300], "srlimit": str(limit), "format": "json"},
+        headers={"User-Agent": _UA}, timeout=10.0,
+    )
+    r.raise_for_status()
+    out = []
+    for hit in r.json().get("query", {}).get("search", []):
+        title = hit.get("title", "")
+        snippet = _strip_html(hit.get("snippet", ""))
+        out.append(f"- [Wikipedia] {title}: {snippet} "
+                   f"(https://en.wikipedia.org/wiki/{quote(title)})")
+    return out
+
+
+def _ddg_url(raw: str) -> str:
+    """DuckDuckGo html results wrap outbound links in a redirector with a uddg= param."""
+    if "uddg=" not in raw:
+        return raw
+    try:
+        q = parse_qs(urlparse(raw).query)
+        return unquote(q.get("uddg", [raw])[0])
+    except Exception:
+        return raw
+
+
+def _ddg_search(query: str, limit: int = 5) -> List[str]:
+    r = httpx.get(
+        "https://html.duckduckgo.com/html/",
+        params={"q": query[:300]},
+        headers={"User-Agent": _UA}, timeout=10.0,
+    )
+    r.raise_for_status()
+    out = []
+    for block in r.text.split('class="result__a"')[1:]:
+        m = re.match(r'[^>]*href="([^"]+)"[^>]*>([\s\S]*?)</a>', block)
+        if not m:
+            continue
+        url = _ddg_url(m.group(1))
+        title = _strip_html(m.group(2))
+        snip_m = re.search(r'result__snippet[^>]*>([\s\S]*?)</(?:a|div)>', block)
+        snippet = _strip_html(snip_m.group(1)) if snip_m else ""
+        out.append(f"- [Web] {title}: {snippet} ({url})")
+        if len(out) >= limit:
+            break
+    return out
+
+
+def _web_search(query: str) -> str:
+    """Real web search: Wikipedia (structured) + DuckDuckGo (general). Never raises."""
+    query = (query or "").strip()
+    if not query:
+        return "search: empty query"
+    results: List[str] = []
+    errors: List[str] = []
+    try:
+        results.extend(_wiki_search(query))
+    except Exception as e:
+        errors.append(f"wikipedia: {e}")
+    try:
+        results.extend(_ddg_search(query))
+    except Exception as e:
+        errors.append(f"duckduckgo: {e}")
+    if not results:
+        if errors:
+            return "Search unavailable (" + "; ".join(errors) + ")"
+        return f"No results found for '{query}'"
+    return "\n".join(results[:6])[:3000]
+
+
+def _ssrf_check(url: str) -> Optional[str]:
+    """SSRF guard for fetch_url: None when the URL is safe to fetch, else a reason.
+
+    Resolves the host with socket.gethostbyname and rejects any address in the
+    private / loopback / link-local / reserved / multicast / unspecified ranges
+    (e.g. 10.x, 192.168.x, 127.x, 169.254.169.254, ::1). Applied to the initial
+    URL, every redirect hop, and the Wayback snap_url.
     """
-    if not response:
+    parsed = urlparse(url)
+    if parsed.scheme not in ("http", "https"):
+        return f"only http:// or https:// URLs are allowed (got {parsed.scheme or 'none'})"
+    host = parsed.hostname
+    if not host:
+        return "missing host"
+    try:
+        ip = socket.gethostbyname(host)
+    except Exception:
+        return f"could not resolve host {host!r}"
+    try:
+        addr = ipaddress.ip_address(ip)
+    except ValueError:
+        return f"could not classify address {ip!r} for host {host!r}"
+    if (addr.is_private or addr.is_loopback or addr.is_link_local
+            or addr.is_reserved or addr.is_multicast or addr.is_unspecified):
+        return f"refusing to fetch non-public address {addr} for host {host!r}"
+    return None
+
+
+def _fetch_page_text(url: str, user_agent: str, timeout: float) -> str:
+    """Fetch one page; returns stripped text. Raises on error/block (caller handles).
+
+    SSRF-guarded: the initial URL and every redirect Location are re-validated
+    with _ssrf_check. Redirects are followed manually (max 5 hops) because
+    httpx's follow_redirects would skip the per-hop check.
+    """
+    current = url
+    hops = 0
+    while True:
+        reason = _ssrf_check(current)
+        if reason:
+            raise RuntimeError(f"blocked: {reason}")
+        with httpx.stream("GET", current, headers={"User-Agent": user_agent},
+                          timeout=timeout, follow_redirects=False) as r:
+            if r.status_code in (301, 302, 303, 307, 308):
+                location = r.headers.get("location")
+                if not location:
+                    raise RuntimeError("redirect without a Location header")
+                hops += 1
+                if hops > 5:
+                    raise RuntimeError("too many redirects (max 5)")
+                current = urljoin(current, location)
+                continue
+            if r.status_code >= 400:
+                raise RuntimeError(f"HTTP {r.status_code}")
+            ctype = r.headers.get("content-type", "")
+            if not any(t in ctype for t in ("html", "text", "json", "xml")):
+                raise RuntimeError(f"unsupported content-type '{ctype}'")
+            chunks = b""
+            for chunk in r.iter_bytes():
+                chunks += chunk
+                if len(chunks) > 300_000:
+                    break
+            text = chunks.decode(r.encoding or "utf-8", errors="replace")
+        break
+    plain = _strip_html(text)
+    low = plain.lower()[:2000]
+    if any(m in low for m in _BLOCKED_MARKERS):
+        raise RuntimeError("anti-bot challenge / blocked page")
+    if not plain:
+        raise RuntimeError("(empty page)")
+    return plain
+
+
+def _wayback_fetch(url: str) -> Optional[str]:
+    """Fallback via the Internet Archive's Wayback Machine. None when unavailable."""
+    try:
+        r = httpx.get("https://archive.org/wayback/available",
+                      params={"url": url},
+                      headers={"User-Agent": _BROWSER_UA}, timeout=10.0)
+        snapshot = (r.json().get("archived_snapshots") or {}).get("closest") or {}
+        snap_url = snapshot.get("url")
+        if not snap_url:
+            return None
+        # id_ suffix returns the original archived payload, not the Wayback chrome.
+        if not snap_url.endswith("id_") and "/web/" in snap_url:
+            ts = snap_url.split("/web/", 1)[1].split("/", 1)[0]
+            snap_url = f"https://web.archive.org/web/{ts}id_/{url}"
+        # The snap_url comes from an archive.org response — validate it with the
+        # same SSRF guard before fetching (it is a redirect target like any other).
+        snap_reason = _ssrf_check(snap_url)
+        if snap_reason:
+            logger.info("wayback snapshot blocked for %s: %s", url, snap_reason)
+            return None
+        text = _fetch_page_text(snap_url, _BROWSER_UA, timeout=20.0)
+        return f"(Wayback Machine snapshot of {url})\n{text[:5000]}"
+    except Exception as e:
+        logger.info("wayback fallback failed for %s: %s", url, e)
+        return None
+
+
+def _fetch_url(url: str) -> str:
+    """Fetch a page and return its readable text (truncated). Never raises.
+
+    Falls back to a Wayback Machine snapshot when the live page errors out or
+    is an anti-bot challenge shell — paywalled/JS-walled documents are then
+    still readable. Genuinely blocked documents return an explicit marker so
+    the model knows access is unavailable rather than "the answer doesn't
+    exist".
+    """
+    url = (url or "").strip()
+    if not re.match(r"^https?://", url):
+        return "fetch_url: only http:// or https:// URLs are allowed"
+    blocked = _ssrf_check(url)
+    if blocked:
+        return f"fetch_url: blocked — {blocked}"
+    try:
+        text = _fetch_page_text(url, _BROWSER_UA, timeout=15.0)
+        return text[:5000]
+    except Exception as direct_err:
+        if str(direct_err).startswith("blocked:"):
+            # SSRF guard tripped (incl. redirect hops) — do not hand the
+            # internal URL to archive.org either.
+            return f"fetch_url: {direct_err}"
+        wb = _wayback_fetch(url)
+        if wb:
+            return wb
+        return (f"fetch_url: document unavailable ({direct_err}); "
+                f"not archived in the Wayback Machine either. "
+                f"Answer from search snippets if they contain the fact.")
+
+
+def _extract_final_answer_official(assistant_text: str) -> str:
+    """Text after the LAST 'FINAL ANSWER:' marker (official GAIA protocol)."""
+    matches = list(re.finditer(r"FINAL ANSWER\s*:\s*(.+)", assistant_text, re.IGNORECASE))
+    if not matches:
         return ""
-
-    # Strip markdown bold for easier parsing
-    clean = re.sub(r"\*\*(.+?)\*\*", r"\1", response)
-
-    # Try "Answer: ..." pattern
-    m = re.search(r"(?:answer|final answer|result)\s*[:=]\s*(.+?)(?:\n|$)", clean, re.IGNORECASE)
-    if m:
-        return m.group(1).strip()
-
-    # Try "The answer is ..." pattern
-    m = re.search(r"(?:the answer is|the final answer is)\s+(.+?)(?:\n|$)", clean, re.IGNORECASE)
-    if m:
-        return m.group(1).strip()
-
-    # Try "approximately X" pattern (after bold is stripped)
-    m = re.search(r"(?:approximately|about|roughly|is)\s+([\d,]+(?:\.\d+)?)\s*(?:joules|J|meters|m|km|people)?", clean, re.IGNORECASE)
-    if m:
-        return m.group(1).replace(",", "")
-
-    # Try bold number (original response with **)
-    m = re.search(r"\*\*([\d,]+(?:\.\d+)?)\*\*", response)
-    if m:
-        return m.group(1).replace(",", "")
-
-    # Try last standalone number in the cleaned response
-    numbers = re.findall(r"(?<!\w)([\d,]+(?:\.\d+)?)(?!\w)", clean)
-    if numbers:
-        return numbers[-1].replace(",", "")
-
-    # If response is short (< 200 chars), use the whole thing
-    if len(response.strip()) < 200:
-        return response.strip()
-
-    # Otherwise, use the last non-empty line
-    lines = [l.strip() for l in response.strip().split("\n") if l.strip()]
-    if lines:
-        return lines[-1]
-
-    return response.strip()
+    return matches[-1].group(1).strip()
 
 
 # Tool definitions exposed to the model
@@ -183,16 +482,50 @@ GAIA_TOOLS = [
         "type": "function",
         "function": {
             "name": "search",
-            "description": "Search for a fact. Returns relevant information from the knowledge base.",
+            "description": "Search the web. Returns the top results from Wikipedia (title + snippet) and DuckDuckGo (title + snippet + URL). Use this for any factual lookup; follow up with fetch_url to read a specific page.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "query": {
                         "type": "string",
-                        "description": "The search query, e.g. 'speed of light' or 'population of France'"
+                        "description": "The search query, e.g. 'year Eiffel Tower completed'"
                     }
                 },
                 "required": ["query"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "fetch_url",
+            "description": "Fetch a web page and return its readable text content (truncated to 5000 chars). Use after search to read the actual page that contains the answer. Automatically falls back to a Wayback Machine snapshot if the live page is blocked/JS-walled; the result will say so. If both fail, answer from search snippets instead of saying it can't be accessed.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "url": {
+                        "type": "string",
+                        "description": "The http(s) URL to fetch"
+                    }
+                },
+                "required": ["url"]
+            }
+        }
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "python",
+            "description": "Run Python 3 code in a sandbox (no network, 10s timeout). Returns stdout, stderr and the exit code. Use for math, parsing, decoding, checksums, unit conversions — anything easier to compute than to reason about.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "code": {
+                        "type": "string",
+                        "description": "The Python source to run"
+                    }
+                },
+                "required": ["code"]
             }
         }
     },
@@ -225,12 +558,67 @@ class GAIABenchmark(MultiTurnBenchmark):
             "turns": [{"role": "user", "content": s.get("question", "")}],
             "ground_truth": s.get("answer", ""),
             "tools": GAIA_TOOLS,
-            "max_turns": 10,
-            "max_wall_clock_sec": 900,
+            "max_turns": 20,
+            # gbench/reference-agent pattern: on cap or empty reasoning turn,
+            # one closing turn with tools withdrawn is appended automatically.
+            "final_answer_nudge": True,
             "category": s.get("category", "unknown"),
             "level": s.get("level", ""),
             "year": s.get("year", ""),
+            "file_name": s.get("file_name", ""),
+            "file_path": s.get("file_path", ""),
+            "attachment": _attachment_for(s),
         } for i, s in enumerate(raw)]
+
+    async def evaluate_sample(self, sample: Dict[str, Any], params: Dict[str, Any],
+                              model_name: str) -> Dict[str, Any]:
+        """Skip attachment questions we cannot support.
+
+        Supported attachments (files in data/gaia_attachments/) are answered
+        with the file in context. Two kinds are skipped: audio (.mp3 — we have
+        no transcription path) and samples whose file was never downloaded.
+        """
+        file_name = sample.get("file_name") or ""
+        if file_name:
+            prompt = sample["turns"][0]["content"] if sample.get("turns") else ""
+            att = sample.get("attachment")
+            if att is None:
+                return self._result(
+                    prompt,
+                    {"elapsed_time": 0.0, "tps": 0.0, "ttft": 0.0,
+                     "thinking_tokens": 0, "response_tokens": 0, "prompt_tokens": 0},
+                    correct=False,
+                    error_message=(
+                        f"Skipped: attachment '{file_name}' not downloaded — run "
+                        "scripts/fetch_gaia_attachments.py (HF account with GAIA terms)"
+                    ),
+                    scoring_details={
+                        "skipped": True,
+                        "skip_reason": "attachment_required",
+                        "attachment": file_name,
+                        "category": sample.get("category", "unknown"),
+                        "turns": [],
+                    },
+                )
+            if att.get("kind") == "audio":
+                return self._result(
+                    prompt,
+                    {"elapsed_time": 0.0, "tps": 0.0, "ttft": 0.0,
+                     "thinking_tokens": 0, "response_tokens": 0, "prompt_tokens": 0},
+                    correct=False,
+                    error_message=(
+                        f"Skipped: '{file_name}' is an audio attachment — BenchMax has "
+                        "no transcription model for it"
+                    ),
+                    scoring_details={
+                        "skipped": True,
+                        "skip_reason": "audio_attachment",
+                        "attachment": file_name,
+                        "category": sample.get("category", "unknown"),
+                        "turns": [],
+                    },
+                )
+        return await super().evaluate_sample(sample, params, model_name)
 
     async def evaluate_turn(
         self,
@@ -248,43 +636,123 @@ class GAIABenchmark(MultiTurnBenchmark):
         # Build messages array with full conversation history
         messages = list(conversation)  # copy to avoid mutation
 
-        # Add system prompt on first turn
+        images: Optional[List[str]] = None
+
+        # Add system prompt on first turn (+ attach the file content/image)
         if turn_idx == 0:
+            att = sample.get("attachment")
+            if att:
+                if att.get("kind") == "image":
+                    img_b64 = _image_b64(att["path"])
+                    if img_b64:
+                        images = [img_b64]
+                    else:
+                        logger.warning("GAIA: could not read attachment %s", att["path"])
+                else:
+                    att_text = _extract_attachment_text(Path(att["path"]), att["kind"])
+                    if att_text:
+                        last = messages[-1]
+                        q = last.get("content", "")
+                        block = (
+                            f"\n\nAttached file {att['name']} — its contents "
+                            f"(extracted to text):\n```\n{att_text}\n```"
+                        )
+                        messages[-1] = {**last, "content": f"{q}{block}"}
             tools = sample.get("tools") or GAIA_TOOLS
             tools_desc = self._format_tools_for_prompt(tools)
             system_msg = {
                 "role": "system",
                 "content": (
-                    "You are a helpful assistant that solves questions step by step. "
-                    "You have access to the following tools:\n\n"
+                    "You are a general AI assistant. I will ask you a question. "
+                    "Report your thoughts, and finish your answer with the following template:\n"
+                    "FINAL ANSWER: [YOUR FINAL ANSWER]\n\n"
+                    "YOUR FINAL ANSWER should be a number OR as few words as possible OR a "
+                    "comma separated list of numbers and/or strings. If you are asked for a "
+                    "number, don't use comma to write your number neither use units such as $ or "
+                    "percent sign unless specified otherwise. If you are asked for a string, "
+                    "don't use articles, neither abbreviations (e.g. for cities), and write the "
+                    "digits in plain text unless specified otherwise.\n\n"
+                    "You have access to the following tools. Use them by calling them "
+                    "directly — they are provided in the request:\n\n"
                     f"{tools_desc}\n\n"
-                    "To use a tool, output a JSON block on its own line:\n"
+                    "If your serving stack does not support native tool calling, output a "
+                    "JSON block on its own line instead:\n"
                     '```tool\n{"name": "tool_name", "arguments": {"param": "value"}}\n```\n\n'
-                    "After receiving tool results, continue reasoning. "
-                    "When you have the final answer, output it on the last line as:\n"
-                    "Answer: <your answer>"
+                    "You will then receive the tool result as the next message — read it carefully. "
+                    "You may call tools as many times as you need. If a tool returns an error or no "
+                    "information, do not make up the answer — search differently or reason from what "
+                    "you actually found.\n\n"
+                    "When you have the final answer, output it on a new line as:\n"
+                    "FINAL ANSWER: <your answer>"
                 ),
             }
             messages.insert(0, system_msg)
 
-        # Generate response
-        gen = await self._generate_chat(
-            messages,
-            params,
-            model_name,
+        # Native tool calling first (like the official GAIA agents); if the
+        # server rejects the tools payload we fall back to the prompt-fence
+        # protocol for the rest of this run (see except path below). In the
+        # final-answer closing turn (sample["_final_answer_turn"]), tools are
+        # withdrawn entirely — answer only, mirroring the reference agent.
+        withdraw_tools = bool(sample.get("_final_answer_turn"))
+        native_tools = getattr(self, "_native_tools_ok", True) and not withdraw_tools
+        tools_arg = (sample.get("tools") or GAIA_TOOLS) if native_tools else None
+        try:
+            gen = await self._generate_chat(
+                messages,
+                params,
+                model_name,
+                tools=tools_arg,
+                images=images,
+            )
+        except RuntimeError as e:
+            msg = str(e).lower()
+            if native_tools and "tool" in msg and any(
+                s in msg for s in ("400", "not support", "unsupported", "unknown", "invalid")
+            ):
+                logger.warning(
+                    "Server rejected native tools (%s); falling back to prompt-fence "
+                    "protocol for the rest of this run", e)
+                self._native_tools_ok = False
+                gen = await self._generate_chat(messages, params, model_name)
+            else:
+                raise
+
+        response = answer_text(gen)[0]
+
+        # Prefer native tool calls (structured, ids for the conversation);
+        # fall back to parsing the ```tool fence from the text.
+        native = gen.get("tool_calls") or []
+        if native:
+            tool_calls = [{
+                "id": tc.get("id"),
+                "name": tc.get("function", {}).get("name", ""),
+                "arguments": tc.get("function", {}).get("arguments") or {},
+                "native": True,
+            } for tc in native]
+            assistant_tool_calls = [{
+                "id": tc.get("id"),
+                "type": "function",
+                "function": {
+                    "name": tc.get("function", {}).get("name", ""),
+                    "arguments": tc.get("function", {}).get("raw_arguments", "{}"),
+                },
+            } for tc in native]
+        else:
+            fence_calls = self._parse_tool_calls(response)
+            tool_calls = [{**c, "id": f"call_{i}", "native": False}
+                          for i, c in enumerate(fence_calls)]
+            assistant_tool_calls = None
+
+        # Check if model indicated it's done (FINAL ANSWER or legacy "Answer:" line)
+        done = bool(
+            re.search(r"FINAL ANSWER\s*:", response, re.IGNORECASE)
+            or re.search(r"(?:^|\n)\s*Answer:\s*", response, re.IGNORECASE)
         )
-
-        response = gen.get("answer_content") or gen.get("raw_response") or ""
-
-        # Parse tool calls from response
-        tool_calls = self._parse_tool_calls(response)
-
-        # Check if model indicated it's done (has "Answer:" line)
-        done = bool(re.search(r"(?:^|\n)\s*Answer:\s*", response, re.IGNORECASE))
 
         return {
             "response": response,
             "tool_calls": tool_calls if tool_calls else None,
+            "assistant_tool_calls": assistant_tool_calls,
             "done": done,
             "gen": gen,
         }
@@ -348,14 +816,21 @@ class GAIABenchmark(MultiTurnBenchmark):
     ) -> List[Dict[str, str]]:
         """Execute tool calls and return tool result messages.
 
-        Supports:
-        - calculator: evaluates math expressions
-        - search: looks up facts from built-in knowledge base
+        Native tool calls (from gen["tool_calls"]) produce schema-valid
+        {"role": "tool", "tool_call_id": ...} messages paired with the assistant
+        tool_calls message. Fence-mode fallback calls produce role:"user"
+        messages instead (a bare role:"tool" message answers nothing and is
+        rejected by strict chat templates).
+
+        Tools: calculator (safe AST math), search (real web search: Wikipedia +
+        DuckDuckGo), fetch_url (read a page as text), python (benchmax-sandbox).
         """
         results = []
-        for call in tool_calls:
+        for i, call in enumerate(tool_calls):
             name = call.get("name", "")
             args = call.get("arguments", {})
+            native = bool(call.get("native"))
+            tool_id = call.get("id") or f"call_{i}"
 
             if name == "calculator":
                 expression = args.get("expression", "")
@@ -364,69 +839,55 @@ class GAIABenchmark(MultiTurnBenchmark):
                     # Format nicely: int if whole number, else float
                     if isinstance(value, float) and value == int(value):
                         value = int(value)
-                    results.append({
-                        "role": "tool",
-                        "content": f"calculator({expression}) = {value}",
-                    })
+                    content = f"calculator({expression}) = {value}"
                 except Exception as e:
-                    results.append({
-                        "role": "tool",
-                        "content": f"calculator({expression}) error: {e}",
-                    })
+                    content = f"calculator({expression}) error: {e}"
 
             elif name == "search":
                 query = args.get("query", "")
-                result_text = self._search_knowledge(query)
-                results.append({
-                    "role": "tool",
-                    "content": f"search({query}) = {result_text}",
-                })
+                result_text = await asyncio.to_thread(_web_search, query)
+                content = f"search({query}) =\n{result_text}"
+
+            elif name == "fetch_url":
+                url = args.get("url", "")
+                result_text = await asyncio.to_thread(_fetch_url, url)
+                content = f"fetch_url({url}) =\n{result_text}"
+
+            elif name == "python":
+                code = args.get("code", "")
+                res = await asyncio.to_thread(run_python_in_sandbox, code, 10.0)
+                if res.get("ok"):
+                    stdout = res.get("stdout", "")
+                    content = f"python exit_code=0\nstdout:\n{stdout}"
+                else:
+                    content = (
+                        f"python exit_code={res.get('exit_code')}\n"
+                        f"stderr:\n{res.get('stderr')}\nstdout:\n{res.get('stdout', '')}"
+                    )
 
             else:
+                content = f"Error: Unknown tool '{name}'"
+
+            if native:
+                # Native mode: answer the assistant's tool_calls message with a
+                # properly-id'd tool message (valid OpenAI chat schema — strict
+                # Jinja templates accept this and nothing else).
                 results.append({
                     "role": "tool",
-                    "content": f"Error: Unknown tool '{name}'",
+                    "tool_call_id": tool_id,
+                    "name": name,
+                    "content": content,
+                })
+            else:
+                # Fence fallback: no assistant tool_calls exist, so role="tool"
+                # would be schema-invalid for strict templates — wrap it as a
+                # plain user message instead.
+                results.append({
+                    "role": "user",
+                    "content": f"Tool result for {name}:\n{content}",
                 })
 
         return results
-
-    def _search_knowledge(self, query: str) -> str:
-        """Search the built-in knowledge base for a fact.
-
-        Uses fuzzy matching: checks if any key is contained in the query
-        or vice versa.
-        """
-        query_lower = query.lower().strip()
-
-        # Exact match
-        if query_lower in _KNOWLEDGE_BASE:
-            return _KNOWLEDGE_BASE[query_lower]
-
-        # Partial match: query contains key
-        for key, value in _KNOWLEDGE_BASE.items():
-            if key in query_lower:
-                return value
-
-        # Partial match: key contains query
-        for key, value in _KNOWLEDGE_BASE.items():
-            if query_lower in key:
-                return value
-
-        # Word overlap match
-        query_words = set(query_lower.split())
-        best_score = 0
-        best_value = None
-        for key, value in _KNOWLEDGE_BASE.items():
-            key_words = set(key.split())
-            overlap = len(query_words & key_words)
-            if overlap > best_score:
-                best_score = overlap
-                best_value = value
-
-        if best_score > 0 and best_value:
-            return best_value
-
-        return f"No information found for '{query}'"
 
     def score(
         self,
@@ -436,47 +897,33 @@ class GAIABenchmark(MultiTurnBenchmark):
     ) -> Dict[str, Any]:
         """Score the completed conversation.
 
-        Extracts the final answer by scanning ALL assistant messages (not just
-        the last one), since the model may output the answer in an earlier turn
-        and then generate empty/continuation turns.
+        Uses the official GAIA protocol exactly: take the text after the LAST
+        "FINAL ANSWER:" marker (searching all assistant messages, latest wins),
+        and grade with the official question_scorer (quasi exact match — numbers,
+        comma/semicolon lists, normalized strings). A response without the
+        marker scores 0 — same as the official leaderboard. No mercy fallback,
+        no containment leniency, no judge.
         """
         ground_truth = sample.get("ground_truth", "")
 
-        # Scan all assistant messages for the best answer
-        extracted = ""
-        for msg in conversation:
-            if msg.get("role") == "assistant":
-                content = msg.get("content", "")
-                if content.strip():
-                    candidate = _extract_final_answer(content)
-                    if candidate:
-                        extracted = candidate
+        assistant_text = "\n".join(
+            msg.get("content", "")
+            for msg in conversation
+            if msg.get("role") == "assistant"
+        )
+        extracted = _extract_final_answer_official(assistant_text)
 
-        # If nothing found from extraction, try the last non-empty assistant message
-        if not extracted:
-            for msg in reversed(conversation):
-                if msg.get("role") == "assistant" and msg.get("content", "").strip():
-                    extracted = msg["content"].strip()
-                    break
+        correct = question_scorer(extracted, ground_truth) if extracted else False
 
-        normalized_extracted = _normalize_answer(extracted)
-        normalized_truth = _normalize_answer(ground_truth)
-
-        # Exact match
-        correct = normalized_extracted == normalized_truth
-
-        # Containment checks (only when answer is substantive, not a bare number prefix)
-        if not correct and normalized_truth and len(normalized_truth) > 3 and normalized_truth in normalized_extracted:
-            correct = True
-        if not correct and normalized_extracted and len(normalized_extracted) > 3 and normalized_extracted in normalized_truth:
-            correct = True
-
-        # Count tool calls
+        # Count tool calls (native OpenAI messages and/or fenced ```tool blocks)
         tool_call_count = 0
         for msg in conversation:
             if msg.get("role") == "assistant":
-                calls = self._parse_tool_calls(msg.get("content", ""))
-                tool_call_count += len(calls)
+                native = msg.get("tool_calls")
+                if native:
+                    tool_call_count += len(native)
+                else:
+                    tool_call_count += len(self._parse_tool_calls(msg.get("content", "")))
 
         turns_used = len([m for m in conversation if m["role"] == "assistant"])
 
@@ -487,8 +934,6 @@ class GAIABenchmark(MultiTurnBenchmark):
             "details": {
                 "ground_truth": ground_truth,
                 "extracted_answer": extracted,
-                "normalized_expected": normalized_truth,
-                "normalized_got": normalized_extracted,
                 "turns_used": turns_used,
                 "tool_calls_made": tool_call_count,
                 "category": cat,

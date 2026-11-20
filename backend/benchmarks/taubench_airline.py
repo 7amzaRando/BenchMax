@@ -12,7 +12,18 @@ Upstream design reimplemented (not imported — upstream requires Python
   tool calls executed synchronously in-process (plain dict ops).
 - Termination: agent ``###STOP###``, user ``###STOP###`` / ``###TRANSFER###``
   / ``###OUT-OF-SCOPE###``, 30 agent-turn cap, abort at 10 consecutive
-  tool errors (upstream ``max_steps=100`` per routing hop / ``max_errors=10``).
+  tool errors (upstream ``max_steps=100`` per routing hop / ``max_errors=10``),
+  or a conversation stall (the last two messages from the same side are
+  identical — at temperature 0 the user sim re-emits its previous line
+  verbatim whenever the agent repeats its question, so nothing can
+  progress and the loop would burn the whole cap).
+- A sample that ends without a proper resolution (agent/user stop, transfer)
+  having made ZERO tool calls is scored incorrect even though the end-state
+  DB hash may equal gold (read-only or empty reference actions leave the
+  hash equal to the base DB). End-state grading cannot distinguish "refused
+  the task" from "never engaged"; the zero-tool-call rule is the guard.
+  Agents that properly terminate (or at least call tools) are graded on
+  DB x COMMUNICATE as upstream does.
 - Grading (upstream ``reward_basis=[DB, COMMUNICATE]`` for all 50 tasks):
   DB 1.0 iff end-state DB hash equals the gold hash, where gold = fresh
   base DB + replay of the task's reference actions. Reference actions are
@@ -46,6 +57,7 @@ from backend.benchmarks.multi_turn_base import (
     _clear_live_turn,
     _set_live_turn,
 )
+from backend.benchmarks.scoring import answer_text
 from backend.benchmarks.base import resolve_data_file
 
 logger = logging.getLogger(__name__)
@@ -547,11 +559,23 @@ class _AirlineEnv:
         return results
 
 
-WRITE_TOOLS = frozenset({
-    "book_reservation", "cancel_reservation", "send_certificate",
-    "update_reservation_baggages", "update_reservation_flights",
-    "update_reservation_passengers",
-})
+def _normalize_for_stall(text: str) -> str:
+    return re.sub(r"\s+", " ", (text or "").strip().lower())
+
+
+def _stalled(conversation: List[Dict[str, str]]) -> bool:
+    """True when the last two substantive messages from the same side are
+    identical — a deadlock in which neither party can make progress."""
+    for role in ("assistant", "user"):
+        msgs = [m.get("content", "") for m in conversation
+                if m.get("role") == role and (m.get("content") or "").strip()]
+        if len(msgs) >= 2 and _normalize_for_stall(msgs[-1]) == \
+                _normalize_for_stall(msgs[-2]):
+            return True
+    return False
+
+
+
 
 
 class _TurnTracker:
@@ -659,13 +683,29 @@ class Tau3AirlineBenchmark(MultiTurnBenchmark):
         "No user query found in messages" when the first non-system message
         is not user-role, and the stream comes back empty.
         Returns [] when no user message exists at all (caller must not send).
+
+        Tool results are sent as role:"user" (prefixed "Tool results:"), not
+        role:"tool" — this benchmark uses a prompt-based tool protocol with no
+        tool_call_id, and strict templates reject bare role:"tool" messages.
+        Tool payloads are capped so one verbose tool result can't crowd out
+        the whole context. The stored trajectory keeps role:"tool".
         """
         rest = list(conversation)
         while rest and rest[0].get("role") != "user":
             rest = rest[1:]
         if not rest:
             return []
-        return [{"role": "system", "content": system_prompt}] + rest
+        messages = [{"role": "system", "content": system_prompt}]
+        for msg in rest:
+            content = str(msg.get("content", ""))
+            if msg.get("role") == "tool":
+                content = f"Tool results:\n{content[:4000]}"
+                messages.append({"role": "user", "content": content})
+            else:
+                if len(content) > 12000:
+                    content = content[:12000] + "\n[truncated]"
+                messages.append({"role": msg.get("role", "user"), "content": content})
+        return messages
 
     def _format_tools_for_prompt(self) -> str:
         lines = []
@@ -820,7 +860,7 @@ class Tau3AirlineBenchmark(MultiTurnBenchmark):
             # valid to send; the loop treats this as an empty response.
             return {"response": "", "tool_calls": None, "done": False, "gen": None}
         gen = await self._generate_chat(messages, params, model_name)
-        response = gen.get("answer_content", "") or gen.get("raw_response", "")
+        response = answer_text(gen)[0]
         tool_calls = self._parse_tool_calls(response)
         done = AGENT_STOP in response
         return {
@@ -915,7 +955,7 @@ class Tau3AirlineBenchmark(MultiTurnBenchmark):
         if not messages:
             return {"response": "", "done": True, "gen": None}
         gen = await self._generate_chat(messages, params, model_name)
-        response = gen.get("answer_content", "") or gen.get("raw_response", "")
+        response = answer_text(gen)[0]
         done = any(tok in response for tok in USER_STOP_TOKENS)
         return {"response": response, "done": done, "gen": gen}
 
@@ -959,6 +999,12 @@ class Tau3AirlineBenchmark(MultiTurnBenchmark):
                 termination = "user_stop"
 
             while agent_turns < max_turns and termination == "max_turns":
+                if _stalled(conversation):
+                    termination = "stalled"
+                    logger.info(
+                        "Tau3-Airline %s: conversation stalled (verbatim repeated "
+                        "message) — ending early", task_id)
+                    break
                 if time.time() - sample_start >= max_wall_clock:
                     termination = "wall_clock"
                     logger.warning("Tau3-Airline %s: wall-clock cap hit", task_id)
@@ -1103,14 +1149,34 @@ class Tau3AirlineBenchmark(MultiTurnBenchmark):
             if m.get("role") == "assistant" and (m.get("content") or "").strip():
                 final_response = m["content"]
                 break
+        tool_calls_made = sum(1 for m in conversation if m.get("role") == "tool")
         try:
             score_result = self.score(sample, conversation, final_response)
         except Exception as e:
             logger.error("Tau3-Airline %s score() failed: %s", task_id, e)
             score_result = {"correct": False, "score": 0.0,
                             "details": {"error": f"Scoring failed: {e}"}}
+        else:
+            # End-state grading alone cannot tell "refused the task" from
+            # "never engaged": read-only/empty reference actions leave the
+            # end-state hash equal to the base DB, so an untouched, going-
+            # nowhere conversation would score DB x COMMUNICATE = 1.0. A run
+            # that made zero tool calls and did not end on a proper signal
+            # (agent/user stop, transfer) is incorrect by construction.
+            proper_end = termination in ("agent_stop", "user_stop", "transfer")
+            if tool_calls_made == 0 and not proper_end:
+                logger.info(
+                    "Tau3-Airline %s: no tool calls made (termination=%s) — "
+                    "scoring incorrect", task_id, termination)
+                details = dict(score_result.get("details") or {})
+                details["tool_calls_made"] = 0
+                details["error"] = (
+                    f"No tool calls were made and the conversation ended "
+                    f"abnormally (termination={termination}) — task not attempted")
+                score_result = {"correct": False, "score": 0.0, "details": details}
         finally:
             self._live_db.pop(task_id, None)
+        score_result.setdefault("details", {}).setdefault("tool_calls_made", tool_calls_made)
 
         prompt_summary = "\n".join(
             m["content"] for m in conversation if m.get("role") == "user")

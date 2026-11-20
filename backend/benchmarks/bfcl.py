@@ -5,6 +5,7 @@ from typing import Dict, Any, List, Optional
 from sqlalchemy.orm import Session
 
 from backend.benchmarks.base import BaseBenchmark
+from backend.benchmarks.scoring import answer_text
 from backend.lm_studio.client import LMStudioClient
 from backend.sandbox.bfcl_checker import ast_checker, multi_turn_simplified_checker
 
@@ -59,14 +60,15 @@ class BFCLBenchmark(BaseBenchmark):
     Scoring is based on structure matching - NO second LLM or external judge involved.
     Uses only Python stdlib `json` and `ast` modules for all scoring operations.
     
-    Categories:
-    - simple: One function, one call (400 samples)
-    - multiple: 2-4 functions, select best one (200 samples)  
-    - parallel: Same function called twice (200 samples)
-    - parallel_multiple: Multiple functions, multiple calls (200 samples)
-    - irrelevance: No function relevant - abstain (240 samples)
-    - REST: Real API calls via requests.get() (70 samples)
-    - SQL: SQL query generation (100 samples)
+    Categories (as shipped in data/bfcl/bfcl_full.json, 4,696 samples):
+    - simple_python/simple_java/simple_javascript: one function, one call (400/100/50)
+    - multiple: 2-4 functions, select best one (200)
+    - parallel / parallel_multiple: same/different function called multiple times (200 each)
+    - irrelevance / live_irrelevance: no function relevant - abstain (240 / 884)
+    - live_simple/live_multiple/live_parallel/live_parallel_multiple/live_relevance (258/1,053/16/24/16)
+    - memory / web_search: no memory store or search tool wired into this harness;
+      scored as skipped (excluded from stats), never as passes (155 / 100)
+    - multi_turn_*: 800 samples (multi_turn_base/miss_func/miss_param/long_context, 200 each)
     """
     
     def __init__(self, db: Session, client: LMStudioClient, quick_test: bool = False):
@@ -232,12 +234,7 @@ class BFCLBenchmark(BaseBenchmark):
             model_name=model_name,
         )
 
-        logger.debug(f"RAW_GENERATION_DEBUG: {generation!r}")
-
-        raw_response = generation.get("raw_response", "")
-        answer_content = generation.get("answer_content", "") or ""
-
-        extracted = (answer_content or raw_response).strip()
+        extracted, _no_answer = answer_text(generation)
         cleaned = re.sub(r'```(?:json)?\s*([\s\S]*?)\s*```', r'\1', extracted)
         cleaned = cleaned.strip()
 
@@ -248,14 +245,31 @@ class BFCLBenchmark(BaseBenchmark):
         if actual_calls is None:
             actual_calls = []
 
-        if category in ("irrelevance", "live_irrelevance") or not expected_answer:
+        if category in ("irrelevance", "live_irrelevance"):
             correct = len(actual_calls) == 0
             score_data = {
                 "category": category,
                 "ast_score": 1.0 if correct else 0.0,
-                "refusal_detected": len(actual_calls) > 0 if not expected_answer else False,
+                "refusal_detected": len(actual_calls) > 0,
                 "error_message": None if correct else "Model called functions when it should abstain",
             }
+        elif not expected_answer:
+            # No gold call exists for these categories (memory/web_search have
+            # no memory store or search tool wired into this harness;
+            # live_relevance ships functions but no expected call). Abstaining
+            # is not scoreable either way, so record the sample as skipped —
+            # excluded from accuracy/averages, re-runnable via retry-failed —
+            # instead of handing free passes to non-calling models.
+            return self._result(
+                system_prompt + "\n\n" + question,
+                generation,
+                extracted_code=json.dumps(actual_calls),
+                correct=False,
+                error_message="Skipped: no gold answer configured for this category",
+                scoring_details={"category": category, "skipped": True,
+                                 "skip_reason": "no_gold_answer",
+                                 "refusal_detected": len(actual_calls) > 0},
+            )
         else:
             try:
                 official_answer = self._bm_to_official(expected_answer)
@@ -345,9 +359,8 @@ class BFCLBenchmark(BaseBenchmark):
 
             raw_response = generation.get("raw_response", "")
             raw_responses.append(raw_response)
-            answer_content = generation.get("answer_content", "") or ""
 
-            extracted = (answer_content or raw_response).strip()
+            extracted, _no_answer = answer_text(generation)
             cleaned = re.sub(r'```(?:json)?\s*([\s\S]*?)\s*```', r'\1', extracted)
             cleaned = cleaned.strip()
             turn_calls = _extract_bfcl_json(cleaned)
@@ -390,7 +403,8 @@ class BFCLBenchmark(BaseBenchmark):
         synth_gen = {
             "raw_response": json.dumps(raw_responses),
             "elapsed_time": total_elapsed,
-            "tps": (total_response_tokens / total_elapsed) if total_elapsed > 0 else 0.0,
+            # TPS is generation throughput: thinking + answer over elapsed.
+            "tps": ((total_response_tokens + total_thinking) / total_elapsed) if total_elapsed > 0 else 0.0,
             "ttft": first_ttft,
             "thinking_tokens": total_thinking,
             "response_tokens": total_response_tokens,

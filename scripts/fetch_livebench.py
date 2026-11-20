@@ -1,5 +1,8 @@
 """Download LiveBench from 6 HF categories (Parquet files)."""
-import json, sys, io, urllib.request
+import json
+import sys
+import io
+import urllib.request
 from pathlib import Path
 import pyarrow.parquet as pq
 import numpy as np

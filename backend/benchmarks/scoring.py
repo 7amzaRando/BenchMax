@@ -6,6 +6,44 @@ from typing import Dict, Any, List, Sequence, Tuple
 logger = logging.getLogger(__name__)
 
 
+NO_ANSWER_ERROR = "No answer — model output was cut off mid-thinking"
+
+
+def answer_text(gen: Dict[str, Any]) -> Tuple[str, bool]:
+    """Return (answer_text, no_answer) for a generation result.
+
+    ``no_answer`` is True when the model spent its whole budget thinking and
+    never produced a final answer (thinking present, empty answer — either no
+    ``</think>`` in the raw text or an empty string after it). Callers should
+    report NO_ANSWER_ERROR instead of a generic scorer failure in that case.
+
+    Scorers must run on the final answer only: a raw response carrying the
+    reasoning block corrupts every text match (MCQ option letters in the
+    thinking are counted as "hedging", expected numbers are found in prose
+    that arrives before the actual answer, keyword checks hit reasoning
+    words). ``answer_content`` already excludes thinking; the raw-based
+    fallback splits it out for robustness.
+    """
+    answer = (gen.get("answer_content") or "").strip()
+    if answer:
+        return answer, False
+    raw = (gen.get("raw_response") or "").strip()
+    lower = raw.lower()
+    if "</think>" in lower:
+        answer = re.split(r"</think>", raw, maxsplit=1, flags=re.IGNORECASE)[1].strip()
+        return (answer, False) if answer else ("", True)
+    # A leading, unclosed <think> is an unterminated reasoning block — the
+    # model was cut off mid-thought; nothing gradeable was produced.
+    if lower.lstrip().startswith("<think>"):
+        return "", True
+    # A <think> mention mid-text is prose ABOUT tags (e.g. this benchmark's
+    # own prompt), not a reasoning block — grade the text as-is.
+    if (gen.get("thinking_content") or "").strip():
+        return "", True
+    # No think markers anywhere — plain non-reasoning output.
+    return raw, False
+
+
 def normalize_code_answer(answer: str) -> str:
     """Extract function name from a code-type answer string."""
     ans = answer.strip()
@@ -15,8 +53,13 @@ def normalize_code_answer(answer: str) -> str:
 
 
 def _infer_valid_letters(prompt: str) -> str | None:
-    """Infer option universe (e.g. 'A-F') from '\nX.' option markers in a prompt."""
-    opts = re.findall(r'\n([A-Z])\.', prompt)
+    """Infer option universe (e.g. 'A-F') from option markers in a prompt.
+
+    Handles both '\\nA.' (column-0 options) and '\\n  A.' (indented option
+    lists); the old pattern required the letter to hug the newline, silently
+    disabling the hedging check for indented lists.
+    """
+    opts = re.findall(r'(?m)^\s*([A-Z])\.', prompt)
     if opts:
         max_letter = max(opts)
         return "".join(chr(ord('A') + i) for i in range(ord(max_letter) - ord('A') + 1))
@@ -156,6 +199,8 @@ def score_exact(response: str, answer: str, match: str = "strict") -> Tuple[bool
                 return True, ""
         return False, f"Expected numeric value '{answer.strip()}', not found in response"
     escaped = re.escape(answer.strip())
+    if not escaped:
+        return False, "No ground-truth answer configured"
     if re.search(r'(?<!\w)' + escaped + r'(?!\w)', response, re.IGNORECASE):
         return True, ""
     return False, f"Expected '{answer}', not found in response"
@@ -215,9 +260,15 @@ def _words(text: str) -> List[str]:
 
 
 def _check_int_constraint(n: int, spec: Dict[str, Any], rule_name: str) -> str | None:
-    """Check == / >= / <= constraints on an integer value. Returns error string or None (pass)."""
+    """Check == / >= / <= constraints on an integer value. Returns error string or None (pass).
+
+    Fails closed: a spec with no recognized bound keys is a vacuous constraint and
+    is reported as a failure, never as a pass.
+    """
+    found = False
     for key, op in (("eq", "=="), ("min", ">="), ("max", "<=")):
         if key in spec:
+            found = True
             try:
                 target = int(spec[key])
             except (TypeError, ValueError):
@@ -228,6 +279,8 @@ def _check_int_constraint(n: int, spec: Dict[str, Any], rule_name: str) -> str |
                 return f"{rule_name}: got {n}, expected >= {target}"
             if op == "<=" and n > target:
                 return f"{rule_name}: got {n}, expected <= {target}"
+    if not found:
+        return f"{rule_name}: no bound keys present (expected at least one of eq/min/max)"
     return None
 
 
@@ -238,9 +291,18 @@ def _check_constraint(response: str, spec: Dict[str, Any]) -> Tuple[bool, str]:
         err = _check_int_constraint(len(_words(response)), spec, "word_count")
         return (False, err) if err else (True, "")
     if rule == "nth_word":
+        raw_n = spec.get("n")
+        if isinstance(raw_n, bool) or raw_n is None:
+            return False, "nth_word: missing or non-integer 'n' spec"
+        try:
+            n = int(raw_n)
+        except (TypeError, ValueError):
+            return False, f"nth_word: malformed 'n' spec {raw_n!r}"
+        word = spec.get("word")
+        if not isinstance(word, str) or not word.strip():
+            return False, "nth_word: missing 'word' spec"
         words = _words(response)
-        n = int(spec.get("n", 1))
-        want = str(spec.get("word", "")).lower().strip("'\"")
+        want = word.lower().strip("'\"")
         got = words[n - 1].lower().strip("'\"") if 0 < n <= len(words) else None
         if got != want:
             return False, f"nth_word: word #{n} is '{got}', expected '{want}'"
@@ -249,24 +311,44 @@ def _check_constraint(response: str, spec: Dict[str, Any]) -> Tuple[bool, str]:
         err = _check_int_constraint(response.count(","), spec, "comma_count")
         return (False, err) if err else (True, "")
     if rule == "contains":
-        text = str(spec.get("text", ""))
-        min_count = int(spec.get("min_count", 1))
+        text = spec.get("text")
+        if not isinstance(text, str) or not text.strip():
+            return False, "contains: missing or empty 'text' spec"
+        raw_min = spec.get("min_count", 1)
+        if isinstance(raw_min, bool):
+            return False, "contains: malformed 'min_count' spec (boolean is not an integer)"
+        try:
+            min_count = int(raw_min)
+        except (TypeError, ValueError):
+            return False, f"contains: malformed 'min_count' spec {raw_min!r}"
+        if min_count < 1:
+            return False, f"contains: 'min_count' must be >= 1 (got {min_count})"
         n = response.count(text) if spec.get("case_sensitive") else response.lower().count(text.lower())
         if n < min_count:
             return False, f"contains: '{text}' found {n}x, need >={min_count}x"
         return True, ""
     if rule == "forbidden":
-        bad = [w for w in spec.get("words", []) if w.lower() in response.lower()]
+        words = spec.get("words")
+        if not isinstance(words, list) or not words \
+                or any(not isinstance(w, str) or not w.strip() for w in words):
+            return False, "forbidden: 'words' must be a non-empty list of non-empty strings"
+        bad = [w for w in words if w.lower() in response.lower()]
         if bad:
             return False, f"forbidden: found {', '.join(bad[:3])}"
         return True, ""
     if rule == "ends_with":
-        if not response.rstrip().endswith(str(spec.get("text", ""))):
-            return False, f"ends_with: response does not end with '{spec.get('text', '')}'"
+        text = spec.get("text")
+        if not isinstance(text, str) or not text.strip():
+            return False, "ends_with: missing or empty 'text' spec"
+        if not response.rstrip().endswith(text):
+            return False, f"ends_with: response does not end with '{text}'"
         return True, ""
     if rule == "starts_with":
-        if not response.lstrip().startswith(str(spec.get("text", ""))):
-            return False, f"starts_with: response does not start with '{spec.get('text', '')}'"
+        text = spec.get("text")
+        if not isinstance(text, str) or not text.strip():
+            return False, "starts_with: missing or empty 'text' spec"
+        if not response.lstrip().startswith(text):
+            return False, f"starts_with: response does not start with '{text}'"
         return True, ""
     if rule == "no_consecutive_initial":
         words = [w for w in _words(response) if w and w[0].isalpha()]

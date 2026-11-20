@@ -4,7 +4,6 @@ import sys
 import base64
 import zlib
 import pickle
-import io
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
@@ -33,7 +32,7 @@ def decode_test_cases(raw: str):
 
 def main():
     text = None
-    print(f"Downloading LiveCodeBench test6.jsonl...")
+    print("Downloading LiveCodeBench test6.jsonl...")
     if httpx:
         with httpx.Client(timeout=300.0, follow_redirects=True) as client:
             resp = client.get(URL)

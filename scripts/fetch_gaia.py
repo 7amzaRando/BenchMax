@@ -85,7 +85,7 @@ def download_gaia():
             print(f"    {config}: {count} samples", flush=True)
         except Exception as e:
             print(f"    WARNING: Failed to load {config}: {e}", flush=True)
-            print(f"    Make sure you accepted GAIA terms at https://huggingface.co/datasets/gaia-benchmark/GAIA", flush=True)
+            print("    Make sure you accepted GAIA terms at https://huggingface.co/datasets/gaia-benchmark/GAIA", flush=True)
 
     if not samples:
         print("\nERROR: No samples downloaded. Possible causes:", flush=True)

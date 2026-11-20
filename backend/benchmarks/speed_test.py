@@ -1,6 +1,7 @@
 import logging
 from typing import Dict, Any, List
 from backend.benchmarks.base import BaseBenchmark
+from backend.benchmarks.scoring import answer_text, NO_ANSWER_ERROR
 from backend.lm_studio.client import LMStudioClient
 from sqlalchemy.orm import Session
 
@@ -27,24 +28,22 @@ class WritingSpeedTestBenchmark(BaseBenchmark):
         prompt = sample.get("prompt", "")
         category = sample.get("category", "short")
 
-        gen = await self.client.generate_completion(
-            prompt=prompt,
-            system_prompt=params.get("system_prompt"),
-            temperature=params.get("temperature", 0.7),
-            max_completion_tokens=sample.get("target_tokens", 300),
-            stop_tokens=params.get("stop_tokens"),
-            model_name=model_name,
+        gen = await self._generate(
+            prompt,
+            {**params, "temperature": params.get("temperature", 0.7),
+             "max_completion_tokens": sample.get("target_tokens", 300)},
+            model_name,
         )
 
-        raw_response = gen.get("raw_response", "")
         total_tokens = (gen.get("thinking_tokens") or 0) + (gen.get("response_tokens") or 0)
-        correct = bool(raw_response.strip())
+        answer, no_answer = answer_text(gen)
+        correct = bool(answer.strip())
 
         return self._result(
             prompt, gen,
             extracted_code="",
             correct=correct,
-            error_message=None if correct else "Empty response",
+            error_message=(NO_ANSWER_ERROR if no_answer else (None if correct else "Empty response")),
             scoring_details={
                 "category": category,
                 "target_tokens": sample.get("target_tokens", 300),
@@ -73,24 +72,22 @@ class CodingSpeedTestBenchmark(BaseBenchmark):
         prompt = sample.get("prompt", "")
         category = sample.get("category", "short")
 
-        gen = await self.client.generate_completion(
-            prompt=prompt,
-            system_prompt=params.get("system_prompt"),
-            temperature=params.get("temperature", 0.7),
-            max_completion_tokens=sample.get("target_tokens", 300),
-            stop_tokens=params.get("stop_tokens"),
-            model_name=model_name,
+        gen = await self._generate(
+            prompt,
+            {**params, "temperature": params.get("temperature", 0.7),
+             "max_completion_tokens": sample.get("target_tokens", 300)},
+            model_name,
         )
 
-        raw_response = gen.get("raw_response", "")
         total_tokens = (gen.get("thinking_tokens") or 0) + (gen.get("response_tokens") or 0)
-        correct = bool(raw_response.strip())
+        answer, no_answer = answer_text(gen)
+        correct = bool(answer.strip())
 
         return self._result(
             prompt, gen,
             extracted_code="",
             correct=correct,
-            error_message=None if correct else "Empty response",
+            error_message=(NO_ANSWER_ERROR if no_answer else (None if correct else "Empty response")),
             scoring_details={
                 "category": category,
                 "target_tokens": sample.get("target_tokens", 300),

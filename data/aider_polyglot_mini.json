@@ -88,10 +88,7 @@
         "flag.tests.includes-optional": false
       }
     },
-    "extra_files": {
-      "package.json": "{\n  \"name\": \"@exercism/javascript-space-age\",\n  \"description\": \"Exercism exercises in Javascript.\",\n  \"author\": \"Katrina Owen\",\n  \"private\": true,\n  \"license\": \"MIT\",\n  \"repository\": {\n    \"type\": \"git\",\n    \"url\": \"https://github.com/exercism/javascript\",\n    \"directory\": \"exercises/practice/space-age\"\n  },\n  \"devDependencies\": {\n    \"@babel/core\": \"^7.25.2\",\n    \"@exercism/babel-preset-javascript\": \"^0.2.1\",\n    \"@exercism/eslint-config-javascript\": \"^0.6.0\",\n    \"@types/jest\": \"^29.5.12\",\n    \"@types/node\": \"^20.12.12\",\n    \"babel-jest\": \"^29.6.4\",\n    \"core-js\": \"~3.37.1\",\n    \"eslint\": \"^8.49.0\",\n    \"jest\": \"^29.7.0\"\n  },\n  \"dependencies\": {},\n  \"scripts\": {\n    \"test\": \"jest ./*\",\n    \"watch\": \"jest --watch ./*\",\n    \"lint\": \"eslint .\"\n  }\n}\n",
-      "babel.config.js": "module.exports = {\n  presets: ['@exercism/babel-preset-javascript'],\n  plugins: [],\n};\n"
-    }
+    "extra_files": {}
   },
   {
     "task_id": "polyglot_java_affine-cipher",

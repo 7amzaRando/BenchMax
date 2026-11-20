@@ -14,7 +14,9 @@ import backend.sandbox.docker_executor as dex
 
 
 def _reset_probe_cache():
-    dex._engine_probe_cache["at"] = 0.0
+    # -inf, not 0.0: monotonic() is seconds-since-boot, so 0.0 looks fresh
+    # (cache hit) during the first TTL seconds after boot.
+    dex._engine_probe_cache["at"] = float("-inf")
     dex._engine_probe_cache["ok"] = True
 
 

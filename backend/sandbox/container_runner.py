@@ -327,6 +327,11 @@ def _execute_bigcodebench(config):
                 suite.run(test_result)
 
         issues = test_result.failures + test_result.errors
+        if test_result.testsRun == 0:
+            # A sample with no tests at all must fail loudly, never report a
+            # silent pass (mirrors the Java aider guard).
+            details.append("No test methods were collected — TestCases empty or unloadable")
+            return [{"result": "failed", "details": details}]
         if issues:
             for test, trace in issues:
                 details.append(f"{test.id()}: {trace[:2000]}")
@@ -503,6 +508,26 @@ def _java_test_class(src_name):
     return stem.replace("Test", "") + "Test"
 
 
+def _java_test_fqn(test_file, class_name):
+    """Fully-qualified test class name (package.ClassName) for --select-class.
+
+    Flat layouts return the bare class name; packaged exercises need the
+    package prefix or the JUnit console launcher refuses to select the class.
+    """
+    try:
+        with open(test_file, "r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                m = re.match(r"\s*package\s+([A-Za-z_][\w.]*)\s*;", line)
+                if m:
+                    return f"{m.group(1)}.{class_name}"
+                s = line.strip()
+                if s and not s.startswith(("//", "*", "/*", "import", "@")):
+                    break
+    except OSError:
+        pass
+    return class_name
+
+
 def _execute_aider(config):
     """Run aider test: write workspace, dispatch to language test runner.
 
@@ -599,11 +624,17 @@ def _subprocess_run(cmd, cwd, timeout=120, env=None):
             timeout=timeout, env=merged_env,
             encoding="utf-8", errors="replace",
         )
+        stderr_tail = (proc.stderr or "").strip()[-600:]
+        error = None
+        if proc.returncode != 0:
+            # Callers store this in error_message / logs — the bare "Exit N"
+            # hides the actual compiler/test diagnostic, so keep the tail.
+            error = f"Exit {proc.returncode}" + (f": {stderr_tail}" if stderr_tail else "")
         return {
             "success": proc.returncode == 0,
             "stdout": (proc.stdout or "")[:5000],
             "stderr": (proc.stderr or "")[:2000],
-            "error": None if proc.returncode == 0 else f"Exit {proc.returncode}",
+            "error": error,
         }
     except subprocess.TimeoutExpired:
         return {"success": False, "stdout": "", "stderr": "",
@@ -621,12 +652,39 @@ def _run_python_test(sample, tmpdir):
     )
 
 
+_js_global_root = None
+
+def _node_modules_path():
+    """Absolute path to npm's global node_modules.
+
+    The official Node tarball installs globals into /usr/local/lib/node_modules
+    while the NodeSource apt package used /usr/lib/node_modules — ask npm at
+    runtime instead of hardcoding either (and cache the answer).
+    """
+    global _js_global_root
+    if _js_global_root is not None:
+        return _js_global_root
+    try:
+        out = subprocess.run(["npm", "root", "-g"], capture_output=True, text=True, timeout=15)
+        path = (out.stdout or "").strip()
+        if path and os.path.isdir(path):
+            _js_global_root = path
+            return path
+    except Exception:
+        pass
+    for candidate in ("/usr/local/lib/node_modules", "/usr/lib/node_modules"):
+        if os.path.isdir(candidate):
+            _js_global_root = candidate
+            return candidate
+    _js_global_root = "/usr/local/lib/node_modules"
+    return _js_global_root
+
+
 def _run_javascript_test(sample, tmpdir):
-    node_modules = "/usr/lib/node_modules"
     return _subprocess_run(
         ["npx", "jest", "--no-coverage", "--runInBand"],
         cwd=tmpdir, timeout=120,
-        env={"NODE_PATH": node_modules},
+        env={"NODE_PATH": _node_modules_path()},
     )
 
 
@@ -637,10 +695,19 @@ def _run_java_test(sample, tmpdir):
     assertj_jar = "/opt/jars/assertj-core-3.27.3.jar"
     sep = ":"
 
-    src_files = glob_mod.glob(os.path.join(tmpdir, "src", "main", "java", "*.java"))
+    src_files = glob_mod.glob(os.path.join(tmpdir, "src", "main", "java", "**", "*.java"),
+                              recursive=True)
     if not src_files:
         return {"success": False, "stdout": "", "stderr": "",
                 "error": "No Java source files found"}
+
+    # Check test sources before compiling: a sample with no tests at all must
+    # fail loudly, never report a silent pass on zero tests run.
+    test_files = glob_mod.glob(os.path.join(tmpdir, "src", "test", "java", "**", "*.java"),
+                               recursive=True)
+    if not test_files:
+        return {"success": False, "stdout": "", "stderr": "",
+                "error": "No test files found in src/test/java"}
 
     # Compile main sources
     r = _subprocess_run(
@@ -652,10 +719,6 @@ def _run_java_test(sample, tmpdir):
                 "error": f"javac main failed: {r['error']}"}
 
     # Compile test sources
-    test_files = glob_mod.glob(os.path.join(tmpdir, "src", "test", "java", "*.java"))
-    if not test_files:
-        return {"success": True, "stdout": "No tests found", "stderr": "", "error": None}
-
     cp = f"{classes_dir}{sep}{junit_jar}{sep}{assertj_jar}"
     r = _subprocess_run(
         ["javac", "-d", classes_dir, "-cp", cp] + test_files,
@@ -666,10 +729,16 @@ def _run_java_test(sample, tmpdir):
                 "error": f"javac test failed: {r['error']}"}
 
     # Run tests — derive the class from the TEST file (source path gives
-    # wrong classes, e.g. TreeTest for PovTest.java).
+    # wrong classes, e.g. TreeTest for PovTest.java), including its package.
     test_class = _java_test_class(sample.get("test_path") or sample.get("source_path", ""))
+    pkg_file = next(
+        (tf for tf in test_files
+         if os.path.splitext(os.path.basename(tf))[0] == test_class),
+        test_files[0],
+    )
+    test_fqn = _java_test_fqn(pkg_file, test_class)
     return _subprocess_run(
-        ["java", "-jar", junit_jar, "--classpath", cp, "--select-class", test_class],
+        ["java", "-jar", junit_jar, "--classpath", cp, "--select-class", test_fqn],
         cwd=tmpdir, timeout=30,
     )
 
@@ -743,13 +812,234 @@ def _run_cpp_test(sample, tmpdir):
     return _subprocess_run([exe_path], cwd=tmpdir, timeout=30)
 
 
-# ── Dispatcher ─────────────────────────────────────────────────────
+def _execute_cruxeval(config):
+    """CRUXEval input-generation check.
+
+    Execs the problem's function `f` inside the container and asserts it
+    returns the expected literal for the candidate argument list. Only
+    literal arguments are accepted — anything else fails closed.
+    """
+    code = config["code"]
+    args_src = config["args"]
+    output_src = config["output"]
+    timeout = float(config.get("timeout", 3.0))
+
+    _reliability_guard()
+
+    try:
+        args_tuple = ast.literal_eval(f"({args_src},)")
+    except (ValueError, SyntaxError, TypeError):
+        return ["failed: non-literal input"]
+
+    try:
+        expected = ast.literal_eval(output_src)
+    except (ValueError, SyntaxError, TypeError):
+        return ["failed: non-literal output"]
+
+    buf = io.StringIO()
+    try:
+        with _time_limit(timeout):
+            exec_globals = {"__name__": "__cruxeval__"}
+            with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
+                exec(compile(code, "<cruxeval>", "exec"), exec_globals)
+                func = exec_globals.get("f")
+                if not callable(func):
+                    return ["failed: no function f defined"]
+                try:
+                    result = func(*args_tuple)
+                except Exception as e:
+                    return [f"failed: {type(e).__name__}: {e}"]
+                try:
+                    ok = bool(result == expected)
+                except Exception:
+                    ok = False
+                if not ok:
+                    return [f"failed: f(...) returned {result!r}, expected {expected!r}"]
+    except _TimeoutError:
+        return ["failed: timed out"]
+    return ["passed"]
+
+
+# SciCode (scientific coding, multi-step)───────────────────────
+
+def _scicode_rm_comments(code):
+    """Drop matplotlib lines and comment lines (mirror of upstream rm_comments)."""
+    lines = []
+    for line in code.splitlines():
+        if "matplotlib" in line:
+            continue
+        if line.strip().startswith("#"):
+            continue
+        lines.append(line)
+    return "\n".join(lines)
+
+
+def _scicode_step_script(dependencies, code, step_id, test_cases, h5_path):
+    needs_targets = any(re.search(r"\btarget\b", tc) for tc in test_cases)
+    parts = [dependencies or "", "", _scicode_rm_comments(code or "")]
+    if needs_targets:
+        parts += [
+            "",
+            "# SciCode H5 target loader (vendored)",
+            "def _scicode_load_targets(step_id, test_num, h5py_file):",
+            "    import h5py",
+            "    import scipy.sparse",
+            "    def _dl(group):",
+            "        return [group[k][()] for k in group.keys()]",
+            "    def _sp(group):",
+            "        data = group['data'][()]; shape = tuple(group['shape'][()])",
+            "        if 'row' in group and 'col' in group:",
+            "            return scipy.sparse.coo_matrix((data, (group['row'][()], group['col'][()])), shape=shape)",
+            "        if 'blocksize' in group:",
+            "            return scipy.sparse.bsr_matrix((data, group['indices'][()], group['indptr'][()]), shape=shape, blocksize=tuple(group['blocksize'][()]))",
+            "        return scipy.sparse.csr_matrix((data, group['indices'][()], group['indptr'][()]), shape=shape)",
+            "    def _dg(group):",
+            "        for key in group.keys():",
+            "            if key == 'list': return _dl(group[key])",
+            "            if key == 'sparse_matrix': return _sp(group[key])",
+            "            return _di(group)",
+            "    def _di(group):",
+            "        out = {}",
+            "        for key, obj in group.items():",
+            "            if isinstance(obj, h5py.Group):",
+            "                out[key] = _sp(obj['sparse_matrix'])",
+            "            elif isinstance(obj[()], bytes):",
+            "                out[key] = obj[()].decode('utf-8', errors='strict')",
+            "            else:",
+            "                try: out[float(key)] = obj[()]",
+            "                except ValueError: out[key] = obj[()]",
+            "        return out",
+            "    out = []",
+            "    with h5py.File(h5py_file, 'r') as f:",
+            "        for test_id in range(test_num):",
+            "            group = f[f'{step_id}/test{test_id + 1}']",
+            "            keys = list(group.keys())",
+            "            if len(keys) == 1:",
+            "                sub = group[keys[0]]",
+            "                if isinstance(sub, h5py.Dataset):",
+            "                    out.append(sub[()].decode('utf-8', errors='strict') if isinstance(sub[()], bytes) else sub[()])",
+            "                else:",
+            "                    out.append(_dg(sub))",
+            "            else:",
+            "                vars_ = []",
+            "                for key in group.keys():",
+            "                    sub = group[key]",
+            "                    if isinstance(sub, h5py.Dataset):",
+            "                        vars_.append(sub[()].decode('utf-8', errors='strict') if isinstance(sub[()], bytes) else sub[()])",
+            "                    else:",
+            "                        vars_.append(_dg(sub))",
+            "                out.append(tuple(vars_))",
+            "    return out",
+            "",
+            f"targets = _scicode_load_targets({step_id!r}, {len(test_cases)}, {h5_path!r})",
+        ]
+    for i in range(len(test_cases)):
+        if re.search(r"\btarget\b", test_cases[i]):
+            parts.append(f"target = targets[{i}]\n")
+        parts.append(test_cases[i])
+        parts.append("")
+    return "\n".join(parts)
+
+
+def _execute_scicode(config):
+    """Run each sub-step of one SciCode problem in its own subprocess.
+
+    Each step script = problem dependencies + accumulated model code + H5
+    target loader + the step's assertion snippets. Grading continues past a
+    failed step (official SciCode counts step-wise). Steps with no test cases
+    (the three upstream-skipped steps) are reported as skipped, not failed.
+    """
+    problem_id = str(config["problem_id"])
+    steps = config["steps"]
+    h5_path = config.get("h5_path", "/data/scicode_test_data.h5")
+    step_timeout = float(config.get("step_timeout", 60))
+
+    _reliability_guard()
+
+    results = []
+    for step in steps:
+        sid = str(step["step_id"])
+        test_cases = step.get("test_cases") or []
+        if not test_cases:
+            results.append({"step_id": sid, "passed": None, "error": "skipped (no test cases)"})
+            continue
+        script = _scicode_step_script(
+            config.get("dependencies", ""),
+            step["code"],
+            sid,
+            test_cases,
+            h5_path,
+        )
+        script_path = os.path.join("/workspace", f"_scicode_{sid.replace('.', '_')}.py")
+        try:
+            with open(script_path, "w", encoding="utf-8") as f:
+                f.write(script)
+        except Exception as e:
+            results.append({"step_id": sid, "passed": False, "error": f"script write failed: {e}"})
+            continue
+        try:
+            proc = subprocess.run(
+                [sys.executable, script_path],
+                capture_output=True, text=True, timeout=step_timeout,
+            )
+            if proc.returncode == 0:
+                results.append({"step_id": sid, "passed": True, "error": None})
+            else:
+                err = (proc.stderr or proc.stdout or "").strip()
+                # Keep the tail; SciCode tracebacks are long
+                results.append({"step_id": sid, "passed": False,
+                                "error": (err[-800:] if err else f"exit code {proc.returncode}")})
+        except subprocess.TimeoutExpired:
+            results.append({"step_id": sid, "passed": False, "error": f"timed out ({step_timeout}s)"})
+        except Exception as e:
+            results.append({"step_id": sid, "passed": False, "error": f"{type(e).__name__}: {e}"})
+        finally:
+            try:
+                os.remove(script_path)
+            except OSError:
+                pass
+    return [{"problem_id": problem_id, "steps": results}]
+
+
+
+
+def _execute_python(config):
+    """Run arbitrary (untrusted) Python for agentic tools and capture output.
+
+    Unlike the task executors this runs the code as a plain subprocess inside
+    the already-networkless, capability-dropped container, so no reliability
+    guard is applied here — the container IS the sandbox. Returns a single
+    dict in a one-element list: {"stdout", "stderr", "exit_code"}.
+    """
+    code = config.get("code", "") or ""
+    timeout = float(config.get("timeout", 10.0))
+    tmpdir = config["tmpdir"]
+    os.chdir(tmpdir)
+    try:
+        proc = subprocess.run(
+            [sys.executable, "-c", code],
+            capture_output=True, text=True, timeout=timeout,
+            encoding="utf-8", errors="replace",
+        )
+        return [{
+            "stdout": (proc.stdout or "")[-8000:],
+            "stderr": (proc.stderr or "")[-4000:],
+            "exit_code": proc.returncode,
+        }]
+    except subprocess.TimeoutExpired:
+        return [{"stdout": "", "stderr": f"timed out after {timeout}s", "exit_code": -1}]
+    except Exception as e:
+        return [{"stdout": "", "stderr": f"{type(e).__name__}: {e}", "exit_code": -1}]
+
 
 EXECUTORS = {
     "humaneval": _execute_humaneval,
     "bigcodebench": _execute_bigcodebench,
     "livecodebench": _execute_livecodebench,
     "aider": _execute_aider,
+    "cruxeval": _execute_cruxeval,
+    "scicode": _execute_scicode,
+    "python": _execute_python,
 }
 
 

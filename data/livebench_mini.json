@@ -1,37 +1,48 @@
 [
   {
-    "task_id": "livebench_reasoning_0",
+    "task_id": "livebench_reasoning_53",
     "category": "reasoning",
-    "question": "[\"There are 2 people standing in a line. From left to right, they are numbered 1 to 2.\\nEach person has a set of attributes: Hobby, Job, Movie-Genre.\\nThe attributes have the following possible values:\\nHobby: filmmaking, collecting\\nJob: journalist, police-officer\\nMovie-Genre: adventure, thriller\\nEach person has a unique value for each attribute.\\nYou know the following about the people:\\nThe person who is a journalist is somewhere to the right of the person who watches adventure\\nThe person who is a police-officer is not the same as the person who likes filmmaking\\n\\nGiven this information, answer the following questions:\\nAt what position is the person who watches adventure?\\nWhat hobby does the person who is a journalist do?\\nWhat is the job of the person who watches adventure?\\nWhat is the job of the person who watches thriller?\\nThink step by step and explain your reasoning, then output your answers in order in the format:\\n<solution>answer1, answer2, answer3, ...</solution>\\nFor instance, if there were 3 questions and the answers were A, B, and C, the output would be:\\n<solution>A, B, C</solution>\\nIf the answer to a question is a number, be sure to put it in numerical form (e.g. '3' instead of 'three').\\n\"]",
+    "question": "[\"Suppose I have a physical, solid square with vertices ABCD, and I make two cuts through AC and BD. How many pieces are there after the cuts?  Think step by step, and then put your answer in **bold** as a single integer (for example, **0**). If you don't know, guess.\"]",
     "options": [],
-    "answer": "1, filmmaking, police-officer, journalist"
+    "answer": "4"
   },
   {
-    "task_id": "livebench_reasoning_1",
-    "category": "reasoning",
-    "question": "[\"There are 2 people standing in a line. From left to right, they are numbered 1 to 2.\\nEach person has a set of attributes: Job, Movie-Genre, Nationality.\\nThe attributes have the following possible values:\\nJob: videographer, freelancer\\nMovie-Genre: thriller, animation\\nNationality: nigerian, pakistani\\nEach person has a unique value for each attribute.\\nYou know the following about the people:\\nThe person who is pakistani is on the immediate left or immediate right of the person who is a videographer\\nThe person who is a videographer is somewhere to the left of the person who watches animation\\n\\nGiven this information, answer the following questions:\\nWhat is the job of the person who is pakistani?\\nWhat is the movie genre of the person who is pakistani?\\nWhat movie genre does the person in position 1 watch?\\nAt what position is the person who is a videographer?\\nThink step by step and explain your reasoning, then output your answers in order in the format:\\n<solution>answer1, answer2, answer3, ...</solution>\\nFor instance, if there were 3 questions and the answers were A, B, and C, the output would be:\\n<solution>A, B, C</solution>\\nIf the answer to a question is a number, be sure to put it in numerical form (e.g. '3' instead of 'three').\\n\"]",
+    "task_id": "livebench_math_311",
+    "category": "math",
+    "question": "['Compute the geometric mean of ${1, 9}$. Please put your final answer in a $\\\\\\\\boxed{}$.']",
     "options": [],
-    "answer": "freelancer, animation, thriller, 1"
+    "answer": "3"
   },
   {
-    "task_id": "livebench_reasoning_2",
-    "category": "reasoning",
-    "question": "[\"There are 2 people standing in a line. From left to right, they are numbered 1 to 2.\\nEach person has a set of attributes: Job, Movie-Genre, Sport.\\nThe attributes have the following possible values:\\nJob: architect, chef\\nMovie-Genre: fantasy, musical\\nSport: skiing, snowboarding\\nEach person has a unique value for each attribute.\\nYou know the following about the people:\\nThe person who is a chef is in an even position\\nThe person who plays snowboarding is somewhere to the right of the person who watches musical\\n\\nGiven this information, answer the following questions:\\nWhat job does the person who watches musical have?\\nWhat is the sport of the person who watches musical?\\nWhat movie genre does the person who plays skiing watch?\\nAt what position is the person who plays snowboarding?\\nThink step by step and explain your reasoning, then output your answers in order in the format:\\n<solution>answer1, answer2, answer3, ...</solution>\\nFor instance, if there were 3 questions and the answers were A, B, and C, the output would be:\\n<solution>A, B, C</solution>\\nIf the answer to a question is a number, be sure to put it in numerical form (e.g. '3' instead of 'three').\\n\"]",
+    "task_id": "livebench_coding_57",
+    "category": "coding",
+    "question": "['### Instructions: You are an expert Python programmer. You will be given a question (problem specification) and will generate a correct Python program that matches the specification and passes all tests. You will NOT return anything except for the program.\\n### Question:\\nYou are given an integer N between 1 and 9, inclusive, as input.\\nConcatenate N copies of the digit N and print the resulting string.\\n\\nInput\\n\\nThe input is given from Standard Input in the following format:\\nN\\n\\nOutput\\n\\nPrint the answer.\\n\\nConstraints\\n\\n\\n- N is an integer between 1 and 9, inclusive.\\n\\nSample Input 1\\n\\n3\\n\\nSample Output 1\\n\\n333\\r\\n\\nConcatenate three copies of the digit 3 to yield the string 333.\\n\\nSample Input 2\\n\\n9\\n\\nSample Output 2\\n\\n999999999\\n\\n### Format: Read the inputs from stdin solve the problem and write the answer to stdout (do not directly test on the sample inputs). Enclose your code within delimiters as follows.\\n```python\\n# YOUR CODE HERE\\n```\\n\\n### Answer: (use the provided format with backticks)\\n\\n']",
     "options": [],
-    "answer": "architect, skiing, musical, 2"
+    "answer": ""
   },
   {
-    "task_id": "livebench_reasoning_3",
-    "category": "reasoning",
-    "question": "[\"There are 2 people standing in a line. From left to right, they are numbered 1 to 2.\\nEach person has a set of attributes: Hobby, Job, Nationality.\\nThe attributes have the following possible values:\\nHobby: cooking, chess\\nJob: engineer, chef\\nNationality: thai, canadian\\nEach person has a unique value for each attribute.\\nYou know the following about the people:\\nThe person who is a engineer is not anywhere to the left of the person who likes chess\\nThe person who likes cooking is somewhere to the left of the person who is thai\\n\\nGiven this information, answer the following questions:\\nWhat nationality does the person who is a chef have?\\nAt what position is the person who is thai?\\nWhat job does the person in position 1 have?\\nWhat is the nationality of the person who likes chess?\\nThink step by step and explain your reasoning, then output your answers in order in the format:\\n<solution>answer1, answer2, answer3, ...</solution>\\nFor instance, if there were 3 questions and the answers were A, B, and C, the output would be:\\n<solution>A, B, C</solution>\\nIf the answer to a question is a number, be sure to put it in numerical form (e.g. '3' instead of 'three').\\n\"]",
+    "task_id": "livebench_language_144",
+    "category": "language",
+    "question": "['Please output this exact text, with no changes at all except for fixing the misspellings. Please leave all other stylistic decisions like commas and US vs British spellings as in the original text.\\n\\nIn this artice, we establish nessecary anbd sufficient condidtions for a polynomial of degree $n$ to have exactly $n$ real roots. A complete study of polynomials of degree five is carried out. The results are compared with ethose obtained useing Sturm sequences.']",
     "options": [],
-    "answer": "canadian, 2, chef, thai"
+    "answer": "In this article, we establish necessary and sufficient conditions for a polynomial of degree $n$ to have exactly $n$ real roots. A complete study of polynomials of degree five is carried out. The results are compared with those obtained using Sturm sequences."
   },
   {
-    "task_id": "livebench_reasoning_4",
-    "category": "reasoning",
-    "question": "[\"There are 2 people standing in a line. From left to right, they are numbered 1 to 2.\\nEach person has a set of attributes: Beverage, Job, Movie-Genre.\\nThe attributes have the following possible values:\\nBeverage: juice, coffee\\nJob: musician, fisherman\\nMovie-Genre: fantasy, satire\\nEach person has a unique value for each attribute.\\nYou know the following about the people:\\nThe person who watches satire is somewhere to the left of the person who watches fantasy\\nThe person who drinks coffee is in an even position\\nThe person who is a fisherman is somewhere to the right of the person who is a musician\\n\\nGiven this information, answer the following questions:\\nAt what position is the person who watches satire?\\nWhat is the job of the person who drinks coffee?\\nWhat beverage does the person in position 2 drink?\\nWhat job does the person who drinks juice have?\\nThink step by step and explain your reasoning, then output your answers in order in the format:\\n<solution>answer1, answer2, answer3, ...</solution>\\nFor instance, if there were 3 questions and the answers were A, B, and C, the output would be:\\n<solution>A, B, C</solution>\\nIf the answer to a question is a number, be sure to put it in numerical form (e.g. '3' instead of 'three').\\n\"]",
+    "task_id": "livebench_data_analysis_65",
+    "category": "data_analysis",
+    "question": "[\"Pick the column's class based on the provided column sample. Choose exactly one of the listed classes. Please respond only with the name of the class. \\n Column sample: [['ham'], ['spam'], ['ham'], ['ham'], ['spam']] \\n Classes: ['email' 'label'] \\n Output: \\n\"]",
     "options": [],
-    "answer": "1, fisherman, coffee, musician"
+    "answer": "label"
+  },
+  {
+    "task_id": "livebench_instruction_following_349",
+    "category": "instruction_following",
+    "question": "['The following are the beginning sentences of a news article from the Guardian.\\n-------\\n Click here to access the print version Click here for rules and requests and T&amp;Cs\\n-------\\nPlease generate a story based on the sentences provided.  Entire output should be wrapped in JSON format. You can use markdown ticks such as ```.']",
+    "options": [],
+    "answer": "",
+    "instruction_ids": [],
+    "kwargs": [
+      "{'num_bullets': None, 'num_paragraphs': None, 'num_words': None, 'relation': None, 'forbidden_words': None, 'section_spliter': None, 'num_sections': None, 'keywords': None, 'end_phrase': None, 'postscript_marker': None, 'num_sentences': None, 'nth_paragraph': None, 'first_word': None, 'prompt_to_repeat': None}"
+    ]
   }
 ]

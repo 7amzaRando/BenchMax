@@ -1,27 +1,27 @@
 [
   {
     "task_id": "aime/0",
-    "problem": "Find the integer n such that the sum of the first n positive integers equals the sum of the first 20 positive integers plus the sum of the first 10 positive integers.",
-    "answer": 25
+    "problem": "Quadratic polynomials $P(x)$ and $Q(x)$ have leading coefficients $2$ and $-2,$ respectively. The graphs of both polynomials pass through the two points $(16,54)$ and $(20,53).$ Find $P(0) + Q(0).$",
+    "answer": "116"
   },
   {
     "task_id": "aime/1",
-    "problem": "How many positive integers less than 1000 have exactly 3 distinct positive integer divisors?",
-    "answer": 11
+    "problem": "Three spheres with radii $11$, $13$, and $19$ are mutually externally tangent. A plane intersects the spheres in three congruent circles centered at $A$, $B$, and $C$, respectively, and the centers of the spheres all lie on the same side of this plane. Suppose that $AB^2 = 560$. Find $AC^2$.",
+    "answer": "756"
   },
   {
     "task_id": "aime/2",
-    "problem": "Let f(x) = x^2 + 6x + 8. What is the value of f(f(f(-2)))?",
-    "answer": 3
+    "problem": "Let $ABCD$ be a parallelogram with $\\angle BAD < 90^\\circ.$ A circle tangent to sides $\\overline{DA},$ $\\overline{AB},$ and $\\overline{BC}$ intersects diagonal $\\overline{AC}$ at points $P$ and $Q$ with $AP < AQ,$ as shown. Suppose that $AP=3,$ $PQ=9,$ and $QC=16.$ Then the area of $ABCD$ can be expressed in the form $m\\sqrt{n},$ where $m$ and $n$ are positive integers, and $n$ is not divisible by the square of any prime. Find $m+n.$",
+    "answer": "150"
   },
   {
     "task_id": "aime/3",
-    "problem": "What is the smallest positive integer n such that n! is divisible by 2025?",
-    "answer": 9
+    "problem": "For any finite set $X$, let $| X |$ denote the number of elements in $X$. Define\n\\[S_n = \\sum | A \\cap B | ,\\]\nwhere the sum is taken over all ordered pairs $(A, B)$ such that $A$ and $B$ are subsets of $\\left\\{ 1 , 2 , 3,  \\cdots , n \\right\\}$ with $|A| = |B|$.\nFor example, $S_2 = 4$ because the sum is taken over the pairs of subsets\n\\[(A, B) \\in \\left\\{ (\\emptyset, \\emptyset) , ( \\{1\\} , \\{1\\} ), ( \\{1\\} , \\{2\\} ) , ( \\{2\\} , \\{1\\} ) , ( \\{2\\} , \\{2\\} ) , ( \\{1 , 2\\} , \\{1 , 2\\} ) \\right\\} ,\\]\ngiving $S_2 = 0 + 1 + 0 + 0 + 1 + 2 = 4$.\nLet $\\frac{S_{2022}}{S_{2021}} = \\frac{p}{q}$, where $p$ and $q$ are relatively prime positive integers. Find the remainder when $p + q$ is divided by\n1000.",
+    "answer": "245"
   },
   {
     "task_id": "aime/4",
-    "problem": "A fair 6-sided die is rolled until the sum of the rolls first exceeds 10. What is the expected number of rolls?",
-    "answer": 3
+    "problem": "Let $S$ be the set of all rational numbers that can be expressed as a repeating decimal in the form $0.\\overline{abcd},$ where at least one of the digits $a,$ $b,$ $c,$ or $d$ is nonzero. Let $N$ be the number of distinct numerators obtained when numbers in $S$ are written as fractions in lowest terms. For example, both $4$ and $410$ are counted among the distinct numerators for numbers in $S$ because $0.\\overline{3636} = \\frac{4}{11}$ and $0.\\overline{1230} = \\frac{410}{3333}.$ Find the remainder when $N$ is divided by $1000.$",
+    "answer": "392"
   }
 ]

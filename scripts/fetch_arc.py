@@ -1,5 +1,6 @@
 """Download ARC-Challenge dataset from HuggingFace (test split, 1,172 samples)."""
-import json, sys
+import json
+import sys
 from pathlib import Path
 
 try:
@@ -22,9 +23,18 @@ def download_arc():
         choices = item.get("choices", {})
         answer_key = item.get("answerKey", "")
         texts = choices.get("text", [])
-        labels = choices.get("label", [])
         if not question or not texts or not answer_key:
             continue
+        # ARC ships answerKey as 1-4 for a few legacy items; normalize to letters
+        # against the option count so letter-only scorers stay gradeable.
+        if answer_key.isdigit():
+            idx = int(answer_key) - 1
+            if 0 <= idx < len(texts):
+                answer_key = chr(ord("A") + idx)
+        elif len(answer_key) == 1 and answer_key.isupper():
+            pass
+        else:
+            continue  # unrecognizable key — don't ship an unwinnable sample
         samples.append({
             "task_id": f"arc/{i}",
             "question": question,

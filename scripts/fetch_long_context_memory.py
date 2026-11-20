@@ -1,5 +1,5 @@
 """Download LOCOMO dataset and flatten into (context, question, answer) triples for long-context memory QA."""
-import json, sys
+import json
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).parents[1]
@@ -27,10 +27,17 @@ def download_long_context_memory():
 
     samples = []
     for conv_idx, conv in enumerate(conversations):
+        # LOCOMO nests the dialogue under conv["conversation"]; the old code
+        # scanned conv's top level, found no session_* keys and shipped 1,542
+        # samples with empty contexts.
+        inner = conv.get("conversation") if isinstance(conv.get("conversation"), dict) else conv
         sessions = []
-        for key in sorted(conv.keys()):
+        for key in sorted(inner.keys(), key=lambda k: (len(k), k)):
             if key.startswith("session_") and not key.endswith("_date_time"):
-                session_data = conv[key]
+                session_data = inner[key]
+                session_time = inner.get(f"{key}_date_time")
+                if session_time:
+                    sessions.append(f"[{key} — {session_time}]")
                 if isinstance(session_data, list):
                     for turn in session_data:
                         if isinstance(turn, dict):

@@ -1,5 +1,6 @@
 """Download WinoGrande dataset from HuggingFace (test split, 1,767 samples)."""
-import json, sys
+import json
+import sys
 from pathlib import Path
 
 try:

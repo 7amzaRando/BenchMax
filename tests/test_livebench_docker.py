@@ -156,7 +156,7 @@ class TestRunCheckEndpoint:
         async def _go():
             transport = ASGITransport(app=app)
             async with AsyncClient(transport=transport,
-                                   base_url="http://test") as c:
+                                   base_url="http://127.0.0.1") as c:
                 with patch("backend.ops.datasets._docker_daemon_running",
                            return_value=False), \
                      patch("backend.sandbox.docker_executor._image_exists",

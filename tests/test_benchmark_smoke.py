@@ -1,4 +1,4 @@
-"""Smoke coverage for ALL 30 registered benchmarks (registration + mini dataset shape).
+"""Smoke coverage for ALL registered benchmarks (registration + mini dataset shape).
 
 Fast and hermetic: instantiation + load_dataset only. No LLM calls, no Docker.
 Docker-backed evaluate_sample paths are covered by test_safe_executor.py
@@ -16,8 +16,8 @@ def _all_names():
 
 
 class TestRegistration:
-    def test_at_least_30_registered(self):
-        assert len(_all_names()) >= 30
+    def test_at_least_35_registered(self):
+        assert len(_all_names()) >= 35
 
     def test_unknown_raises(self):
         from backend.operations import _instantiate_benchmark

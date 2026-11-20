@@ -188,6 +188,39 @@ class TestEvaluateSampleLoop:
         out = self._run(bench)
         assert out["correct"] is True  # scripted score passes; loop stopped, not hung
 
+    def test_empty_response_after_thinking_reports_no_answer(self):
+        gen = {"thinking_tokens": 7000, "response_tokens": 8192, "prompt_tokens": 900,
+               "elapsed_time": 42.0, "tps": 22.0, "ttft": 0.8,
+               "answer_content": "", "raw_response": "<think>\nlong plan",
+               "thinking_content": "long plan", "stop_reason": "length"}
+        bench = FakeMultiTurn.make(
+            [{"response": "", "tool_calls": None, "done": False, "gen": gen}],
+            score_result={"correct": False, "score": 0.0, "details": {}},
+        )(MagicMock(), MagicMock())
+        out = self._run(bench)
+        assert out["correct"] is False
+        assert "mid-thinking" in (out["error_message"] or "")
+        assert "length" in (out["error_message"] or "")
+        import json
+        sd = out["scoring_details"] if isinstance(out["scoring_details"], dict) \
+            else json.loads(out["scoring_details"])
+        assert sd["stop_reason"] == "length"
+        empties = [t for t in sd["turns"] if t.get("content") == "[empty response]"]
+        assert empties and empties[0]["stop_reason"] == "length"
+
+    def test_empty_response_plain_reports_error(self):
+        gen = {"thinking_tokens": 0, "response_tokens": 0, "prompt_tokens": 10,
+               "elapsed_time": 1.0, "tps": 0.0, "ttft": 0.5,
+               "answer_content": "", "raw_response": "", "thinking_content": "",
+               "stop_reason": "stop"}
+        bench = FakeMultiTurn.make(
+            [{"response": "", "tool_calls": None, "done": False, "gen": gen}],
+            score_result={"correct": False, "score": 0.0, "details": {}},
+        )(MagicMock(), MagicMock())
+        out = self._run(bench)
+        assert out["correct"] is False
+        assert "empty response" in (out["error_message"] or "").lower()
+
     def test_turn_error_fails_sample(self):
         class _Boom(FakeMultiTurn.make([])):
             async def evaluate_turn(self, *a, **k):
@@ -211,12 +244,118 @@ class TestEvaluateSampleLoop:
         assert out["correct"] is False
         assert "score boom" in (out["error_message"] or "").lower()
 
-    def test_wall_clock_cap(self):
+    def test_wall_clock_cap_removed(self):
+        """GAIA/local multi-turn benchmarks deliberately have no wall-clock cap:
+        slow models on low-end hardware are still evaluated, just slower.
+        max_turns bounds runaway loops instead (verified by the tests above)."""
         bench = FakeMultiTurn.make(
-            [{"response": "x", "tool_calls": None, "done": False, "gen": _gen()}],
-            score_result={"correct": False, "score": 0.0,
-                          "details": {"error": "timed out"}},
+            [{"response": "FINAL ANSWER: 42", "tool_calls": None, "done": True,
+              "gen": _gen()}],
+            score_result={"correct": True, "score": 1.0, "details": {}},
         )(MagicMock(), MagicMock())
-        out = self._run(bench, {"max_wall_clock_sec": 0})
-        assert out["correct"] is False
-        assert "TIMEOUT" in (out["raw_response"] or "")
+        out = self._run(bench, {"max_turns": 3})
+        assert out["correct"] is True
+
+    def test_closing_turn_after_empty_reasoning_stop(self):
+        """Empty-reasoning turn triggers ONE closing turn with the nudge text
+        and no tools; the closing answer gets scored."""
+        script = [
+            {"response": "", "tool_calls": None, "done": False,
+             "gen": {**_gen(), "answer_content": "", "raw_response": "<think>\ndeep thought"}},
+            {"response": "FINAL ANSWER: 4", "tool_calls": None, "done": True,
+             "gen": _gen()},
+        ]
+        bench = FakeMultiTurn.make(
+            script, score_result={"correct": True, "score": 1.0, "details": {}},
+        )(MagicMock(), MagicMock())
+        out = self._run(bench, {"final_answer_nudge": True, "max_turns": 5})
+        assert out["correct"] is True
+        assert "4" in (out["raw_response"] or "") or out["correct"]
+        import json
+        sd = out["scoring_details"] if isinstance(out["scoring_details"], dict) \
+            else json.loads(out["scoring_details"])
+        closing = [t for t in sd["turns"] if t.get("closing")]
+        assert closing and closing[0]["closing_reason"] == "empty_turn"
+
+    def test_closing_turn_after_turn_cap(self):
+        """Loop exhausting max_turns triggers the turn_cap closing turn."""
+        script = [
+            {"response": "still working", "tool_calls": None, "done": False,
+             "gen": _gen()},
+            {"response": "FINAL ANSWER: 9", "tool_calls": None, "done": True,
+             "gen": _gen()},
+        ]
+        bench = FakeMultiTurn.make(
+            script, score_result={"correct": True, "score": 1.0, "details": {}},
+        )(MagicMock(), MagicMock())
+        out = self._run(bench, {"final_answer_nudge": True, "max_turns": 1})
+        assert out["correct"] is True
+        import json
+        sd = out["scoring_details"] if isinstance(out["scoring_details"], dict) \
+            else json.loads(out["scoring_details"])
+        closing = [t for t in sd["turns"] if t.get("closing")]
+        assert closing and closing[0]["closing_reason"] == "turn_cap"
+
+    def test_no_closing_turn_when_done(self):
+        script = [
+            {"response": "FINAL ANSWER: 4", "tool_calls": None, "done": True,
+             "gen": _gen()},
+        ]
+        bench = FakeMultiTurn.make(
+            script, score_result={"correct": True, "score": 1.0, "details": {}},
+        )(MagicMock(), MagicMock())
+        out = self._run(bench, {"final_answer_nudge": True, "max_turns": 5})
+        import json
+        sd = out["scoring_details"] if isinstance(out["scoring_details"], dict) \
+            else json.loads(out["scoring_details"])
+        closing = [t for t in sd["turns"] if t.get("closing")]
+        assert not closing
+
+    def test_no_closing_turn_when_flag_absent(self):
+        script = [
+            {"response": "loop me forever", "tool_calls": None, "done": False,
+             "gen": _gen()},
+        ]
+        bench = FakeMultiTurn.make(
+            script, score_result={"correct": False, "score": 0.0, "details": {}},
+        )(MagicMock(), MagicMock())
+        out = self._run(bench, {"max_turns": 1})
+        import json
+        sd = out["scoring_details"] if isinstance(out["scoring_details"], dict) \
+            else json.loads(out["scoring_details"])
+        assert not [t for t in sd["turns"] if t.get("closing")]
+
+    def test_native_tool_call_empty_content_continues_loop(self):
+        """A turn with empty content but native tool calls is NOT an empty-turn stop;
+        the assistant tool_calls get echoed and the tool result enters history."""
+        native_calls = [{"id": "call_1", "type": "function",
+                         "function": {"name": "calculator",
+                                      "arguments": '{"expression": "2+2"}'}}]
+        script = [
+            {"response": "", "tool_calls": [{"name": "calculator",
+                                             "arguments": {"expression": "2+2"},
+                                             "native": True, "id": "call_1"}],
+             "assistant_tool_calls": native_calls,
+             "done": False, "gen": _gen()},
+            {"response": "FINAL ANSWER: 4", "tool_calls": None, "done": True,
+             "gen": _gen()},
+        ]
+
+        async def _tools(calls, sample):
+            return [{"role": "tool", "tool_call_id": calls[0].get("id"),
+                     "content": "calculator(2+2) = 4"}]
+
+        bench = FakeMultiTurn.make(
+            script,
+            score_result={"correct": True, "score": 1.0, "details": {}},
+            tools_impl=_tools,
+        )(MagicMock(), MagicMock())
+        out = self._run(bench)
+        assert out["correct"] is True
+        import json
+        sd = out["scoring_details"] if isinstance(out["scoring_details"], dict) \
+            else json.loads(out["scoring_details"])
+        roles = [t["role"] for t in sd["turns"]]
+        assert "tool" in roles
+        assistant_turns = [t for t in sd["turns"] if t.get("role") == "assistant"]
+        assert assistant_turns[0]["tool_calls"]

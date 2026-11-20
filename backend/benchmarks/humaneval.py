@@ -5,6 +5,7 @@ from typing import Dict, Any, List
 from sqlalchemy.orm import Session
 
 from backend.benchmarks.base import BaseBenchmark
+from backend.benchmarks.scoring import answer_text, NO_ANSWER_ERROR
 from backend.lm_studio.client import LMStudioClient
 from backend.sandbox.safe_executor import check_correctness_humaneval
 
@@ -99,33 +100,17 @@ class HumanEvalBenchmark(BaseBenchmark):
 
         generation = await self._generate(prompt, params, model_name, stop_tokens=["\nif __name__"])
 
-        raw_response = generation["raw_response"]
-        answer_content = generation["answer_content"]
-        thinking_content = generation.get("thinking_content", "")
-
-        candidates = [
-            ("answer", extract_python_code(answer_content, entry_point)),
-            ("raw", extract_python_code(raw_response, entry_point)),
-        ]
-        if thinking_content:
-            candidates.append(("think", extract_python_code(thinking_content, entry_point)))
-
-        extracted_code = ""
-        for src, code in candidates:
-            if code and re.search(rf'def\s+{re.escape(entry_point)}\s*\(', code):
-                extracted_code = code
-                break
-        if not extracted_code:
-            for src, code in candidates:
-                if code:
-                    extracted_code = code
-                    break
+        # Grade only the think-stripped answer — never the reasoning stream,
+        # even as a fallback (an empty answer must fail, not resuscitate
+        # fenced code from the think block).
+        answer_content, no_answer = answer_text(generation)
+        extracted_code = extract_python_code(answer_content, entry_point)
 
         runnable_code, is_valid = _validate_and_prepare_code(extracted_code, entry_point, prompt)
 
         if not is_valid:
             return self._result(prompt, generation, extracted_code=extracted_code,
-                                error_message="Code preparation failed: empty or invalid response",
+                                error_message=NO_ANSWER_ERROR if no_answer else "Code preparation failed: empty or invalid response",
                                 scoring_details={"category": "HumanEval"})
 
         try:
@@ -142,6 +127,15 @@ class HumanEvalBenchmark(BaseBenchmark):
             error_msg = None if result["passed"] else result["result"]
             if error_msg:
                 error_msg = error_msg[:1500]
+        except RuntimeError as e:
+            # Docker unreachable mid-run (or never up): the sample was never
+            # graded — record it as skipped (excluded from correctness/token
+            # averages, re-runnable via retry-failed), not as a wrong answer.
+            logger.warning("HumanEval %s: Docker unavailable mid-run (%s) — skipping", _task_id, e)
+            return self._result(prompt, generation, extracted_code=extracted_code,
+                                error_message=f"Skipped: {e}",
+                                scoring_details={"category": "HumanEval", "skipped": True,
+                                                 "skip_reason": "docker_unavailable"})
         except Exception as e:
             return self._result(prompt, generation, extracted_code=extracted_code,
                                 error_message=f"Execution error: {str(e)[:500]}",
@@ -168,16 +162,9 @@ class HumanEvalBenchmark(BaseBenchmark):
             todesc="❌ Model Generated Code",
             context=False
         )
+        # Styling lives in frontend/src/index.css (.diff-table-wrap) so the
+        # table follows the active theme instead of a hardcoded dark palette.
         return f"""
-<style>
-table.diff{{font-family:'Fira Code','Courier New',monospace;font-size:12px;
-  border-collapse:collapse;width:100%;background:#1e293b;color:#f1f5f9}}
-table.diff td{{padding:3px 8px;border:1px solid #334155}}
-td.diff_header{{background:#0f172a;color:#64748b;text-align:right;width:2%}}
-span.diff_add{{background:#065f46;color:#a7f3d0;border-radius:2px;padding:0 2px}}
-span.diff_chg{{background:#1e3a8a;color:#bfdbfe;border-radius:2px;padding:0 2px}}
-span.diff_sub{{background:#7f1d1d;color:#fecaca;border-radius:2px;padding:0 2px}}
-</style>
-<div style="overflow-x:auto;border-radius:8px;border:1px solid #334155;background:#1e293b;padding:8px">
+<div class="diff-table-wrap">
 {diff_html}
 </div>"""

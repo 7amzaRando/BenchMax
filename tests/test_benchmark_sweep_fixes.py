@@ -254,7 +254,6 @@ class TestSmallFixes:
         assert res["correct"] is False
 
     def test_niahs_category(self):
-        import json as _json
         from backend.benchmarks.niahs import NIAHSBenchmark
         bench = NIAHSBenchmark(MagicMock(), MagicMock(), quick_test=True)
         ds = bench.load_dataset()

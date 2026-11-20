@@ -194,6 +194,50 @@ def _parse_func_call_string(call_str: str) -> dict | None:
     return {"name": name, "arguments": args}
 
 
+def _norm_val(v) -> str:
+    """Normalize an argument value for comparison (type-insensitive)."""
+    if isinstance(v, bool):
+        return "true" if v else "false"
+    if isinstance(v, (int, float)):
+        f = float(v)
+        return str(int(f)) if f.is_integer() else repr(f)
+    s = str(v).strip().strip("'\"")
+    s = re.sub(r"\s+", " ", s).lower()
+    try:
+        f = float(s.replace(",", ""))
+        return str(int(f)) if f.is_integer() else repr(f)
+    except Exception:
+        return s
+
+
+def _check_multi_turn_args(name, gt_args, model_args, turn_idx):
+    """Best-effort argument verification for one matched call.
+
+    Returns an error dict or None (pass). GT arguments are authoritative;
+    positional-only GT calls (no ``=`` in the source call string) can't be
+    verified by argument and are handled name-only by the caller.
+    """
+    if not isinstance(model_args, dict):
+        return {"valid": False,
+                "error_message": f"Turn {turn_idx}: arguments for '{name}' are not an object",
+                "failed_turn": turn_idx}
+    for k, gtv in gt_args.items():
+        if k not in model_args:
+            return {"valid": False,
+                    "error_message": f"Turn {turn_idx}: missing param '{k}' for '{name}'",
+                    "failed_turn": turn_idx}
+        if _norm_val(model_args[k]) != _norm_val(gtv):
+            return {"valid": False,
+                    "error_message": f"Turn {turn_idx}: param '{k}' for '{name}' expected {gtv!r}, got {model_args[k]!r}",
+                    "failed_turn": turn_idx}
+    for k in model_args:
+        if k not in gt_args:
+            return {"valid": False,
+                    "error_message": f"Turn {turn_idx}: unexpected param '{k}' for '{name}'",
+                    "failed_turn": turn_idx}
+    return None
+
+
 def multi_turn_simplified_checker(
     model_turns: list[list[dict]],
     ground_truth_turns: list[list[str]],
@@ -239,33 +283,19 @@ def multi_turn_simplified_checker(
                 }
             continue
 
-        model_names = []
+        model_parsed = []
         for mc in model_calls:
             if isinstance(mc, dict):
-                model_names.append(mc.get("name", ""))
+                model_parsed.append((mc.get("name", ""), mc.get("arguments", {}) or {}))
             elif isinstance(mc, str):
                 parsed = _parse_func_call_string(mc)
-                model_names.append(parsed["name"] if parsed else mc)
+                model_parsed.append(((parsed or {}).get("name") or mc, (parsed or {}).get("arguments") or {}))
             else:
-                model_names.append(str(mc))
+                model_parsed.append((str(mc), {}))
+        model_names = [n for n, _ in model_parsed]
         gt_names = [gt["name"] for gt in gt_calls]
 
-        for mc in model_calls:
-            if isinstance(mc, dict):
-                mc_name = mc.get("name", "")
-                _mc_args = mc.get("arguments", {})
-            elif isinstance(mc, str):
-                parsed = _parse_func_call_string(mc)
-                if parsed:
-                    mc_name = parsed["name"]
-                    _mc_args = parsed["arguments"]
-                else:
-                    mc_name = mc
-                    _mc_args = {}
-            else:
-                mc_name = str(mc)
-                _mc_args = {}
-
+        for mc_name, _mc_args in model_parsed:
             if mc_name in excluded_funcs:
                 return {
                     "valid": False,
@@ -295,6 +325,28 @@ def multi_turn_simplified_checker(
                     "error_message": f"Turn {turn_idx}: Expected function '{gt_name}' not called",
                     "failed_turn": turn_idx,
                 }
+
+        # Argument verification: match each GT call (that carries args) to an
+        # unused same-name model call and compare parameters.
+        used_model_idx: set[int] = set()
+        for gt in gt_calls:
+            gt_name = gt["name"]
+            gt_args = gt.get("arguments", {})
+            if not gt_args or gt_name in this_turn_missed:
+                continue
+            cand = None
+            for i, (mc_name, mc_args) in enumerate(model_parsed):
+                if i in used_model_idx:
+                    continue
+                if mc_name == gt_name:
+                    cand = (i, mc_args)
+                    break
+            if cand is None:
+                continue  # absence already reported by the name checks above
+            used_model_idx.add(cand[0])
+            arg_err = _check_multi_turn_args(gt_name, gt_args, cand[1], turn_idx)
+            if arg_err:
+                return arg_err
 
     return {"valid": True, "error_message": ""}
 

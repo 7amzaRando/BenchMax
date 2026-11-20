@@ -1,4 +1,5 @@
-import json, sys, os, urllib.request, re
+import json
+import urllib.request
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).parents[1]

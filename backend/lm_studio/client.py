@@ -7,12 +7,37 @@ import logging
 from difflib import SequenceMatcher
 from typing import List, Dict, Any, Optional, Tuple, TypedDict
 import httpx
+from contextlib import aclosing
 
 logger = logging.getLogger(__name__)
 
-# Default per-call stream timeouts: no overall cap (long-context prompts
-# need minutes before the first token), bounded connect/write phases.
-_STREAM_TIMEOUT = httpx.Timeout(None, connect=30.0, read=600.0, write=60.0, pool=30.0)
+# Default per-call stream resilience: bounded connect/write phases, no
+# overall cap (long-context prompts need minutes before the first token).
+# Transient stream failures are retried STREAM_RETRIES_DEFAULT times per
+# generation call (user-configurable per run, see below).
+_STREAM_RETRY_BACKOFF_SECS = 2.0
+
+#: Bounds for the per-run stream resilience options (user-configurable via
+#: Settings → Connection resilience, stored per run, clamped server-side).
+STREAM_TIMEOUT_MIN, STREAM_TIMEOUT_MAX = 30.0, 3600.0
+STREAM_TIMEOUT_DEFAULT = 300.0
+STREAM_RETRIES_MIN, STREAM_RETRIES_MAX = 0, 5
+STREAM_RETRIES_DEFAULT = 1
+
+
+def _clamp_stream_opts(stream_timeout=None, stream_retries=None):
+    """Validate the stream resilience options, falling back to defaults."""
+    try:
+        timeout = float(stream_timeout) if stream_timeout is not None else STREAM_TIMEOUT_DEFAULT
+    except (TypeError, ValueError):
+        timeout = STREAM_TIMEOUT_DEFAULT
+    timeout = min(max(timeout, STREAM_TIMEOUT_MIN), STREAM_TIMEOUT_MAX)
+    try:
+        retries = int(stream_retries) if stream_retries is not None else STREAM_RETRIES_DEFAULT
+    except (TypeError, ValueError):
+        retries = STREAM_RETRIES_DEFAULT
+    retries = min(max(retries, STREAM_RETRIES_MIN), STREAM_RETRIES_MAX)
+    return timeout, retries
 # Rough chars-per-token heuristic for prompt/token estimates when the API
 # omits usage counts (accurate enough for rate display, not for billing).
 _TOKEN_CHARS_ESTIMATE = 4
@@ -32,6 +57,41 @@ class GenerationResult(TypedDict):
     response_tokens: int
     thinking_tokens: int
     answer_tokens: int
+    # Why generation stopped: "stop" | "length" | "repetition" | "" (unknown).
+    # "length" means the model was cut off mid-thinking/answer — callers seeing
+    # an empty answer_content with stop_reason=="length" know it is a budget cut.
+    stop_reason: str
+    # Native tool calls assembled from streamed fragments, OpenAI shape
+    # (arguments parsed to dict). Empty list when the model used the
+    # text-fence protocol instead.
+    tool_calls: List[Dict[str, Any]]
+
+async def _iter_sse_lines(response):
+    """Yield decoded SSE lines from an httpx streaming response.
+
+    Single-level generator driven straight off ``aiter_raw()`` — the httpx
+    aiter_text/aiter_bytes/aiter_lines chain would leave inner async
+    generators un-finalized (GC-time ``athrow`` on a dead loop), which is
+    what produced the "Task was destroyed but it is pending" warnings.
+    The ``finally`` closes the raw iterator before this generator exits.
+    """
+    raw = response.aiter_raw()
+    buf = b""
+    try:
+        async for chunk in raw:
+            if isinstance(chunk, str):
+                chunk = chunk.encode("utf-8", "replace")
+            buf += chunk
+            while b"\n" in buf:
+                line, buf = buf.split(b"\n", 1)
+                line = line.rstrip(b"\r").decode("utf-8", "ignore").strip()
+                if line:
+                    yield line
+        tail = buf.rstrip(b"\r").decode("utf-8", "ignore").strip()
+        if tail:
+            yield tail
+    finally:
+        await raw.aclose()
 
 class LMStudioClient:
     async def aclose(self):
@@ -57,18 +117,25 @@ class LMStudioClient:
         self._client: Optional[httpx.AsyncClient] = None
         self._client_loop = None  # Event loop the pooled client is bound to
 
-        # Repetition detection state
-        self._rep_buffer = ""        # Sliding buffer of accumulated output (last 1000 chars)
-        self._rep_max_len = 1000     # Max chars to retain for loop analysis
+        # Repetition detection state. Two independent buffers (reasoning vs
+        # answer/content) so a repetitive thinking block can't abort a normal
+        # answer and answer noise can't corrupt reasoning-phase detection.
+        self._rep_buffers = {"reasoning": "", "content": ""}
+        self._rep_max_len = 1000     # Max chars to retain per buffer for loop analysis
         self._rep_check_len = 200    # Length of tail gram to check for repeats (200 chars ≈ 50 tokens)
         self._rep_min_buf = 400      # Minimum total buffer length before we start checking
         self._rep_sim_threshold = 0.95 # SequenceMatcher ratio for adjacent blocks
         self._repetition_detected = False
+        self._rep_trigger: Optional[Dict[str, Any]] = None  # {strategy, phase, consecutive} once confirmed
         self._rep_disabled = False   # Set by operations.py when user disables detection
-        self._rep_consecutive_count = 0  # Consecutive checks that flagged (cooldown)
-        self._rep_required_count = 3     # Need this many consecutive flags to confirm loop
-        self._rep_chunk_count = 0        # Rate-limit: only check every N chunks
-        self._rep_check_interval = 50    # Check repetition every 50 chunks
+        self._rep_consecutive = {"reasoning": 0, "content": 0}  # Consecutive flags per phase (cooldown)
+        self._rep_required_reasoning = 3  # Thinking-phase confirm threshold
+        self._rep_required_content = 4    # Answer/code phase needs one extra confirmation (precision)
+        self._rep_grace_content = 150     # Chars of answer skipped before content-phase checks begin
+        self._rep_content_seen = 0        # Total content chars ingested (drives the grace window)
+        self._rep_chunk_counts = {"reasoning": 0, "content": 0}
+        self._rep_check_interval = 15     # Check repetition every N chunks (per phase)
+        self._tool_call_acc: Dict[int, Dict[str, Any]] = {}  # Native tool calls, keyed by index
 
         # Model management state: instance_id captured from last load_model() call
         self._loaded_instance_id: Optional[str] = None
@@ -105,63 +172,139 @@ class LMStudioClient:
             self._client_loop = running_loop
         return self._client
 
-    def _check_repetition(self) -> bool:
+    # Lines that carry no signal for loop detection — excluding them stops
+    # boilerplate (braces, imports, bare JSON scaffolding) from tripping the
+    # substring strategies on code / tool-call output.
+    _NOISE_LINE_RE = re.compile(
+        r"^\s*(?:"
+        r"[{}\[\]();,]*"                       # lone braces/brackets/semicolons
+        r"|end\s*;?"
+        r"|import\s+[\w.,\s*]+"              # bare python import
+        r"|from\s+\S+\s+import\s+[\w.,\s*]+" # bare python from-import
+        r"|\"[^\"]{1,64}\"\s*:\s*[\[{]?\s*,?" # pure "key": / "key": { scaffolding
+        r")\s*$",
+        re.IGNORECASE,
+    )
+
+    @classmethod
+    def _strip_noise_lines(cls, text: str) -> str:
+        """Drop content-free boilerplate lines, keeping payload lines intact."""
+        return "\n".join(
+            line for line in text.split("\n")
+            if line.strip() and not cls._NOISE_LINE_RE.match(line)
+        )
+
+    @staticmethod
+    def _ws_norm(text: str) -> str:
+        """Collapse all whitespace runs to a single space (drift tolerance)."""
+        return re.sub(r"\s+", " ", text)
+
+    @staticmethod
+    def _shingle_repeat(norm_words: List[str], size: int = 8) -> bool:
+        """True when an exact `size`-word shingle occurs 5+ times."""
+        if len(norm_words) < size * 5:
+            return False
+        counts: Dict[Tuple[str, ...], int] = {}
+        for i in range(len(norm_words) - size + 1):
+            key = tuple(norm_words[i:i + size])
+            counts[key] = counts.get(key, 0) + 1
+            if counts[key] >= 5:
+                return True
+        return False
+
+    def _period_repeat(self, work: str) -> bool:
+        """Detect ≥3 consecutive near-identical repeats of a 300–800 char block
+        anchored at the tail (the shape of a verbatim re-emission loop)."""
+        n = len(work)
+        if n < 900:
+            return False
+        upper = min(800, n // 3)
+        for p in range(upper, 299, -20):
+            b3, b2, b1 = work[n - p:n], work[n - 2 * p:n - p], work[n - 3 * p:n - 2 * p]
+            if len(b1) < p or not b3.strip():
+                continue
+            if (SequenceMatcher(None, b3, b2, autojunk=False).ratio() >= self._rep_sim_threshold
+                    and SequenceMatcher(None, b3, b1, autojunk=False).ratio() >= self._rep_sim_threshold):
+                return True
+        return False
+
+    def _check_repetition(self, phase: str = "reasoning") -> bool:
         """
-        Detects model looping by checking for repeated long substrings in the output.
-        Uses three complementary strategies with a consecutive-repeat cooldown:
+        Detects model looping by checking for repeated long substrings in one
+        phase buffer ("reasoning" or "content"). Uses complementary strategies:
 
-        Strategy A (tail-in-body): Check if the last N chars appear as a substring
-        anywhere earlier in the buffer.
+        Strategy A (tail-in-body): whitespace-normalized tail 200 chars appears earlier.
+        Strategy B (adjacent similarity, reasoning phase only): last 200 chars are
+            ≥95% similar to the preceding 200. Disabled for code/answer output,
+            where boilerplate blocks make this the false-positive engine.
+        Strategy C (150-char fragment count): a 150-char tail fragment appears 3+ times.
+        Strategy D (shingle frequency): an exact 8-word shingle appears 5+ times —
+            high precision, catches drifting loops A/C miss.
+        Strategy P (period repeat): ≥3 consecutive near-identical 300–800 char blocks
+            anchored at the tail — catches long-period verbatim re-emissions.
 
-        Strategy B (adjacent similarity): Compare the last N chars against the N chars
-        immediately before them using SequenceMatcher on EQUAL-length strings.
-
-        Strategy C (short fragment count): Check if a shorter substring of the tail
-        appears many times in the body.
-
-        A single detection event is NOT enough to flag a loop — the detection counter
-        must reach _rep_required_count (3) consecutive triggers to confirm, eliminating
-        transient false positives from code boilerplate or reasoning verification.
+        A single detection event is NOT enough to flag a loop — the per-phase
+        consecutive counter must reach the phase threshold (3 reasoning / 4
+        content) to confirm, eliminating transient false positives.
         """
-        buf = self._rep_buffer
+        buf = self._rep_buffers[phase]
+        consecutive = self._rep_consecutive
         if len(buf) < self._rep_min_buf:
-            self._rep_consecutive_count = 0
+            consecutive[phase] = 0
             return False
 
-        tail = buf[-self._rep_check_len:]
-        body = buf[:-self._rep_check_len]
-
-        # Multi-line guard: in code output (>5 lines), require detected fragment
-        # to contain a newline to avoid flagging single-line boilerplate.
         is_multiline = buf.count('\n') > 5
+        work = self._strip_noise_lines(buf) if is_multiline else buf
+        norm = self._ws_norm(work)
+        # In multi-line output the repeated fragment must still carry a newline
+        # (guard against single-line boilerplate loops in otherwise-varied code).
+        newline_ok = (not is_multiline) or ('\n' in work[-400:])
 
-        triggered = False
+        tail = norm[-self._rep_check_len:]
+        body = norm[:-self._rep_check_len]
 
-        # Strategy A: 200-char exact substring appears in body
-        if tail in body and (not is_multiline or '\n' in tail):
-            triggered = True
+        strategy = None
 
-        # Strategy B: Adjacent block similarity (equal-length comparison)
-        if not triggered and len(buf) >= self._rep_check_len * 2:
-            preceding = buf[-self._rep_check_len * 2:-self._rep_check_len]
-            if len(preceding) == len(tail):
+        # Strategy A: whitespace-normalized 200-char tail appears in body
+        if newline_ok and tail and tail in body:
+            strategy = "A"
+
+        # Strategy B: adjacent block similarity — reasoning phase only
+        if strategy is None and phase == "reasoning" and len(norm) >= self._rep_check_len * 2:
+            preceding = norm[-self._rep_check_len * 2:-self._rep_check_len]
+            if len(preceding) == len(tail) and newline_ok:
                 ratio = SequenceMatcher(None, tail, preceding, autojunk=False).ratio()
-                if ratio >= self._rep_sim_threshold and (not is_multiline or '\n' in tail):
-                    triggered = True
+                if ratio >= self._rep_sim_threshold:
+                    strategy = "B"
 
         # Strategy C: 150-char fragment appearing 3+ times (handles alignment issues)
-        if not triggered:
-            half = tail[-(self._rep_check_len // 2):]
-            if len(half) >= 150 and body.count(half) >= 3:
-                triggered = True
+        if strategy is None:
+            half = tail[-150:]
+            if len(half) >= 150 and newline_ok and body.count(half) >= 3:
+                strategy = "C"
 
-        # Cooldown: require consecutive triggers to confirm a real loop
-        if triggered:
-            self._rep_consecutive_count += 1
+        # Strategy D: exact 8-word shingle appearing 5+ times
+        if strategy is None and self._shingle_repeat(norm.split()) and newline_ok:
+            strategy = "D"
+
+        # Strategy P: ≥3 consecutive near-identical 300–800 char blocks at the tail
+        if strategy is None and self._period_repeat(work):
+            strategy = "P"
+
+        if strategy is not None:
+            consecutive[phase] += 1
         else:
-            self._rep_consecutive_count = 0
+            consecutive[phase] = 0
 
-        return self._rep_consecutive_count >= self._rep_required_count
+        required = self._rep_required_reasoning if phase == "reasoning" else self._rep_required_content
+        if consecutive[phase] >= required:
+            self._rep_trigger = {
+                "strategy": strategy,
+                "phase": phase,
+                "consecutive": consecutive[phase],
+            }
+            return True
+        return False
 
     async def get_loaded_models(self) -> List[Dict[str, Any]]:
         """Queries the /models endpoint to retrieve loaded models."""
@@ -251,19 +394,81 @@ class LMStudioClient:
                     thinking = think_part.split(" thinking", 1)[1].strip()
                 else:
                     thinking = ""
+                # Marker-based split succeeded — keep it as-is.
+                if len(parts) > 1:
+                    return thinking, answer
+                # No line markers: fall back to literal <think>...</think>
+                # extraction (the format most reasoning templates stream as
+                # raw content when the server does not split reasoning out).
+                pos = 0
+                chunks: list[str] = []
+                while True:
+                    m = re.match(r"\s*<think>(?P<think>.*?)</think>",
+                                 full_text[pos:], re.DOTALL | re.IGNORECASE)
+                    if not m:
+                        break
+                    chunks.append(m.group("think").strip())
+                    pos += m.end()
+                if chunks:
+                    thinking = "\n".join(c for c in chunks if c)
+                    answer = full_text[pos:].strip()
+                    return thinking, answer
+                # Unclosed <think>: no final answer exists (output cut off
+                # mid-thinking). Return an empty answer so answer_text()
+                # reports NO_ANSWER — never grade the reasoning as the answer.
+                # A mid-text mention of the tag is prose, not a block — fall
+                # through to the untagged path (full text is the answer).
+                if not full_text.lstrip().lower().startswith("<think>"):
+                    return "", full_text
+                return "", ""
             except Exception:
                 # If splitting fails, return full text as answer
                 logger.debug("Failed to split reasoning/answer on think tags", exc_info=True)
                 pass
-        
+
         return thinking, answer
 
     def _reset_rep_state(self) -> None:
         """Clear repetition-detection state for a new generation call."""
-        self._rep_buffer = ""
+        self._rep_buffers = {"reasoning": "", "content": ""}
+        self._rep_consecutive = {"reasoning": 0, "content": 0}
+        self._rep_chunk_counts = {"reasoning": 0, "content": 0}
+        self._rep_content_seen = 0
         self._repetition_detected = False
-        self._rep_consecutive_count = 0
-        self._rep_chunk_count = 0
+        self._rep_trigger = None
+        self._tool_call_acc = {}
+
+    def _assemble_tool_calls(self) -> List[Dict[str, Any]]:
+        """Fold accumulated native tool-call fragments into OpenAI's shape.
+
+        Returns a list (ordered by stream index) of
+        {"id", "type": "function", "function": {"name", "arguments" (parsed dict),
+        "raw_arguments" (the streamed string, for echoing back in the assistant
+        message verbatim)}}. Malformed argument JSON is preserved under
+        "__raw_arguments__" instead of crashing the turn.
+        """
+        out: List[Dict[str, Any]] = []
+        for idx in sorted(self._tool_call_acc):
+            slot = self._tool_call_acc[idx]
+            fn = slot.get("function", {})
+            name = fn.get("name", "")
+            args_raw = fn.get("arguments", "") or ""
+            try:
+                parsed = json.loads(args_raw) if args_raw.strip() else {}
+                if not isinstance(parsed, dict):
+                    parsed = {"__raw_arguments__": args_raw}
+            except Exception:
+                parsed = {"__raw_arguments__": args_raw}
+            out.append({
+                "id": slot.get("id") or f"call_{idx}",
+                "type": slot.get("type") or "function",
+                "function": {
+                    "name": name,
+                    "arguments": parsed,
+                    "raw_arguments": args_raw,
+                },
+            })
+        return out
 
     @staticmethod
     def _build_stream_payload(
@@ -272,6 +477,7 @@ class LMStudioClient:
         temperature: Optional[float],
         max_tokens: Optional[int],
         stop_tokens: Optional[List[str]],
+        tools: Optional[List[Dict[str, Any]]] = None,
     ) -> Dict[str, Any]:
         """Build the POST body shared by both completion entry points."""
         payload: Dict[str, Any] = {
@@ -285,6 +491,9 @@ class LMStudioClient:
             payload["max_tokens"] = max_tokens
         if stop_tokens:
             payload["stop"] = stop_tokens
+        if tools:
+            payload["tools"] = tools
+            payload["tool_choice"] = "auto"
         return payload
 
     def _accumulate_delta_text(
@@ -300,110 +509,210 @@ class LMStudioClient:
         repetition detection confirmed a loop and the stream was closed.
         """
         got_content = False
+        # Native tool calls arrive as fragments keyed by index; fold them into
+        # per-slot accumulators (id/type/name/arguments-string) here.
+        tc_pieces = delta.get("tool_calls")
+        if tc_pieces:
+            got_content = True
+            for piece in tc_pieces:
+                idx = piece.get("index", 0)
+                slot = self._tool_call_acc.setdefault(idx, {
+                    "id": "",
+                    "type": "function",
+                    "function": {"name": "", "arguments": ""},
+                })
+                if piece.get("id"):
+                    slot["id"] = piece["id"]
+                if piece.get("type"):
+                    slot["type"] = piece["type"]
+                fn = piece.get("function") or {}
+                if fn.get("name"):
+                    slot["function"]["name"] += fn["name"]
+                if fn.get("arguments"):
+                    slot["function"]["arguments"] += fn["arguments"]
         rc = delta.get("reasoning_content")
         if rc is not None:
             if rc != "":
                 got_content = True
             thinking_parts.append(rc)
-            self._ingest_rep_text(rc)
+            self._ingest_rep_text(rc, "reasoning")
         content = delta.get("content")
         if content is not None:
             if content != "":
                 got_content = True
             full_text_parts.append(content)
-            self._ingest_rep_text(content)
+            self._ingest_rep_text(content, "content")
         return got_content, self._repetition_detected
 
-    def _ingest_rep_text(self, text: str) -> None:
-        """Feed streamed text through repetition detection (rate-limited)."""
+    def _ingest_rep_text(self, text: str, phase: str) -> None:
+        """Feed streamed text through repetition detection (rate-limited).
+
+        Reasoning and content are tracked in separate buffers with their own
+        consecutive-event cooldowns. Content-phase checks are suppressed during
+        a short grace window after the answer starts (models legitimately
+        re-state the question there).
+        """
         if self._rep_disabled:
             return
-        self._rep_buffer += text
-        if len(self._rep_buffer) > self._rep_max_len:
-            self._rep_buffer = self._rep_buffer[-self._rep_max_len:]
-        self._rep_chunk_count += 1
-        if (
-            self._rep_chunk_count % self._rep_check_interval == 0
-            and self._check_repetition()
-        ):
-            logger.warning("Repetition detected — model may be looping.")
+        buf = self._rep_buffers[phase] + text
+        if len(buf) > self._rep_max_len:
+            buf = buf[-self._rep_max_len:]
+        self._rep_buffers[phase] = buf
+        if phase == "content":
+            self._rep_content_seen += len(text)
+        self._rep_chunk_counts[phase] += 1
+        if self._rep_chunk_counts[phase] % self._rep_check_interval != 0:
+            return
+        if phase == "content" and self._rep_content_seen < self._rep_grace_content:
+            return
+        if self._check_repetition(phase):
+            trigger = self._rep_trigger or {}
+            logger.warning(
+                "Repetition detected in %s phase (strategy %s, %d consecutive) — model may be looping.",
+                trigger.get("phase", phase), trigger.get("strategy", "?"), trigger.get("consecutive", 0),
+            )
             self._repetition_detected = True
 
     async def _stream_chat(
-        self, url: str, payload: Dict[str, Any], prompt_tokens_est: int, model_name: str
-    ) -> Tuple[str, str, int, int, float, bool, float]:
+        self, url: str, payload: Dict[str, Any], prompt_tokens_est: int, model_name: str,
+        read_timeout: Optional[float] = None, max_retries: Optional[int] = None,
+    ) -> Dict[str, Any]:
         """Run the SSE stream loop shared by both completion entry points.
 
-        Returns (full_text, thinking_content, prompt_tokens, completion_tokens,
-        ttft, first_chunk_received, total_time). Closes the stream early when
-        repetition detection confirms a loop.
+        Returns a dict: {full_text, thinking_content, prompt_tokens,
+        completion_tokens, ttft, first_chunk_received, total_time,
+        finish_reason, tool_calls}. Closes the stream early when repetition
+        detection confirms a loop.
+
+        read_timeout/max_retries override the module defaults per call (used
+        for per-run settings); None keeps the compiled-in defaults.
         """
-        full_text_parts: list[str] = []
-        thinking_parts: list[str] = []
-        completion_tokens_est = 0
-        ttft = 0.0
-        start_time = time.time()
-        first_chunk_received = False
+        read_timeout, max_retries = _clamp_stream_opts(read_timeout, max_retries)
+        stream_timeout = httpx.Timeout(None, connect=30.0, read=read_timeout, write=60.0, pool=30.0)
+        last_exc: Optional[Exception] = None
+        finish_reason = ""
+        for attempt in range(max_retries + 1):
+            full_text_parts: list[str] = []
+            thinking_parts: list[str] = []
+            completion_tokens_est = 0
+            ttft = 0.0
+            start_time = time.time()
+            first_chunk_received = False
 
-        try:
-            logger.debug("Starting streaming request to %s", url)
-            async with self._get_client().stream(
-                "POST", url, json=payload, timeout=_STREAM_TIMEOUT
-            ) as response:
-                logger.debug("Response status: %d", response.status_code)
-                if response.status_code != 200:
-                    error_body = await response.aread()
-                    logger.error("Error body: %s", error_body.decode("utf-8", errors="ignore"))
-                    raise RuntimeError(
-                        f"LM Studio returned status {response.status_code}: "
-                        f"{error_body.decode('utf-8', errors='ignore')}"
-                    )
-                aborted = False
-                async for line in response.aiter_lines():
-                    if not line.strip():
-                        continue
-                    if not line.startswith("data: "):
-                        continue
-                    data_str = line[6:]
-                    if data_str.strip() == "[DONE]":
-                        break
-                    try:
-                        chunk_json = _orjson.loads(data_str)
-                    except Exception as parse_err:
-                        logger.debug(f"Chunk parsing warning: {parse_err}")
-                        continue
-                    choices = chunk_json.get("choices", [])
-                    if choices:
-                        delta = choices[0].get("delta", {})
-                        got_content, aborted = self._accumulate_delta_text(
-                            delta, thinking_parts, full_text_parts
+            try:
+                logger.debug("Starting streaming request to %s (attempt %d/%d)", url, attempt + 1, max_retries + 1)
+                async with self._get_client().stream(
+                    "POST", url, json=payload, timeout=stream_timeout
+                ) as response:
+                    logger.debug("Response status: %d", response.status_code)
+                    if response.status_code != 200:
+                        error_body = await response.aread()
+                        logger.error("Error body: %s", error_body.decode("utf-8", errors="ignore"))
+                        raise RuntimeError(
+                            f"LM Studio returned status {response.status_code}: "
+                            f"{error_body.decode('utf-8', errors='ignore')}"
                         )
-                        if got_content and not first_chunk_received:
-                            ttft = time.time() - start_time
-                            first_chunk_received = True
-                        if aborted:
-                            # Close the stream while the loop is alive so the
-                            # response generator isn't destroyed pending at shutdown.
-                            await response.aclose()
-                            break
-                    if "usage" in chunk_json:
-                        usage = chunk_json["usage"]
-                        prompt_tokens_est = usage.get("prompt_tokens", prompt_tokens_est)
-                        completion_tokens_est = usage.get("completion_tokens", completion_tokens_est)
-        except Exception as e:
-            logger.error(f"Inference calling error: {e}", exc_info=True)
-            raise
+                    aborted = False
+                    done = False
+                    post_done_lines = 0
+                    async with aclosing(_iter_sse_lines(response)) as _lines:
+                        async for line in _lines:
+                            if done:
+                                # Drain the tail instead of breaking: breaking
+                                # here leaves httpx's internal stream generator
+                                # suspended mid-iteration, and the GC-time
+                                # athrow task can't finish on a closing event
+                                # loop (logged as "Task was destroyed but it is
+                                # pending" after every completed run).
+                                post_done_lines += 1
+                                if post_done_lines > 256:
+                                    # A misbehaving server that keeps the SSE
+                                    # stream open after [DONE] — stop waiting.
+                                    break
+                                continue
+                            if not line.strip():
+                                continue
+                            if not line.startswith("data: "):
+                                continue
+                            data_str = line[6:]
+                            if data_str.strip() == "[DONE]":
+                                done = True
+                                continue
+                            try:
+                                chunk_json = _orjson.loads(data_str)
+                            except Exception as parse_err:
+                                logger.debug(f"Chunk parsing warning: {parse_err}")
+                                continue
+                            choices = chunk_json.get("choices", [])
+                            if choices:
+                                fr = choices[0].get("finish_reason")
+                                if fr:
+                                    finish_reason = fr
+                                delta = choices[0].get("delta", {})
+                                got_content, aborted = self._accumulate_delta_text(
+                                    delta, thinking_parts, full_text_parts
+                                )
+                                if got_content and not first_chunk_received:
+                                    ttft = time.time() - start_time
+                                    first_chunk_received = True
+                                if aborted:
+                                    finish_reason = "repetition"
+                                    # Close the stream while the loop is alive so the
+                                    # response generator isn't destroyed pending at shutdown.
+                                    await response.aclose()
+                                    break
+                            if "usage" in chunk_json:
+                                usage = chunk_json["usage"]
+                                prompt_tokens_est = usage.get("prompt_tokens", prompt_tokens_est)
+                                completion_tokens_est = usage.get("completion_tokens", completion_tokens_est)
+            except RuntimeError:
+                # HTTP error statuses carry their own message — not transient, no retry.
+                raise
+            except (httpx.TimeoutException, httpx.ConnectError, httpx.RemoteProtocolError) as e:
+                # Transient: stalled stream or dropped connection. str(e) is
+                # often empty (e.g. bare ReadTimeout), so build a message that
+                # names the cause instead of logging a blank line.
+                last_exc = e
+                if attempt < max_retries:
+                    logger.warning(
+                        "LM Studio stream %s on attempt %d/%d — retrying in %.0fs: %s",
+                        type(e).__name__, attempt + 1, max_retries + 1,
+                        _STREAM_RETRY_BACKOFF_SECS, model_name,
+                    )
+                    self._reset_rep_state()
+                    await asyncio.sleep(_STREAM_RETRY_BACKOFF_SECS)
+                    continue
+                logger.error(
+                    "LM Studio stream %s after %d attempt(s): no data for %ss — "
+                    "model/server stalled, sample skipped",
+                    type(e).__name__, max_retries + 1,
+                    read_timeout, exc_info=True,
+                )
+                raise RuntimeError(
+                    f"LM Studio stream {type(e).__name__} after "
+                    f"{max_retries + 1} attempt(s): no data for "
+                    f"{read_timeout:.0f}s — model/server stalled (sample skipped)"
+                ) from e
+            except Exception as e:
+                logger.error(f"Inference calling error: {e}", exc_info=True)
+                raise
 
-        total_time = time.time() - start_time
-        return (
-            "".join(full_text_parts),
-            "".join(thinking_parts),
-            prompt_tokens_est,
-            completion_tokens_est,
-            ttft,
-            first_chunk_received,
-            total_time,
-        )
+            total_time = time.time() - start_time
+            return {
+                "full_text": "".join(full_text_parts),
+                "thinking_content": "".join(thinking_parts),
+                "prompt_tokens": prompt_tokens_est,
+                "completion_tokens": completion_tokens_est,
+                "ttft": ttft,
+                "first_chunk_received": first_chunk_received,
+                "total_time": total_time,
+                "finish_reason": finish_reason,
+                "tool_calls": self._assemble_tool_calls(),
+            }
+        # Unreachable: the loop either returns or raises. Kept for type-checkers.
+        raise RuntimeError(
+            f"LM Studio stream failed after {max_retries + 1} attempt(s): {last_exc}"
+        ) from last_exc
 
     @staticmethod
     def _assemble_result(
@@ -416,8 +725,11 @@ class LMStudioClient:
         first_chunk_received: bool,
         total_time: float,
         parse_fn,
+        stop_reason: str = "",
+        tool_calls: Optional[List[Dict[str, Any]]] = None,
     ) -> GenerationResult:
         """Split thinking/answer, estimate tokens, compute TPS, build the result dict."""
+        tool_calls = tool_calls or []
         if not thinking_content:
             thinking_content, answer_content = parse_fn(full_text)
         else:
@@ -426,6 +738,11 @@ class LMStudioClient:
         if completion_tokens_est == 0:
             thinking_tokens = int(len(thinking_content) / _TOKEN_CHARS_ESTIMATE)
             answer_tokens = int(len(answer_content) / _TOKEN_CHARS_ESTIMATE)
+            # A non-empty part is at least one token — never report 0 for real output.
+            if thinking_content and thinking_tokens == 0:
+                thinking_tokens = 1
+            if answer_content and answer_tokens == 0:
+                answer_tokens = 1
             completion_tokens_est = thinking_tokens + answer_tokens
         elif thinking_content:
             thinking_ratio = len(thinking_content) / (len(thinking_content) + len(answer_content) + 1)
@@ -455,9 +772,14 @@ class LMStudioClient:
             ttft=ttft if first_chunk_received else total_time,
             tps=tps,
             prompt_tokens=prompt_tokens_est,
-            response_tokens=completion_tokens_est,
+            # response_tokens is the answer-only share (exclusive of thinking);
+            # thinking + response must reconstruct completion_tokens_est so the
+            # UI stacked chart / token totals don't double-count reasoning.
+            response_tokens=answer_tokens,
             thinking_tokens=thinking_tokens,
             answer_tokens=answer_tokens,
+            stop_reason=stop_reason or "stop",
+            tool_calls=tool_calls,
         )
 
     async def _native_api_url(self, path: str) -> str:
@@ -620,6 +942,9 @@ class LMStudioClient:
         stop_tokens: Optional[List[str]] = None,
         model_name: Optional[str] = None,
         images: Optional[List[str]] = None,
+        stream_timeout: Optional[float] = None,
+        stream_retries: Optional[int] = None,
+        tools: Optional[List[Dict[str, Any]]] = None,
     ) -> GenerationResult:
         """Send a completions request to LM Studio.
 
@@ -680,7 +1005,7 @@ class LMStudioClient:
         else:
             messages.append({"role": "user", "content": prompt})
 
-        payload = self._build_stream_payload(model_name, messages, temperature, max_tokens, stop_tokens)
+        payload = self._build_stream_payload(model_name, messages, temperature, max_tokens, stop_tokens, tools=tools)
 
         # Reset repetition detection for this generation call
         self._reset_rep_state()
@@ -688,26 +1013,23 @@ class LMStudioClient:
         # We will parse usage info if sent at the end of the stream, or estimate it
         prompt_tokens_est = int(len(prompt) / _TOKEN_CHARS_ESTIMATE)
 
-        (
-            full_text,
-            thinking_content,
-            prompt_tokens_est,
-            completion_tokens_est,
-            ttft,
-            first_chunk_received,
-            total_time,
-        ) = await self._stream_chat(url, payload, prompt_tokens_est, model_name)
+        outcome = await self._stream_chat(
+            url, payload, prompt_tokens_est, model_name,
+            read_timeout=stream_timeout, max_retries=stream_retries,
+        )
 
         return self._assemble_result(
             model_name,
-            full_text,
-            thinking_content,
-            prompt_tokens_est,
-            completion_tokens_est,
-            ttft,
-            first_chunk_received,
-            total_time,
+            outcome["full_text"],
+            outcome["thinking_content"],
+            outcome["prompt_tokens"],
+            outcome["completion_tokens"],
+            outcome["ttft"],
+            outcome["first_chunk_received"],
+            outcome["total_time"],
             self._parse_reasoning_and_answer,
+            stop_reason=outcome["finish_reason"],
+            tool_calls=outcome["tool_calls"],
         )
 
     async def generate_chat_completion(
@@ -719,6 +1041,9 @@ class LMStudioClient:
         stop_tokens: Optional[List[str]] = None,
         model_name: Optional[str] = None,
         images: Optional[List[str]] = None,
+        stream_timeout: Optional[float] = None,
+        stream_retries: Optional[int] = None,
+        tools: Optional[List[Dict[str, Any]]] = None,
     ) -> GenerationResult:
         """Send a chat completion request with a pre-built messages array.
 
@@ -774,31 +1099,28 @@ class LMStudioClient:
         prompt_tokens_est = int(len(prompt_text) / _TOKEN_CHARS_ESTIMATE)
 
         payload = self._build_stream_payload(
-            model_name, final_messages, temperature, max_tokens, stop_tokens
+            model_name, final_messages, temperature, max_tokens, stop_tokens, tools=tools
         )
 
         # Reset repetition detection
         self._reset_rep_state()
 
-        (
-            full_text,
-            thinking_content,
-            prompt_tokens_est,
-            completion_tokens_est,
-            ttft,
-            first_chunk_received,
-            total_time,
-        ) = await self._stream_chat(url, payload, prompt_tokens_est, model_name)
+        outcome = await self._stream_chat(
+            url, payload, prompt_tokens_est, model_name,
+            read_timeout=stream_timeout, max_retries=stream_retries,
+        )
 
         return self._assemble_result(
             model_name,
-            full_text,
-            thinking_content,
-            prompt_tokens_est,
-            completion_tokens_est,
-            ttft,
-            first_chunk_received,
-            total_time,
+            outcome["full_text"],
+            outcome["thinking_content"],
+            outcome["prompt_tokens"],
+            outcome["completion_tokens"],
+            outcome["ttft"],
+            outcome["first_chunk_received"],
+            outcome["total_time"],
             self._parse_reasoning_and_answer,
+            stop_reason=outcome["finish_reason"],
+            tool_calls=outcome["tool_calls"],
         )
 

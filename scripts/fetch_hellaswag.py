@@ -1,5 +1,6 @@
 """Download HellaSWAG dataset from HuggingFace (validation split, 10,042 samples)."""
-import json, sys
+import json
+import sys
 from pathlib import Path
 
 try:

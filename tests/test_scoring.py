@@ -1,5 +1,4 @@
 """Tests for backend/benchmarks/scoring.py — shared MCQ/code/exact/free-form scorers."""
-import pytest
 from backend.benchmarks.scoring import (
     normalize_code_answer,
     score_mcq,

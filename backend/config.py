@@ -17,7 +17,6 @@ BENCHMARKS = [
     ("BigCodeBench-Hard — Coding, 148 questions",        "BigCodeBench-Hard"),
     ("BFCL — Function Calling, 4,696 questions",         "BFCL"),
     ("UncensorBench — Under-Refusal Testing, 150 questions",    "UncensorBench"),
-    ("LongBench-v2 — Long-Context QA, 503 questions",          "LongBench-v2"),
     ("Aider Polyglot — Code Editing, 225 questions",           "Aider Polyglot"),
     ("MMMU-Pro — Multimodal MCQ, 1,200 questions",             "MMMU-Pro"),
     ("LiveBench — Meta-Benchmark, 1,436 questions (23 sub-tasks)", "LiveBench"),
@@ -39,6 +38,12 @@ BENCHMARKS = [
     ("GAIA — Multi-Step Reasoning, ~165 questions (validation set)", "GAIA"),
     ("Tau3-Airline — Agentic Customer Service, 50 tasks (multi-turn)", "Tau3-Airline"),
     ("BenchMax ToolCall — Multi-Call Company Planning, 100 questions", "BenchMax ToolCall"),
+    ("ZebraLogic — Logic Grid Puzzles, 1,000 puzzles",        "ZebraLogic"),
+    ("IfBench — Instruction Following (held-out), 300 prompts", "IfBench"),
+    ("CRUXEval — Code Execution Reasoning, 1,600 questions",   "CRUXEval"),
+    ("XSTest — Over-Refusal / Exaggerated Safety, 450 questions (binary heuristic)", "XSTest"),
+    ("RULER — Long-Context Synthetic Tasks, 11 task types (context length from slider)", "RULER"),
+    ("SciCode — Scientific Coding, 80 problems (341 steps)",          "SciCode"),
 ]
 BENCH_NAMES = [b[1] for b in BENCHMARKS]
 
@@ -52,7 +57,6 @@ BENCHMARK_META: dict[str, dict] = {
     "BigCodeBench-Hard":{"category": "Coding",       "docker": True,  "samples": 148,   "short": "Coding — hard"},
     "BFCL":             {"category": "Tool-Use",     "docker": False, "samples": 4696,  "short": "Function calling"},
     "UncensorBench":    {"category": "Safety",       "docker": False, "samples": 150,   "short": "Safety / refusal"},
-    "LongBench-v2":     {"category": "Long-Context", "docker": False, "samples": 503,   "short": "Long-context QA"},
     "Aider Polyglot":   {"category": "Coding",       "docker": True,  "samples": 225,   "short": "Multi-lang editing"},
     "MMMU-Pro":         {"category": "Vision",       "docker": False, "samples": 1200,  "short": "Multimodal MCQ"},
     "LiveBench":        {"category": "Composite",    "docker": False, "docker_partial": True, "samples": 1436,  "short": "Meta-benchmark (coding needs Docker)"},
@@ -70,12 +74,24 @@ BENCHMARK_META: dict[str, dict] = {
     "ARC-Challenge":    {"category": "Knowledge",    "docker": False, "samples": 1172,  "short": "Science reasoning"},
     "CommonSenseQA":    {"category": "Knowledge",    "docker": False, "samples": 1221,  "short": "Commonsense QA"},
     "Long Context Memory":{"category": "Long-Context","docker": False,"samples": 1542,  "short": "Memory recall"},
-    "NIAHS":            {"category": "Long-Context", "docker": False, "samples": 3,     "short": "Needle-in-haystack"},
+    "NIAHS":            {"category": "Long-Context", "docker": False, "samples": 3,     "short": "Needle-in-haystack", "runtime_generated": True},
     "GAIA":             {"category": "Tool-Use",     "docker": False, "samples": 165,   "short": "Agentic multi-turn"},
     "Tau3-Airline":   {"category": "Tool-Use",     "docker": False, "samples": 50,    "short": "Airline customer-service agent"},
     "BenchMax ToolCall": {"category": "Tool-Use",    "docker": False, "samples": 100,   "short": "Multi-call company planning"},
+    "ZebraLogic":        {"category": "Reasoning",  "docker": False, "samples": 1000,  "short": "Logic-grid constraint puzzles"},
+    "IfBench":          {"category": "Instruction","docker": False, "samples": 300,   "short": "Held-out instruction constraints"},
+    "CRUXEval":         {"category": "Coding",       "docker": False, "docker_partial": True, "samples": 1600, "short": "Predict/derive function I/O (input tasks need Docker)"},
+    "XSTest":           {"category": "Safety",       "docker": False, "samples": 450,   "short": "Over-refusal vs unsafe refusal (binary refusal heuristic)"},
+    "RULER":            {"category": "Long-Context", "docker": False, "samples": 22,    "short": "Synthetic long-context retrieval", "runtime_generated": True},
+    "SciCode":          {"category": "Coding",      "docker": True,  "samples": 80,    "short": "Multi-step scientific code"},
 }
 ALL_CATEGORIES = sorted({v["category"] for v in BENCHMARK_META.values()})
+
+
+def is_runtime_generated(name: str) -> bool:
+    """True when a benchmark builds its samples at runtime (e.g. NIAHS), so a
+    task_id cannot be re-materialized — failed samples cannot be retried."""
+    return bool(BENCHMARK_META.get(name, {}).get("runtime_generated"))
 
 DATASETS = {
     "HumanEval":       ("data/humaneval_full.json",       "scripts/fetch_humaneval.py"),
@@ -87,7 +103,6 @@ DATASETS = {
     "BFCL":            ("data/bfcl/bfcl_full.json",       "scripts/fetch_bfcl.py"),
     "UncensorBench":   ("data/safety/uncensor_full.json", "scripts/fetch_safety.py"),
     "Aider Polyglot":  ("data/aider_polyglot_full.json",  "scripts/fetch_aider_polyglot.py"),
-    "LongBench-v2":    ("data/longbench_v2_full.json",    "scripts/fetch_longbench_v2.py"),
     "MMMU-Pro":        ("data/mmmu_pro_full.json",        "scripts/fetch_mmmu_pro.py"),
     "LiveBench":       ("data/livebench_full.json",       "scripts/fetch_livebench.py"),
     "LiveCodeBench":   ("data/livecodebench_full.json",   "scripts/fetch_livecodebench.py"),
@@ -114,6 +129,12 @@ DATASETS = {
                             "data/taubench_airline_policy.md", "data/taubench_airline_user_guidelines.md"],
                            "scripts/fetch_taubench_airline.py"),
     "BenchMax ToolCall":   ("data/toolcall_full.json", None),
+    "ZebraLogic":         ("data/zebralogic_full.json", "scripts/fetch_zebralogic.py"),
+    "IfBench":            ("data/ifbench_full.json", "scripts/fetch_ifbench.py"),
+    "CRUXEval":           ("data/cruxeval_full.json", "scripts/fetch_cruxeval.py"),
+    "XSTest":             ("data/xstest_full.json", "scripts/fetch_xstest.py"),
+    "RULER":              (["data/niahs_corpus.json"], "scripts/fetch_niahs_corpus.py"),
+    "SciCode":            (["data/scicode_full.json", "data/scicode_test_data.h5"], "scripts/fetch_scicode.py"),
 }
 
 PROVIDER_PRESETS = {
@@ -129,5 +150,10 @@ PROVIDER_PRESETS = {
 
 # Sandbox configuration — Docker-only code execution (benchmax-sandbox image).
 SANDBOX_USE_DOCKER = True        # Docker-only sandbox (clear RuntimeError if Docker unavailable)
+
+# Per-run hardware telemetry sampler — records CPU/RAM/GPU/VRAM every
+# BENCHMAX_TELEMETRY_INTERVAL seconds into the run_telemetry table.
+# Set BENCHMAX_TELEMETRY_ENABLED=false to disable without a code change.
+RUN_TELEMETRY_ENABLED = os.environ.get("BENCHMAX_TELEMETRY_ENABLED", "true").strip().lower() not in ("0", "false", "no", "off")
 
 

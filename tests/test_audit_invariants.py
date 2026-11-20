@@ -1,0 +1,218 @@
+"""Mechanical audit invariants - the anti-skip net required by COC rules 25-34.
+
+Born from the runs 67/68 think-block scoring bug (2026-11-15): reasoning-model
+think text was scored as the model's answer. Every benchmark module passed its
+output into the scorers correctly in isolation, and unit tests stayed green
+because their mocks shared the same assumption (raw == answer). The bug lived
+at the call sites.
+
+COC rule 33: once a bug of a class is found, it becomes a permanent mechanical
+check here. If you fix a bug of a new "seam" class, add an invariant for it.
+
+What is enforced:
+  1. Anti-skip roster - every benchmark module is pinned and scanned; a
+     renamed/deleted module fails loudly instead of silently shrinking audits.
+  2. No scorer call site anywhere under backend/benchmarks may pass text that
+     smells like a raw response (raw / raw_response / generation.get).
+  3. The fallback idiom `answer_content or raw_response` (empty answer silently
+     re-polluted with think text) is banned in benchmarks.
+  4. Every module that calls the scorers / get_scorer imports answer_text
+     (the think-stripped answer helper), so it had to choose a scored text.
+  5. The benchmarks that gained the no-answer marker still wire it (empty answer
+     is a first-class outcome, never a silent pass/fail).
+  6. Reasoning-model test fixtures exist (raw != answer); a mock that mirrors
+     the code under test proves nothing.
+  7. The Audit Protocol section exists in CODE_OF_CONDUCT.md (canary against
+     accidental deletion).
+  8. response_tokens is EXCLUSIVE of thinking_tokens - every consumer
+     (stacked UI chart, live stats, SQL aggregates) reconstructs the
+     completion total as thinking + response. Born from the double-count
+     bug: response_tokens was set to completion_tokens_est, so every
+     reasoning-model run reported Thinking + Response > actual output.
+  9. No backend string that the React UI renders as a text node may carry
+     markdown (**bold** or `code` spans). The old Gradio frontend rendered
+     these as markdown; React does not, so they printed literally. Born from
+     run status_md showing "**HumanEval** — RUNNING", then the History run
+     summary showing "**Run 10 — HumanEval**" / "Status: **COMPLETED**".
+"""
+import re
+import pathlib
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+BACKEND = ROOT / "backend" / "benchmarks"
+COC = ROOT / "CODE_OF_CONDUCT.md"
+THINK_FIXTURES = ROOT / "tests" / "test_think_scoring.py"
+
+# Pinned roster (anti-skip): the modules that carry LLM-output handling.
+# If any of these disappears or is renamed, this test fails - so an "audit"
+# can never silently cover less than the expected surface.
+PINNED_MODULES = {
+    "aime.py", "arc.py", "base.py", "bfcl.py", "bigcodebench.py",
+    "code_bench.py", "commonsenseqa.py", "cruxeval.py", "custom.py",
+    "gaia.py", "hellaswag.py", "humaneval.py", "ifbench.py", "ifeval.py",
+    "lite.py", "livebench.py", "livecodebench.py", "long_context_memory.py",
+    "mcq.py", "mmlu_pro.py", "mmmu_pro.py", "niahs.py",
+    "personal.py", "ruler.py", "scicode.py", "scorer_base.py", "speed_test.py",
+    "taubench_airline.py", "tectonic.py", "toolcall.py", "truthfulqa.py",
+    "uncensor.py", "winogrande.py", "xstest.py", "zebralogic.py",
+}
+
+SCORER_NAMES = (
+    "score_sample", "score_mcq", "score_mcq_multi", "score_exact",
+    "score_exact_multi", "score_code", "score_constraints",
+    "score_free_form", "get_scorer",
+)
+
+RAW_ARGUMENT_RE = re.compile(r"\braw(_response)?\b|generation\.get\(|_extract\(sample\.get")
+RAW_FALLBACK_RE = re.compile(
+    r"(or\s+(gen|generation)\.get\(\s*[\"']raw_response|"
+    r"answer_content[\"']?\s*or\s*raw_response|"
+    r"else\s*gen\.get\(\s*[\"']raw_response)"
+)
+
+
+def benchmark_files():
+    return {p.name: p for p in BACKEND.glob("*.py")}
+
+
+def _extract_call_args(src: str, fname: str):
+    """Yield the argument text of each `fname(...)` call (string/paren aware)."""
+    for m in re.finditer(r"\b" + re.escape(fname) + r"\s*\(", src):
+        i, depth, instr = m.end(), 1, None
+        j = i
+        while j < len(src) and depth:
+            ch = src[j]
+            if instr:
+                if ch == instr and src[j - 1] != "\\":
+                    instr = None
+            else:
+                if ch in "\"'`":
+                    instr = ch
+                elif ch == "(":
+                    depth += 1
+                elif ch == ")":
+                    depth -= 1
+            j += 1
+        yield src[i:j - 1]
+
+
+def test_anti_skip_roster():
+    files = benchmark_files()
+    missing = PINNED_MODULES - set(files)
+    assert not missing, f"pinned benchmark modules vanished: {sorted(missing)}"
+    assert len(files) >= len(PINNED_MODULES)
+
+
+def test_scorer_call_sites_never_take_raw_response():
+    offenders = []
+    for name, path in benchmark_files().items():
+        if name == "scoring.py":
+            continue
+        src = path.read_text(encoding="utf-8")
+        for fn in SCORER_NAMES:
+            for args in _extract_call_args(src, fn):
+                if RAW_ARGUMENT_RE.search(args):
+                    offenders.append(f"{name}: {fn}({args[:120]}...)")
+    assert not offenders, "scorer call sites passing raw-ish text:\n" + "\n".join(offenders)
+
+
+def test_no_raw_fallback_idiom_in_benchmarks():
+    offenders = []
+    for name, path in benchmark_files().items():
+        src = path.read_text(encoding="utf-8")
+        for m in RAW_FALLBACK_RE.finditer(src):
+            offenders.append(f"{name}: {src[max(0, m.start()-40):m.end()+20]!r}")
+    assert not offenders, (
+        "answer_content-or-raw_response fallback re-pollutes scoring with the "
+        "think block:\n" + "\n".join(offenders)
+    )
+
+
+def test_scorer_consumers_import_answer_text():
+    missing = []
+    for name, path in benchmark_files().items():
+        if name in ("scoring.py", "base.py"):
+            continue
+        src = path.read_text(encoding="utf-8")
+        uses_scorer = any(
+            fn in src for fn in
+            ("score_sample(", "score_mcq(", "score_exact(", "score_code(",
+             "score_constraints(", "get_scorer(")
+        )
+        if uses_scorer and "answer_text" not in src:
+            missing.append(name)
+    assert not missing, f"scorer consumers must import answer_text: {missing}"
+
+
+def test_empty_answer_path_is_wired():
+    for name in ("personal.py", "scorer_base.py", "tectonic.py", "custom.py", "uncensor.py"):
+        src = (BACKEND / name).read_text(encoding="utf-8")
+        assert "no_answer" in src, f"{name} lost its empty-answer (cut-off thinking) path"
+
+
+def test_reasoning_model_fixtures_exist():
+    src = THINK_FIXTURES.read_text(encoding="utf-8")
+    assert "<think>" in src and "</think>" in src, (
+        "tests/test_think_scoring.py must contain a reasoning-model fixture "
+        "(think-wrapped raw where raw != answer), otherwise the suite can "
+        "reproduce the green-but-wrong state"
+    )
+
+
+def test_coc_audit_protocol_present():
+    src = COC.read_text(encoding="utf-8")
+    assert "## Audit Protocol" in src, "COC Audit Protocol section was removed or renamed"
+    for rule in range(25, 35):
+        assert f"{rule}." in src, f"COC Audit Protocol rule {rule} is missing"
+
+
+def test_response_tokens_exclusive_of_thinking():
+    """response_tokens must be the answer-only share: thinking + response
+    reconstructs the completion total (capped at the clamp edge)."""
+    from backend.lm_studio.client import LMStudioClient
+
+    # API reported usage + server-side reasoning split (the common path).
+    out = LMStudioClient._assemble_result(
+        "m", "final answer", "t" * 400, 8, 400, 0.5, True, 2.0, lambda t: ("", t))
+    assert out["thinking_tokens"] + out["response_tokens"] == 400
+    assert out["response_tokens"] < 400, "response_tokens re-absorbed the thinking share"
+
+    # Usage + no reasoning: everything is answer.
+    out = LMStudioClient._assemble_result(
+        "m", "hello", "", 8, 4, 0.5, True, 1.0, lambda t: ("", t))
+    assert (out["thinking_tokens"], out["response_tokens"]) == (0, 4)
+
+    # No usage (char-estimate path): non-empty parts never report 0 tokens.
+    out = LMStudioClient._assemble_result(
+        "m", "OK", "", 8, 0, 0.5, True, 1.0, lambda t: ("", t))
+    assert out["response_tokens"] == 1
+    out = LMStudioClient._assemble_result(
+        "m", "", "why", 8, 0, 0.5, True, 1.0, lambda t: ("", t))
+    assert out["thinking_tokens"] == 1 and out["response_tokens"] == 0
+
+    # No usage + literal <think> tags recovered by the parser: both shares >= 1.
+    full = "<think>reasoning here</think>The answer is 42"
+    out = LMStudioClient._assemble_result(
+        "m", full, "", 8, 0, 0.5, True, 1.0,
+        lambda t: (t.split("</think>")[0].replace("<think>", ""),
+                   t.split("</think>")[1].strip()))
+    assert out["thinking_tokens"] >= 1 and out["response_tokens"] >= 1
+
+
+def _source_lines(path, anchor, count):
+    """The `count` lines starting at the first line containing `anchor`."""
+    lines = (ROOT / path).read_text(encoding="utf-8").splitlines()
+    i = next(idx for idx, line in enumerate(lines) if anchor in line)
+    return "\n".join(lines[i:i + count])
+
+
+def test_ui_rendered_backend_strings_have_no_markdown():
+    """The React UI renders these strings as plain text, so ** and ` would
+    print as literal characters (see invariant 9 in the module docstring)."""
+    chunks = {
+        "reads.summary": _source_lines("backend/ops/reads.py", "summary = (", 14),
+        "stats.status_md": _source_lines("backend/ops/stats.py", '"status_md": f"', 4),
+    }
+    for label, chunk in chunks.items():
+        assert "**" not in chunk, f"{label} carries markdown bold"
+        assert "`" not in chunk, f"{label} carries markdown code spans"

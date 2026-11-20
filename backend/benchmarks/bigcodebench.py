@@ -3,6 +3,7 @@ import re
 import textwrap
 from typing import Dict, Any, List
 from backend.benchmarks.base import BaseBenchmark
+from backend.benchmarks.scoring import answer_text, NO_ANSWER_ERROR
 from backend.benchmarks.humaneval import extract_python_code
 from backend.sandbox.safe_executor import check_correctness_bigcodebench
 
@@ -100,16 +101,9 @@ class BigCodeBenchBenchmark(BaseBenchmark):
 
         generation = await self._generate(prompt, params, model_name, stop_tokens=["\nif __name__"])
 
-        raw_response = generation["raw_response"]
-        answer_content = generation["answer_content"]
-
+        # Grade only the think-stripped answer — never the reasoning stream.
+        answer_content, no_answer = answer_text(generation)
         raw_code = extract_python_code(answer_content, entry_point)
-        if not raw_code:
-            raw_code = extract_python_code(raw_response, entry_point)
-        if not raw_code:
-            thinking = generation.get("thinking_content", "")
-            if thinking:
-                raw_code = extract_python_code(thinking, entry_point)
 
         label = "BigCodeBench-Hard" if self.hard else "BigCodeBench"
         scoring = {"category": label}
@@ -117,7 +111,7 @@ class BigCodeBenchBenchmark(BaseBenchmark):
         extracted_code = _prepare_bcb_code(raw_code or "", entry_point, prompt)
         if not extracted_code:
             return self._result(prompt, generation, extracted_code=raw_code or "",
-                                error_message="No valid code extracted",
+                                error_message=NO_ANSWER_ERROR if no_answer else "No valid code extracted",
                                 scoring_details=scoring)
 
         if not test_suite or not test_suite.strip():
@@ -132,7 +126,6 @@ class BigCodeBenchBenchmark(BaseBenchmark):
                 code=extracted_code,
                 test_code=test_suite,
                 timeout=timeout,
-                block_child_processes=False,
                 block_network=False,
             )
             correct = result["passed"]
@@ -141,6 +134,11 @@ class BigCodeBenchBenchmark(BaseBenchmark):
                 error_msg = "; ".join(d[:500] for d in result["details"][:3])[:1500]
             elif error_msg:
                 error_msg = error_msg[:1500]
+        except RuntimeError as e:
+            return self._result(prompt, generation, extracted_code=extracted_code,
+                                error_message=f"Skipped: {e}",
+                                scoring_details={**scoring, "skipped": True,
+                                                 "skip_reason": "docker_unavailable"})
         except Exception as e:
             return self._result(prompt, generation, extracted_code=extracted_code,
                                 error_message=f"Execution error: {str(e)[:500]}",

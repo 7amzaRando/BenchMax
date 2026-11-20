@@ -2,6 +2,7 @@ import re
 import logging
 from typing import Dict, Any, List
 from backend.benchmarks.base import BaseBenchmark
+from backend.benchmarks.scoring import answer_text
 
 logger = logging.getLogger(__name__)
 
@@ -17,22 +18,19 @@ def extract_aime_answer(text: str) -> int:
     matches = re.findall(r'[Aa]nswer\s*:\s*(\d+)', text)
     if matches:
         val = int(matches[-1])
-        if 0 <= val <= 999:
-            return val
+        return val if 0 <= val <= 999 else -1
 
     # Pattern 2: \boxed{N} or boxed{N}
     matches = re.findall(r'\\{0,2}boxed\{(\d+)\}', text)
     if matches:
         val = int(matches[-1])
-        if 0 <= val <= 999:
-            return val
+        return val if 0 <= val <= 999 else -1
 
     # Pattern 3: "The answer is N" or "N is the answer"
     matches = re.findall(r'(?:answer|result|value)\s+is\s+(\d+)', text, re.IGNORECASE)
     if matches:
         val = int(matches[-1])
-        if 0 <= val <= 999:
-            return val
+        return val if 0 <= val <= 999 else -1
 
     # Pattern 4: Last integer 0-999 in the response
     all_nums = re.findall(r'(?<!\d)(\d+)(?!\d)', text)
@@ -61,9 +59,18 @@ class AIMEBenchmark(BaseBenchmark):
 
         gen = await self._generate(prompt, params, model_name)
 
-        answer_content = (gen.get("answer_content") or gen.get("raw_response", "")).strip()
-        extracted = extract_aime_answer(answer_content)
-        expected = int(sample.get("answer", "0"))
+        answer_content, no_answer = answer_text(gen)
+        raw_expected = sample.get("answer")
+        if raw_expected is None or str(raw_expected).strip() == "":
+            return self._result(
+                prompt, gen,
+                extracted_code=answer_content,
+                correct=False,
+                error_message="Dataset error: missing answer",
+                scoring_details={"category": "AIME", "dataset_error": True},
+            )
+        extracted = extract_aime_answer(answer_content) if not no_answer else -1
+        expected = int(raw_expected)
         correct = extracted == expected
 
         error_msg = None

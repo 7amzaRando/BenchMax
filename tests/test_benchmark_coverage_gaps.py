@@ -1,11 +1,11 @@
-"""Coverage-gap tests for 9 benchmark modules with zero dedicated scoring tests.
+"""Coverage-gap tests for benchmark modules with zero dedicated scoring tests.
 
 Pure unit tests — no Docker, no LM Studio required.
 Follows tests/test_benchmark_sweep_fixes.py + tests/test_benchmarks.py patterns:
 MagicMock() db + MagicMock() client with generate_completion mocked to canned
 responses, then evaluate_sample() asserted on correct True/False.
 
-Covers: longbench_v2, personal, code_bench, reason_bench, tectonic,
+Covers: personal, code_bench, reason_bench, tectonic,
 hellaswag, winogrande, commonsenseqa, scorer_base (+ thin: mmmu_pro, lite,
 arc, toolcall, long_context_memory).
 """
@@ -41,53 +41,6 @@ def _bench(cls, response):
 
 
 _PARAMS = {"temperature": 0.0, "max_completion_tokens": 10}
-
-
-# ── longbench_v2: A-D extraction + truncation ───────────────────────
-
-class TestLongBenchV2:
-    def _sample(self, **kw):
-        base = {
-            "task_id": "lb/0",
-            "context": "Some long context about Paris.",
-            "question": "What city?",
-            "choice_A": "Paris", "choice_B": "London",
-            "choice_C": "Rome", "choice_D": "Madrid",
-            "answer": "A",
-            "domain": "qa",
-        }
-        base.update(kw)
-        return base
-
-    def test_correct(self):
-        from backend.benchmarks.longbench_v2 import LongBenchV2Benchmark
-        bench = _bench(LongBenchV2Benchmark, "A")
-        res = _run_async(bench.evaluate_sample(self._sample(), _PARAMS, "t"))
-        assert res["correct"] is True
-
-    def test_wrong(self):
-        from backend.benchmarks.longbench_v2 import LongBenchV2Benchmark
-        bench = _bench(LongBenchV2Benchmark, "C")
-        res = _run_async(bench.evaluate_sample(self._sample(), _PARAMS, "t"))
-        assert res["correct"] is False
-
-    def test_empty_fails(self):
-        from backend.benchmarks.longbench_v2 import LongBenchV2Benchmark
-        bench = _bench(LongBenchV2Benchmark, "")
-        res = _run_async(bench.evaluate_sample(self._sample(), _PARAMS, "t"))
-        assert res["correct"] is False
-
-    def test_truncation_path(self):
-        from backend.benchmarks.longbench_v2 import LongBenchV2Benchmark
-        bench = _bench(LongBenchV2Benchmark, "B")
-        big = "x" * 5000
-        sample = self._sample(context=big, answer="B")
-        res = _run_async(bench.evaluate_sample(
-            sample, {"temperature": 0.0, "max_completion_tokens": 10,
-                     "max_context_tokens": 100}, "t"))
-        assert res["correct"] is True
-        # Truncated prompt must be shorter than the raw 5000-char context.
-        assert len(res["prompt"]) < 5000
 
 
 # ── personal: category handling + .get hardening ────────────────────

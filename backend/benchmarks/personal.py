@@ -4,7 +4,7 @@ from typing import Dict, Any, List
 from sqlalchemy.orm import Session
 
 from backend.benchmarks.base import BaseBenchmark
-from backend.benchmarks.scoring import score_sample
+from backend.benchmarks.scoring import score_sample, answer_text, NO_ANSWER_ERROR
 from backend.lm_studio.client import LMStudioClient
 from backend.database import Run, Result
 
@@ -17,7 +17,6 @@ DIMENSIONS = [
     {"name": "Math",              "weight": 25},
     {"name": "Logic",             "weight": 20},
 ]
-CATEGORY_MAP = {d["name"]: d for d in DIMENSIONS}
 
 
 class BenchMaxPersonalBenchmark(BaseBenchmark):
@@ -30,16 +29,21 @@ class BenchMaxPersonalBenchmark(BaseBenchmark):
 
     async def evaluate_sample(self, sample: Dict[str, Any], params: Dict[str, Any], model_name: str) -> Dict[str, Any]:
         gen = await self._generate(sample.get("prompt", ""), params, model_name)
-        raw = gen.get("raw_response", "")
-        correct, error_msg = score_sample(raw, sample)
+        response, no_answer = answer_text(gen)
+        correct, error_msg = score_sample(response, sample)
+        if no_answer:
+            error_msg = NO_ANSWER_ERROR
         cat = sample.get("category", "unknown")
+        details = {"category": cat}
+        if no_answer:
+            details["no_answer"] = True
 
         return self._result(
             sample.get("prompt", ""), gen,
-            extracted_code=raw,
+            extracted_code=response,
             correct=correct,
             error_message=error_msg or None,
-            scoring_details={"category": cat},
+            scoring_details=details,
         )
 
     async def run_evaluation(self, run_id: int, params: Dict[str, Any]) -> None:
@@ -54,6 +58,11 @@ class BenchMaxPersonalBenchmark(BaseBenchmark):
                 if s.get("task_id"):
                     task_to_cat[s["task_id"]] = s.get("category", "Knowledge")
             for r in result_rows:
+                # Aggregate pseudo-rows are not graded samples — tallying them
+                # would inflate BMS (e.g. re-finalization after a retry-in-place
+                # pass counts personal_bms_score into Knowledge).
+                if r.task_id in ("personal_bms_score", "lite_bms_score", "tectonic_bms_score"):
+                    continue
                 cat = task_to_cat.get(r.task_id, "Knowledge")
                 dim_results.setdefault(cat, []).append(r.correct)
 

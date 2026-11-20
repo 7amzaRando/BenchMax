@@ -1,5 +1,6 @@
 """Download the AIME dataset from Hugging Face (AI-MO/aimo-validation-aime)."""
-import json, sys
+import json
+import sys
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).parents[1]

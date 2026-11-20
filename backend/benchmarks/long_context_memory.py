@@ -2,6 +2,7 @@ import re
 import logging
 from typing import Dict, Any, List
 from backend.benchmarks.base import BaseBenchmark
+from backend.benchmarks.scoring import answer_text
 
 logger = logging.getLogger(__name__)
 
@@ -40,8 +41,7 @@ class LongContextMemoryBenchmark(BaseBenchmark):
 
         gen = await self._generate(prompt, params, model_name)
 
-        ac = gen.get("answer_content", "").strip()
-        response = (ac if ac else gen.get("raw_response", "")).strip()
+        response, _no_answer = answer_text(gen)
         expected = sample.get("answer", "")
 
         norm_response = _normalize_answer(response)

@@ -1,5 +1,6 @@
 """Download the IFEval dataset from Hugging Face."""
-import json, sys
+import json
+import sys
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).parents[1]

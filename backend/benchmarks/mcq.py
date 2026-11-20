@@ -2,7 +2,7 @@ import logging
 import string as string_module
 from typing import Dict, Any, List
 from backend.benchmarks.base import BaseBenchmark
-from backend.benchmarks.scoring import _expand_valid_letters, score_mcq
+from backend.benchmarks.scoring import _expand_valid_letters, score_mcq, answer_text
 
 logger = logging.getLogger(__name__)
 
@@ -22,14 +22,14 @@ class GenericMCQBenchmark(BaseBenchmark):
     async def evaluate_sample(self, sample: Dict[str, Any], params: Dict[str, Any], model_name: str) -> Dict[str, Any]:
         options = sample.get("options", [])
         prompt = f"{sample.get('question', '')}\n\nOptions:\n"
-        for letter, opt in zip(self.valid_letters, options):
+        letters = list(string_module.ascii_uppercase[:len(options)])
+        for letter, opt in zip(letters, options):
             prompt += f"  {letter}. {opt}\n"
         prompt += "\nAnswer with only the letter of the correct option."
 
         gen = await self._generate(prompt, params, model_name)
 
-        ac = gen.get("answer_content", "").strip()
-        answer_content = (ac if ac else gen.get("raw_response", "")).strip()
+        answer_content, _no_answer = answer_text(gen)
         # Option universe = letters actually shown (options count), capped by
         # the benchmark's valid_letters. A stray letter from prose outside the
         # shown options can no longer count as (or spoil) the answer.

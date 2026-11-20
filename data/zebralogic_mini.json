@@ -1,0 +1,242 @@
+[
+  {
+    "task_id": "zebralogic/lgp-test-2x2-33",
+    "prompt": "There are 2 houses, numbered 1 to 2 from left to right, as seen from across the street. Each house is occupied by a different person. Each house has a unique attribute for each of the following characteristics:\n - Each person has a unique name: `Eric`, `Arnold`\n - Each person has a unique type of pet: `dog`, `cat`\n\n## Clues:\n1. Eric is somewhere to the left of Arnold.\n2. The person who owns a dog is not in the first house.\n\n\n['House', 'Name', 'Pet']\nSolve the puzzle. Output ONLY a JSON object with this exact shape:\n{\"header\": [\"House\", \"Name\", ...], \"rows\": [[\"1\", ...], [\"2\", ...], ...]}",
+    "size": "2*2",
+    "category": "2x2",
+    "solution": {
+      "header": [
+        "House",
+        "Name",
+        "Pet"
+      ],
+      "rows": [
+        [
+          "1",
+          "Eric",
+          "cat"
+        ],
+        [
+          "2",
+          "Arnold",
+          "dog"
+        ]
+      ]
+    },
+    "puzzle_id": "lgp-test-2x2-33"
+  },
+  {
+    "task_id": "zebralogic/lgp-test-3x3-24",
+    "prompt": "There are 3 houses, numbered 1 to 3 from left to right, as seen from across the street. Each house is occupied by a different person. Each house has a unique attribute for each of the following characteristics:\n - Each person has a unique name: `Peter`, `Eric`, `Arnold`\n - Each person has a favorite color: `red`, `white`, `yellow`\n - Each mother is accompanied by their child: `Fred`, `Meredith`, `Bella`\n\n## Clues:\n1. Arnold is the person whose favorite color is red.\n2. The person's child is named Fred is somewhere to the left of Eric.\n3. The person whose favorite color is red is in the second house.\n4. The person's child is named Bella is in the first house.\n5. The person who loves white is the person's child is named Meredith.\n\n\n['House', 'Name', 'Color', 'Children']\nSolve the puzzle. Output ONLY a JSON object with this exact shape:\n{\"header\": [\"House\", \"Name\", ...], \"rows\": [[\"1\", ...], [\"2\", ...], ...]}",
+    "size": "3*3",
+    "category": "3x3",
+    "solution": {
+      "header": [
+        "House",
+        "Name",
+        "Color",
+        "Children"
+      ],
+      "rows": [
+        [
+          "1",
+          "Peter",
+          "yellow",
+          "Bella"
+        ],
+        [
+          "2",
+          "Arnold",
+          "red",
+          "Fred"
+        ],
+        [
+          "3",
+          "Eric",
+          "white",
+          "Meredith"
+        ]
+      ]
+    },
+    "puzzle_id": "lgp-test-3x3-24"
+  },
+  {
+    "task_id": "zebralogic/lgp-test-4x4-27",
+    "prompt": "There are 4 houses, numbered 1 to 4 from left to right, as seen from across the street. Each house is occupied by a different person. Each house has a unique attribute for each of the following characteristics:\n - Each person has a unique name: `Alice`, `Eric`, `Arnold`, `Peter`\n - Each person has an occupation: `artist`, `engineer`, `teacher`, `doctor`\n - People have unique favorite book genres: `fantasy`, `science fiction`, `mystery`, `romance`\n - People use unique phone models: `google pixel 6`, `iphone 13`, `oneplus 9`, `samsung galaxy s21`\n\n## Clues:\n1. The person who is an engineer is directly left of the person who uses a Samsung Galaxy S21.\n2. The person who loves fantasy books is in the second house.\n3. Alice is not in the second house.\n4. Eric is the person who is a teacher.\n5. The person who uses a Samsung Galaxy S21 is the person who loves fantasy books.\n6. The person who uses an iPhone 13 is the person who loves science fiction books.\n7. The person who loves science fiction books is somewhere to the left of the person who uses a OnePlus 9.\n8. The person who uses a OnePlus 9 is Arnold.\n9. The person who is a doctor is the person who loves mystery books.\n10. The person who uses an iPhone 13 is the person who is a teacher.\n\n\n['House', 'Name', 'Occupation', 'BookGenre', 'PhoneModel']\nSolve the puzzle. Output ONLY a JSON object with this exact shape:\n{\"header\": [\"House\", \"Name\", ...], \"rows\": [[\"1\", ...], [\"2\", ...], ...]}",
+    "size": "4*4",
+    "category": "4x4",
+    "solution": {
+      "header": [
+        "House",
+        "Name",
+        "Occupation",
+        "BookGenre",
+        "PhoneModel"
+      ],
+      "rows": [
+        [
+          "1",
+          "Alice",
+          "engineer",
+          "romance",
+          "google pixel 6"
+        ],
+        [
+          "2",
+          "Peter",
+          "artist",
+          "fantasy",
+          "samsung galaxy s21"
+        ],
+        [
+          "3",
+          "Eric",
+          "teacher",
+          "science fiction",
+          "iphone 13"
+        ],
+        [
+          "4",
+          "Arnold",
+          "doctor",
+          "mystery",
+          "oneplus 9"
+        ]
+      ]
+    },
+    "puzzle_id": "lgp-test-4x4-27"
+  },
+  {
+    "task_id": "zebralogic/lgp-test-5x5-30",
+    "prompt": "There are 5 houses, numbered 1 to 5 from left to right, as seen from across the street. Each house is occupied by a different person. Each house has a unique attribute for each of the following characteristics:\n - Each person has a unique name: `Alice`, `Peter`, `Bob`, `Eric`, `Arnold`\n - Each person has a unique level of education: `master`, `bachelor`, `doctorate`, `high school`, `associate`\n - Each person has a favorite color: `yellow`, `green`, `blue`, `red`, `white`\n - Each person prefers a unique type of vacation: `mountain`, `camping`, `cruise`, `beach`, `city`\n - People use unique phone models: `huawei p50`, `google pixel 6`, `iphone 13`, `oneplus 9`, `samsung galaxy s21`\n\n## Clues:\n1. Alice is the person with a master's degree.\n2. The person who uses a OnePlus 9 is the person with a doctorate.\n3. The person who loves blue is somewhere to the left of Bob.\n4. The person who prefers city breaks is Peter.\n5. The person who loves beach vacations is the person whose favorite color is green.\n6. The person who loves white is the person who uses an iPhone 13.\n7. The person who uses a OnePlus 9 is the person who enjoys mountain retreats.\n8. The person who uses a Huawei P50 is somewhere to the left of the person whose favorite color is red.\n9. The person who loves beach vacations is not in the first house.\n10. Alice is in the fourth house.\n11. Eric and Peter are next to each other.\n12. Alice is the person whose favorite color is red.\n13. There is one house between Peter and the person who uses a OnePlus 9.\n14. The person with a bachelor's degree is the person who uses a Samsung Galaxy S21.\n15. The person who enjoys camping trips is the person who loves blue.\n16. The person who loves beach vacations is the person with a high school diploma.\n\n\n['House', 'Name', 'Education', 'Color', 'Vacation', 'PhoneModel']\nSolve the puzzle. Output ONLY a JSON object with this exact shape:\n{\"header\": [\"House\", \"Name\", ...], \"rows\": [[\"1\", ...], [\"2\", ...], ...]}",
+    "size": "5*5",
+    "category": "5x5",
+    "solution": {
+      "header": [
+        "House",
+        "Name",
+        "Education",
+        "Color",
+        "Vacation",
+        "PhoneModel"
+      ],
+      "rows": [
+        [
+          "1",
+          "Arnold",
+          "bachelor",
+          "blue",
+          "camping",
+          "samsung galaxy s21"
+        ],
+        [
+          "2",
+          "Eric",
+          "high school",
+          "green",
+          "beach",
+          "huawei p50"
+        ],
+        [
+          "3",
+          "Peter",
+          "associate",
+          "white",
+          "city",
+          "iphone 13"
+        ],
+        [
+          "4",
+          "Alice",
+          "master",
+          "red",
+          "cruise",
+          "google pixel 6"
+        ],
+        [
+          "5",
+          "Bob",
+          "doctorate",
+          "yellow",
+          "mountain",
+          "oneplus 9"
+        ]
+      ]
+    },
+    "puzzle_id": "lgp-test-5x5-30"
+  },
+  {
+    "task_id": "zebralogic/lgp-test-6x6-5",
+    "prompt": "There are 6 houses, numbered 1 to 6 from left to right, as seen from across the street. Each house is occupied by a different person. Each house has a unique attribute for each of the following characteristics:\n - Each person has a unique name: `Alice`, `Carol`, `Eric`, `Peter`, `Bob`, `Arnold`\n - People have unique favorite music genres: `classical`, `hip hop`, `jazz`, `pop`, `rock`, `country`\n - The mothers' names in different houses are unique: `Sarah`, `Penny`, `Aniya`, `Janelle`, `Kailyn`, `Holly`\n - Each mother is accompanied by their child: `Alice`, `Fred`, `Timothy`, `Bella`, `Samantha`, `Meredith`\n - People have unique heights: `very short`, `tall`, `short`, `very tall`, `super tall`, `average`\n - The people keep unique animals: `bird`, `dog`, `horse`, `rabbit`, `cat`, `fish`\n\n## Clues:\n1. The person who loves pop music is the cat lover.\n2. The rabbit owner is directly left of The person whose mother's name is Aniya.\n3. The person whose mother's name is Holly is directly left of Carol.\n4. The person whose mother's name is Holly is the person's child is named Alice.\n5. The person whose mother's name is Holly is the person who loves classical music.\n6. The person who loves jazz music is The person whose mother's name is Sarah.\n7. The person's child is named Meredith is somewhere to the right of The person whose mother's name is Aniya.\n8. The person who is super tall is The person whose mother's name is Holly.\n9. The person who is the mother of Timothy is Bob.\n10. The person who is very short is somewhere to the left of The person whose mother's name is Aniya.\n11. Eric is the fish enthusiast.\n12. The person's child is named Samantha is somewhere to the right of the person who is very tall.\n13. The person who loves rock music is The person whose mother's name is Janelle.\n14. There is one house between the person who keeps horses and the person's child is named Meredith.\n15. The person's child is named Bella is somewhere to the right of Peter.\n16. The fish enthusiast is somewhere to the left of the bird keeper.\n17. The fish enthusiast is somewhere to the right of the person's child is named Alice.\n18. There is one house between the person's child is named Bella and the person who loves rock music.\n19. The person who is short is the cat lover.\n20. Alice is directly left of the person who loves classical music.\n21. The person's child is named Bella is The person whose mother's name is Aniya.\n22. There are two houses between The person whose mother's name is Penny and the person who is short.\n23. The person who loves hip-hop music is in the first house.\n24. Carol is the person who is tall.\n\n\n['House', 'Name', 'MusicGenre', 'Mother', 'Children', 'Height', 'Animal']\nSolve the puzzle. Output ONLY a JSON object with this exact shape:\n{\"header\": [\"House\", \"Name\", ...], \"rows\": [[\"1\", ...], [\"2\", ...], ...]}",
+    "size": "6*6",
+    "category": "6x6",
+    "solution": {
+      "header": [
+        "House",
+        "Name",
+        "MusicGenre",
+        "Mother",
+        "Children",
+        "Height",
+        "Animal"
+      ],
+      "rows": [
+        [
+          "1",
+          "Alice",
+          "hip hop",
+          "Penny",
+          "Fred",
+          "very short",
+          "dog"
+        ],
+        [
+          "2",
+          "Peter",
+          "classical",
+          "Holly",
+          "Alice",
+          "super tall",
+          "rabbit"
+        ],
+        [
+          "3",
+          "Carol",
+          "country",
+          "Aniya",
+          "Bella",
+          "tall",
+          "horse"
+        ],
+        [
+          "4",
+          "Bob",
+          "pop",
+          "Kailyn",
+          "Timothy",
+          "short",
+          "cat"
+        ],
+        [
+          "5",
+          "Eric",
+          "rock",
+          "Janelle",
+          "Meredith",
+          "very tall",
+          "fish"
+        ],
+        [
+          "6",
+          "Arnold",
+          "jazz",
+          "Sarah",
+          "Samantha",
+          "average",
+          "bird"
+        ]
+      ]
+    },
+    "puzzle_id": "lgp-test-6x6-5"
+  }
+]

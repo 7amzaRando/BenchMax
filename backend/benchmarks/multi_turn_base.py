@@ -23,9 +23,10 @@ import logging
 import threading
 import time
 from abc import abstractmethod
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 from backend.benchmarks.base import BaseBenchmark
+from backend.benchmarks.scoring import answer_text, NO_ANSWER_ERROR
 
 logger = logging.getLogger(__name__)
 
@@ -81,7 +82,7 @@ def _clear_live_turn(run_id: int | None = None) -> None:
 
 # Default limits for multi-turn conversations
 _DEFAULT_MAX_CONTEXT_TOKENS = 32768  # Fallback if model metadata unavailable
-_DEFAULT_MAX_WALL_CLOCK_SEC = 120   # Hard timeout per sample
+
 
 
 class MultiTurnBenchmark(BaseBenchmark):
@@ -318,12 +319,12 @@ class MultiTurnBenchmark(BaseBenchmark):
         executes tools, and calls score() when done.
 
         Safety limits:
-        - max_turns: from sample (default 10) — stops the loop
+        - max_turns: from sample (default 10) — stops the loop. There is no
+          wall-clock cap: an arbitrary time limit would silently score slow
+          (but correct) models on low-end hardware as failures.
         - max_context_tokens: queried from model metadata, falls back to sample/default
-        - max_wall_clock_sec: hard timeout on total sample time (default 120s)
         """
         max_turns = sample.get("max_turns", 10)
-        max_wall_clock = sample.get("max_wall_clock_sec", _DEFAULT_MAX_WALL_CLOCK_SEC)
         turns = sample.get("turns", [])
 
         # Query model's actual context limit from LM Studio metadata
@@ -340,6 +341,9 @@ class MultiTurnBenchmark(BaseBenchmark):
         initial_prompt = conversation[0]["content"] if conversation else ""
 
         total_tokens = {"thinking": 0, "response": 0, "prompt": 0}
+        empty_error: Optional[str] = None
+        empty_stop_reason: str = ""
+        stopped_done = False
         total_elapsed = 0.0
         last_tps = 0.0
         last_ttft = 0.0
@@ -358,25 +362,6 @@ class MultiTurnBenchmark(BaseBenchmark):
 
         for turn_idx in range(max_turns):
             _set_live_turn(run_id, turn_idx + 1, max_turns, time.time() - sample_start)
-            # Wall-clock cap
-            elapsed_so_far = time.time() - sample_start
-            if elapsed_so_far >= max_wall_clock:
-                logger.warning(
-                    "Wall-clock cap hit at turn %d (%.1fs >= %ds)",
-                    turn_idx, elapsed_so_far, max_wall_clock,
-                )
-                timeout_msg = f"[TIMEOUT: Exceeded {max_wall_clock}s wall-clock limit]"
-                conversation.append({
-                    "role": "assistant",
-                    "content": timeout_msg
-                })
-                turn_details.append({
-                    "turn": turn_idx,
-                    "role": "assistant",
-                    "content": timeout_msg,
-                })
-                break
-
             # Context overflow handling: truncate oldest turns if too long
             conversation = self._truncate_conversation(conversation, max_context_tokens)
             # Truncation can leave an assistant/tool-first history, which
@@ -432,23 +417,55 @@ class MultiTurnBenchmark(BaseBenchmark):
             # Do NOT append the empty message — it breaks the Jinja chat template
             # on the next turn (LM Studio throws "Cannot perform operation on undefined values").
             if not response.strip() and not tool_calls:
-                logger.info("Empty response at turn %d, stopping", turn_idx)
+                # Distinguish "model was cut off mid-thinking" (budget exhausted,
+                # answer_content empty, stop_reason == "length") from a model that
+                # genuinely produced nothing — the former is a max_tokens problem,
+                # not a capability signal, and should not read as a silent failure.
+                empty_gen = gen or {}
+                stop_reason = empty_gen.get("stop_reason", "")
+                empty_stop_reason = stop_reason
+                no_answer = False
+                if gen:
+                    try:
+                        no_answer = answer_text(gen)[1]
+                    except Exception:
+                        no_answer = False
+                if no_answer:
+                    empty_error = (
+                        NO_ANSWER_ERROR +
+                        (f" (stop_reason={stop_reason})" if stop_reason else "")
+                    )
+                else:
+                    empty_error = (
+                        f"Model produced an empty response at turn {turn_idx}" +
+                        (f" (stop_reason={stop_reason})" if stop_reason else "")
+                    )
+                logger.info(
+                    "Empty response at turn %d, stopping — %s", turn_idx, empty_error)
                 # Record empty turn for debugging (truncated)
                 turn_details.append({
                     "turn": turn_idx,
                     "role": "assistant",
                     "content": "[empty response]",
-                    "tps": gen.get("tps", 0.0) if gen else 0.0,
-                    "ttft": gen.get("ttft", 0.0) if gen else 0.0,
-                    "thinking_tokens": gen.get("thinking_tokens", 0) if gen else 0,
-                    "response_tokens": gen.get("response_tokens", 0) if gen else 0,
-                    "prompt_tokens": gen.get("prompt_tokens", 0) if gen else 0,
-                    "elapsed_time": gen.get("elapsed_time", 0.0) if gen else 0.0,
+                    "tps": (gen or {}).get("tps", 0.0),
+                    "ttft": (gen or {}).get("ttft", 0.0),
+                    "thinking_tokens": (gen or {}).get("thinking_tokens", 0),
+                    "response_tokens": (gen or {}).get("response_tokens", 0),
+                    "prompt_tokens": (gen or {}).get("prompt_tokens", 0),
+                    "elapsed_time": (gen or {}).get("elapsed_time", 0.0),
+                    "stop_reason": stop_reason,
                 })
                 break
 
-            # Append assistant response to conversation (only non-empty)
-            conversation.append({"role": "assistant", "content": response})
+            # Append assistant response to conversation (only non-empty).
+            # Native (OpenAI-format) tool calls, when present, must be echoed
+            # on the assistant message — strict chat templates reject a bare
+            # `role: "tool"` message that answers nothing.
+            assistant_msg: Dict[str, Any] = {"role": "assistant", "content": response}
+            native_tool_calls = result.get("assistant_tool_calls")
+            if native_tool_calls:
+                assistant_msg["tool_calls"] = native_tool_calls
+            conversation.append(assistant_msg)
 
             # Record per-turn details for scoring_details.turns
             turn_details.append({
@@ -461,6 +478,7 @@ class MultiTurnBenchmark(BaseBenchmark):
                 "response_tokens": gen.get("response_tokens", 0) if gen else 0,
                 "prompt_tokens": gen.get("prompt_tokens", 0) if gen else 0,
                 "elapsed_time": gen.get("elapsed_time", 0.0) if gen else 0.0,
+                "stop_reason": gen.get("stop_reason", "") if gen else "",
                 "tool_calls": tool_calls,
             })
 
@@ -477,7 +495,70 @@ class MultiTurnBenchmark(BaseBenchmark):
                     })
 
             if done:
+                stopped_done = True
                 break
+
+        # Closing turn (gbench/reference-agent pattern, opt-in via sample
+        # ["final_answer_nudge"] — GAIA sets it): the official setup gives the
+        # model one final turn with tools WITHDRAWN and an explicit "answer
+        # now" instruction — either after the tool-turn cap is reached, or
+        # when the model ended inside reasoning with no content and no calls.
+        # The closing turn is scored like any other; it can never call tools.
+        if sample.get("final_answer_nudge") and not stopped_done:
+            if empty_error:
+                nudge = (
+                    "You ran out of room to think. Do not reason further. "
+                    "State your best answer now from what you already have, "
+                    "in the requested format."
+                )
+                closing_reason = "empty_turn"
+            else:
+                nudge = (
+                    "No further tool calls are possible. Answer now, using "
+                    "only what you already have, and state your final answer "
+                    "explicitly."
+                )
+                closing_reason = "turn_cap"
+            closing_conversation = list(conversation) + [
+                {"role": "user", "content": nudge}
+            ]
+            try:
+                result = await self.evaluate_turn(
+                    max_turns,
+                    closing_conversation,
+                    {**sample, "_final_answer_turn": True, "tools": None},
+                    params,
+                    model_name,
+                )
+                response = (result.get("response") or "").strip()
+                gen = result.get("gen") or {}
+                total_elapsed += gen.get("elapsed_time", 0.0)
+                total_tokens["thinking"] += gen.get("thinking_tokens", 0)
+                total_tokens["response"] += gen.get("response_tokens", 0)
+                total_tokens["prompt"] += gen.get("prompt_tokens", 0)
+                last_tps = gen.get("tps", last_tps)
+                last_ttft = gen.get("ttft", last_ttft)
+                if response:
+                    # Any tool calls the model sneaks into the closing turn
+                    # are not executed — the nudge says answer only.
+                    conversation.append({"role": "assistant", "content": response})
+                    turn_details.append({
+                        "turn": max_turns,
+                        "role": "assistant",
+                        "content": response[:4000],
+                        "tps": gen.get("tps", 0.0),
+                        "ttft": gen.get("ttft", 0.0),
+                        "thinking_tokens": gen.get("thinking_tokens", 0),
+                        "response_tokens": gen.get("response_tokens", 0),
+                        "prompt_tokens": gen.get("prompt_tokens", 0),
+                        "elapsed_time": gen.get("elapsed_time", 0.0),
+                        "stop_reason": gen.get("stop_reason", ""),
+                        "closing": True,
+                        "closing_reason": closing_reason,
+                    })
+                    empty_error = None  # content exists now — grade it
+            except Exception as e:
+                logger.warning("Closing turn failed: %s", e)
 
         _clear_live_turn(run_id)
 
@@ -518,13 +599,14 @@ class MultiTurnBenchmark(BaseBenchmark):
                 "raw_response": raw_response,
             },
             correct=score_result.get("correct", False),
-            error_message=None if score_result.get("correct") else score_result.get("details", {}).get("error"),
+            error_message=empty_error or (None if score_result.get("correct") else score_result.get("details", {}).get("error")),
             scoring_details={
                 "score": score_result.get("score", 0.0),
                 "turns_used": len([m for m in conversation if m["role"] == "assistant"]),
                 "conversation_length": len(conversation),
                 "turns": turn_details,
                 "max_turns": max_turns,
+                "stop_reason": empty_stop_reason,
                 **score_result.get("details", {}),
             },
         )

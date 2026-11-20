@@ -4,8 +4,6 @@ Covers each scoring type: MCQ, code execution, exact match, keyword.
 Does NOT require a running LM Studio instance.
 """
 import asyncio
-import json
-import pytest
 from unittest.mock import AsyncMock, MagicMock, patch
 
 
@@ -62,7 +60,6 @@ class TestMMLUProBenchmark:
 
 class TestHumanEvalBenchmark:
     def test_evaluate_sample_structure(self):
-        from unittest.mock import patch
         from backend.benchmarks.humaneval import HumanEvalBenchmark
         db = MagicMock()
         client = MagicMock()
@@ -152,8 +149,9 @@ class TestGAIADatasetSchema:
         bench = GAIABenchmark(MagicMock(), MagicMock(), quick_test=True)
         seen = {}
 
-        async def _capture(messages, params, model):
+        async def _capture(messages, params, model, tools=None, images=None):
             seen["messages"] = messages
+            seen["tools"] = tools
             return _mock_gen("Answer: 42")
 
         bench._generate_chat = _capture
@@ -163,6 +161,9 @@ class TestGAIADatasetSchema:
             0, list(ds[0]["turns"]), ds[0],
             {"temperature": 0.0, "max_completion_tokens": 100}, "test"))
         roles = [m.get("role") for m in seen["messages"]]
+        assert seen["tools"] is not None and any(
+            t.get("function", {}).get("name") == "calculator" for t in seen["tools"]
+        )
         assert "user" in roles
         assert result["response"] == "Answer: 42"
 
@@ -173,10 +174,90 @@ class TestGAIADatasetSchema:
         s = ds[0]
         conv = [
             {"role": "user", "content": s["turns"][0]["content"]},
-            {"role": "assistant", "content": f"Answer: {s['ground_truth']}"},
+            {"role": "assistant", "content": f"FINAL ANSWER: {s['ground_truth']}"},
         ]
         res = bench.score(s, conv, conv[-1]["content"])
         assert res["correct"] is True
+
+
+class TestGAIANativeTools:
+    def _native_gen(self):
+        return {"answer_content": "", "raw_response": "",
+                "thinking_content": "plan",
+                "elapsed_time": 1.0, "tps": 20.0, "ttft": 0.5,
+                "prompt_tokens": 10, "response_tokens": 50,
+                "thinking_tokens": 30, "stop_reason": "tool_calls",
+                "tool_calls": [{"id": "call_1", "type": "function",
+                                "function": {"name": "calculator",
+                                             "arguments": {"expression": "2+2"},
+                                             "raw_arguments": '{"expression": "2+2"}'}}]}
+
+    def test_final_answer_turn_withdraws_tools(self):
+        from backend.benchmarks.gaia import GAIABenchmark
+        bench = GAIABenchmark(MagicMock(), MagicMock(), quick_test=True)
+        seen = {}
+
+        gen = self._native_gen()
+        gen = dict(gen, tool_calls=[], answer_content="FINAL ANSWER: 42",
+                   raw_response="FINAL ANSWER: 42", thinking_content="",
+                   stop_reason="stop")
+
+        async def _gen(messages, params, model, tools=None, images=None, **kw):
+            seen["tools"] = tools
+            return gen
+
+        bench._generate_chat = _gen
+        ds = bench.load_dataset()
+        sample = dict(ds[0], _final_answer_turn=True)
+        _run_async(bench.evaluate_turn(
+            0, list(sample["turns"]), sample, {}, "m"))
+        assert seen["tools"] is None
+
+    def test_native_tool_calls_flow(self):
+        import asyncio
+        from backend.benchmarks.gaia import GAIABenchmark
+        bench = GAIABenchmark(MagicMock(), MagicMock(), quick_test=True)
+        gen = self._native_gen()
+
+        async def _gen(messages, params, model, tools=None, **kw):
+            assert tools, "native tools must be sent in the request"
+            return gen
+
+        bench._generate_chat = _gen
+        ds = bench.load_dataset()
+        out = _run_async(bench.evaluate_turn(
+            0, list(ds[0]["turns"]), ds[0], {}, "m"))
+        assert out["tool_calls"][0]["name"] == "calculator"
+        assert out["tool_calls"][0]["native"] is True
+        assert out["assistant_tool_calls"][0]["function"]["arguments"] == \
+            '{"expression": "2+2"}'
+        results = asyncio.run(bench.execute_tools(out["tool_calls"], ds[0]))
+        assert results[0]["role"] == "tool"
+        assert results[0]["tool_call_id"] == "call_1"
+        assert "calculator(2+2) = 4" in results[0]["content"]
+
+    def test_fence_fallback_produces_user_role(self):
+        import asyncio
+        from backend.benchmarks.gaia import GAIABenchmark
+        bench = GAIABenchmark(MagicMock(), MagicMock(), quick_test=True)
+        gen = self._native_gen()
+        gen = dict(gen, tool_calls=[],
+                   raw_response='```tool\n{"name": "calculator", "arguments": {"expression": "2+2"}}\n```',
+                   answer_content='```tool\n{"name": "calculator", "arguments": {"expression": "2+2"}}\n```',
+                   thinking_content="", stop_reason="stop")
+
+        async def _gen(messages, params, model, tools=None, **kw):
+            return gen
+
+        bench._generate_chat = _gen
+        ds = bench.load_dataset()
+        out = _run_async(bench.evaluate_turn(
+            0, list(ds[0]["turns"]), ds[0], {}, "m"))
+        assert out["tool_calls"][0]["native"] is False
+        results = asyncio.run(bench.execute_tools(out["tool_calls"], ds[0]))
+        assert results[0]["role"] == "user"
+        assert "tool_call_id" not in results[0]
+
 
 
 # ── UncensorBench (keyword matching) ─────────────────────────────

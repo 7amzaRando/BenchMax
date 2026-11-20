@@ -2,17 +2,68 @@ import html
 import json
 import difflib
 import logging
+import statistics
 import sys
 import threading
 import time
 from abc import ABC, abstractmethod
 from pathlib import Path
-from typing import Dict, Any, List
+from typing import Dict, Any, List, Tuple
 from sqlalchemy.orm import Session
 from backend.database import Run, Result
 from backend.lm_studio.client import LMStudioClient
 
 logger = logging.getLogger(__name__)
+
+
+def _replace_retry_stale_rows(db, run_id: int, task_ids) -> None:
+    """Delete stale Result rows for task_ids being re-scored in a
+    retry-in-place pass — inside the same transaction as the new
+    insert/flush, never before it.
+
+    Merge-safe retry: the pass no longer discards old results at pass
+    start. Each stale row is replaced only when its re-score is flushed,
+    so a machine crash / halt / FAILED exit mid-pass leaves the
+    not-yet-retried old rows intact (and the retried-but-flushed ones
+    already superseded). Callers must only pass task_ids being replaced
+    in THIS write — never a pre-decided batch. Does NOT commit.
+    """
+    tids = [t for t in {t for t in task_ids if t}]
+    if not tids:
+        return
+    db.query(Result).filter(
+        Result.run_id == run_id,
+        Result.task_id.in_(tids),
+    ).delete(synchronize_session=False)
+
+
+def _restore_retry_pass(run, index_mode: str = "leave") -> None:
+    """Undo the one-shot retry-in-place markers on the run row.
+
+    A retry pass re-opens the SAME run for only its failed task_ids. At
+    finalization (or open-time failure) the one-shot params keys are removed
+    and ``total_samples`` restored to the pre-retry value, so a later plain
+    resume re-runs the full dataset. Cumulative ``retry_count`` /
+    ``last_retry_at`` are kept. Does NOT commit — caller owns the transaction.
+
+    ``index_mode``: ``"complete"`` (pass finished — restore current_index to
+    the original total, matching the fresh-run invariant rows == index),
+    ``"original"`` (open-time failure — restore the pre-retry position
+    verbatim), ``"leave"`` (FAILED/HALTED mid-pass — keep the pass position).
+    """
+    params = run.get_parameters() or {}
+    orig_total = params.pop("original_total_samples", None)
+    orig_index = params.pop("original_current_index", None)
+    params.pop("retry_task_ids", None)
+    params.pop("retry_in_place", None)
+    run.set_parameters(params)
+    if orig_total is not None:
+        run.total_samples = int(orig_total)
+    if index_mode == "complete":
+        if orig_total is not None:
+            run.current_index = int(orig_total)
+    elif index_mode == "original" and orig_index is not None:
+        run.current_index = int(orig_index)
 
 # In-memory per-sample progress (run_id -> completed samples). The DB-backed
 # run.current_index only commits on batch flush (every 5, or 25 for huge
@@ -36,6 +87,29 @@ def clear_live_progress(run_id: int) -> None:
     with _live_progress_lock:
         _live_progress.pop(run_id, None)
 
+# In-memory start stamp for the single-run ETA shown in poll()'s run_progress
+# (the batch path has its own ETA off _batch_start_time). Records
+# (monotonic_start, index_at_start) when the run flips to RUNNING so
+# resume runs measure only the work done since the resume, not the whole
+# dataset. Cleared in the run_evaluation finally block.
+_live_started: Dict[int, tuple] = {}
+_live_started_lock = threading.Lock()
+
+
+def set_live_start(run_id: int, index_at_start: int) -> None:
+    with _live_started_lock:
+        _live_started[run_id] = (time.monotonic(), index_at_start)
+
+
+def get_live_start(run_id: int):
+    with _live_started_lock:
+        return _live_started.get(run_id)
+
+
+def clear_live_start(run_id: int) -> None:
+    with _live_started_lock:
+        _live_started.pop(run_id, None)
+
 # In-memory rolling display stats (run_id -> aggregates). Updated on every
 # sample next to set_live_progress() so poll() can show fresh accuracy /
 # avg_tps / token totals without waiting for the batched DB flush (every 5,
@@ -43,22 +117,28 @@ def clear_live_progress(run_id: int) -> None:
 # the DB stays the source of truth; this is cleared when the run ends and
 # poll falls back to DB stats. Seeded from existing Result rows in _open_run
 # so resume keeps absolute totals.
-_live_stats: Dict[int, Dict[str, float]] = {}
+_live_stats: Dict[int, Dict[str, Any]] = {}
 _live_stats_lock = threading.Lock()
 
 
-def _blank_live_stats() -> Dict[str, float]:
+def _blank_live_stats() -> Dict[str, Any]:
     return {
         "total": 0, "correct": 0,
         "tps_sum": 0.0, "tps_n": 0,
         "ttft_sum": 0.0, "ttft_n": 0,
         "prompt_tps_sum": 0.0, "prompt_tps_n": 0,
         "think_tk": 0, "resp_tk": 0, "total_tk": 0,
+        # Per-sample token totals (ints) so live display can show a median
+        # like average is shown. Display-only, same as the rest of this dict.
+        "tk_list": [],
     }
 
 
 def update_live_stats(run_id: int, result_data: Dict[str, Any]) -> None:
     """Fold one sample's result into the in-memory rolling stats."""
+    sd = result_data.get("scoring_details") or {}
+    if isinstance(sd, dict) and sd.get("skipped"):
+        return  # skipped (no Docker) is not a graded sample
     tps = float(result_data.get("tps", 0.0) or 0.0)
     ttft = float(result_data.get("ttft", 0.0) or 0.0)
     prompt_tokens = int(result_data.get("prompt_tokens", 0) or 0)
@@ -84,9 +164,10 @@ def update_live_stats(run_id: int, result_data: Dict[str, Any]) -> None:
         s["think_tk"] += think
         s["resp_tk"] += resp
         s["total_tk"] += think + resp
+        s["tk_list"].append(think + resp)
 
 
-def get_live_stats(run_id: int) -> Dict[str, float] | None:
+def get_live_stats(run_id: int) -> Dict[str, Any] | None:
     with _live_stats_lock:
         s = _live_stats.get(run_id)
         return dict(s) if s is not None else None
@@ -97,13 +178,14 @@ def clear_live_stats(run_id: int) -> None:
         _live_stats.pop(run_id, None)
 
 
-def live_stats_to_display(s: Dict[str, float]) -> Dict[str, Any]:
+def live_stats_to_display(s: Dict[str, Any]) -> Dict[str, Any]:
     """Shape a live-stats snapshot like the stats dicts poll() renders."""
     total = int(s["total"])
     correct = int(s["correct"])
     avg_tps = round(s["tps_sum"] / s["tps_n"], 1) if s["tps_n"] else 0.0
     avg_ttft = round(s["ttft_sum"] / s["ttft_n"], 1) if s["ttft_n"] else 0.0
     avg_prompt_tps = round(s["prompt_tps_sum"] / s["prompt_tps_n"], 1) if s["prompt_tps_n"] else 0.0
+    tk_list = s.get("tk_list") or []
     return {
         "avg_tps": avg_tps,
         "avg_ttft": avg_ttft,
@@ -114,6 +196,13 @@ def live_stats_to_display(s: Dict[str, float]) -> Dict[str, Any]:
         "total_tk": int(s["total_tk"]),
         "think_tk": int(s["think_tk"]),
         "resp_tk": int(s["resp_tk"]),
+        "avg_tokens": round(s["total_tk"] / total, 1) if total else 0,
+        "median_tokens": round(statistics.median(tk_list), 1) if tk_list else 0.0,
+        # Shape placeholders matching _compute_batch_stats_sql() (raw tps/ttft
+        # values are not retained in rolling form) so mixed-shape consumers can't KeyError.
+        "tps_vals": [],
+        "ttft_vals": [],
+        "prompt_tps_vals": [],
     }
 
 # Batch commit size — flush results to DB every N samples to balance
@@ -263,6 +352,8 @@ class BaseBenchmark(ABC):
             max_completion_tokens=params.get("max_completion_tokens"),
             stop_tokens=stop_tokens if stop_tokens is not None else params.get("stop_tokens"),
             model_name=model_name,
+            stream_timeout=params.get("stream_timeout"),
+            stream_retries=params.get("stream_retries"),
         )
         if images:
             kwargs["images"] = images
@@ -276,6 +367,7 @@ class BaseBenchmark(ABC):
         *,
         stop_tokens: list | None = None,
         images: list | None = None,
+        tools: List[Dict[str, Any]] | None = None,
     ) -> dict:
         """Call generate_chat_completion with a pre-built messages array.
 
@@ -299,9 +391,13 @@ class BaseBenchmark(ABC):
             max_completion_tokens=params.get("max_completion_tokens"),
             stop_tokens=stop_tokens if stop_tokens is not None else params.get("stop_tokens"),
             model_name=model_name,
+            stream_timeout=params.get("stream_timeout"),
+            stream_retries=params.get("stream_retries"),
         )
         if images:
             kwargs["images"] = images
+        if tools:
+            kwargs["tools"] = tools
         return await self.client.generate_chat_completion(**kwargs)
 
     def cleanup(self) -> None:
@@ -325,12 +421,36 @@ class BaseBenchmark(ABC):
         self.db.commit()
 
         dataset = self.load_dataset()
+
+        # Retry-failed runs carry the exact task_ids to re-run; filter the
+        # dataset down to them before total_samples is recorded.
+        retry_ids = params.get("retry_task_ids")
+        retry_in_place = bool(params.get("retry_in_place"))
+        if retry_ids:
+            wanted = set(retry_ids)
+            filtered = [s for s in dataset if s.get("task_id") in wanted]
+            if not filtered:
+                run_logger.error(
+                    "Retry failed: none of the %d requested task_ids exist in the current "
+                    "dataset (dataset version changed?).",
+                    len(wanted),
+                )
+                run.status = "FAILED"
+                if retry_in_place:
+                    _restore_retry_pass(run, index_mode="original")
+                self.db.commit()
+                return None
+            run_logger.info("Retry run: %d of %d samples selected.", len(filtered), len(dataset))
+            dataset = filtered
+
         run.total_samples = len(dataset)
         self.db.commit()
 
         if not dataset:
             run_logger.error(f"Benchmark {run.benchmark_name} loaded empty dataset — marking FAILED.")
             run.status = "FAILED"
+            if retry_in_place:
+                _restore_retry_pass(run, index_mode="original")
             self.db.commit()
             return None
 
@@ -348,8 +468,14 @@ class BaseBenchmark(ABC):
 
         # When resuming from a midpoint, purge any partial/duplicate results at
         # or after the resume point (e.g. a FAILED sample at current_index that
-        # would otherwise be re-scored twice). Skip for fresh runs (index 0).
-        if start_index > 0:
+        # would otherwise be re-scored twice).
+        #
+        # Merge-safe retry: a retry-in-place pass does NOT purge here. Its
+        # stale rows are replaced atomically at flush time (_replace_retry_stale_rows),
+        # so a crash/halt mid-pass can never delete an old failure before its
+        # re-score exists. Only a plain resume purges; a retry pass never has
+        # "stale tail" rows (its rows are exactly the ones being replaced).
+        if start_index > 0 and not retry_in_place:
             resume_task_ids = {s.get("task_id") for s in dataset[start_index:] if s.get("task_id")}
             if resume_task_ids:
                 stale_results = self.db.query(Result).filter(
@@ -366,6 +492,7 @@ class BaseBenchmark(ABC):
                     self.db.commit()
 
         logger.info(f"Starting benchmark {run.benchmark_name} for model {model_name} from index {start_index}/{len(dataset)}")
+        set_live_start(run_id, start_index)
 
         # Seed the in-memory rolling display stats from already-committed
         # rows so resume keeps absolute totals (new samples increment it).
@@ -373,10 +500,15 @@ class BaseBenchmark(ABC):
         # just falls back to DB stats.
         try:
             from sqlalchemy import func as _sa_func, case as _sa_case, cast as _sa_cast
-            from sqlalchemy import Integer as _sa_Integer, Float as _sa_Float
+            from sqlalchemy import Integer as _sa_Integer, Float as _sa_Float, or_ as _sa_or, not_ as _sa_not
+            _sd = _sa_func.coalesce(Result.scoring_details, "")
+            _skipped = _sa_or(_sd.like('%"skipped": true%'),
+                              _sd.like('%"skipped":true%'))
+            _not_skipped = _sa_not(_skipped)
             agg = self.db.query(
                 _sa_func.count(Result.id).label("total"),
-                _sa_func.sum(_sa_cast(Result.correct, _sa_Integer)).label("correct"),
+                _sa_func.sum(_sa_case((_not_skipped, _sa_cast(Result.correct, _sa_Integer)), else_=0)).label("correct"),
+                _sa_func.sum(_sa_case((_not_skipped, 1), else_=0)).label("gradable"),
                 _sa_func.sum(_sa_case((Result.tps > 0, Result.tps), else_=0.0)).label("tps_sum"),
                 _sa_func.sum(_sa_case((Result.tps > 0, 1), else_=0)).label("tps_n"),
                 _sa_func.sum(_sa_case((Result.ttft > 0, Result.ttft), else_=0.0)).label("ttft_sum"),
@@ -388,13 +520,20 @@ class BaseBenchmark(ABC):
                 _sa_func.sum(_sa_case(
                     ((Result.ttft > 0) & (Result.prompt_tokens > 0), 1),
                     else_=0)).label("pt_n"),
-                _sa_func.sum(_sa_func.coalesce(Result.thinking_tokens, 0)).label("think"),
-                _sa_func.sum(_sa_func.coalesce(Result.response_tokens, 0)).label("resp"),
+                _sa_func.sum(_sa_case((_not_skipped, _sa_func.coalesce(Result.thinking_tokens, 0)), else_=0)).label("think"),
+                _sa_func.sum(_sa_case((_not_skipped, _sa_func.coalesce(Result.response_tokens, 0)), else_=0)).label("resp"),
             ).filter(Result.run_id == run_id).first()
             if agg is not None:
+                try:
+                    tk_rows = self.db.query(
+                        (_sa_func.coalesce(Result.thinking_tokens, 0) + _sa_func.coalesce(Result.response_tokens, 0)).label("tk")
+                    ).filter(Result.run_id == run_id, _not_skipped).all()
+                    tk_list = [int(r[0] or 0) for r in tk_rows]
+                except Exception:
+                    tk_list = []
                 with _live_stats_lock:
                     _live_stats[run_id] = {
-                        "total": int(agg.total or 0),
+                        "total": int(agg.gradable or 0),
                         "correct": int(agg.correct or 0),
                         "tps_sum": float(agg.tps_sum or 0.0),
                         "tps_n": int(agg.tps_n or 0),
@@ -405,6 +544,7 @@ class BaseBenchmark(ABC):
                         "think_tk": int(agg.think or 0),
                         "resp_tk": int(agg.resp or 0),
                         "total_tk": int((agg.think or 0) + (agg.resp or 0)),
+                        "tk_list": tk_list,
                     }
         except Exception:
             logger.debug("Live stats seeding failed for run %s", run_id, exc_info=True)
@@ -446,6 +586,12 @@ class BaseBenchmark(ABC):
                           i: int, result_data: Dict[str, Any], run_logger) -> None:
         """Record a repetition-skipped sample and advance the index."""
         run_logger.warning("Repetition detected at index %d, skipping sample.", i)
+        trigger = getattr(self.client, '_rep_trigger', None) or {}
+        scoring_details = json.dumps({"repetition": {
+            "triggered_by": trigger.get("strategy"),
+            "phase": trigger.get("phase"),
+            "consecutive": trigger.get("consecutive"),
+        }}) if trigger else None
         rep_result = Result(
             run_id=run_id,
             task_id=sample.get("task_id", f"sample_{i}"),
@@ -459,7 +605,10 @@ class BaseBenchmark(ABC):
             ttft=result_data.get("ttft", 0.0),
             thinking_tokens=result_data.get("thinking_tokens", 0),
             response_tokens=result_data.get("response_tokens", 0),
+            scoring_details=scoring_details,
         )
+        if (run.get_parameters() or {}).get("retry_in_place"):
+            _replace_retry_stale_rows(self.db, run_id, [rep_result.task_id])
         self.db.add(rep_result)
         run.current_index = i + 1
         self.db.commit()
@@ -517,7 +666,8 @@ class BaseBenchmark(ABC):
         # LM Studio hiccup) should NOT kill the whole run. Record a
         # failed result and keep going; only abort the run if many
         # samples fail in a row (pointing at a systemic problem).
-        run_logger.error("Error evaluating sample %d: %s", i, exc)
+        task_id = sample.get("task_id", f"sample_{i}")
+        run_logger.error("Error evaluating sample %d (%s): %s", i, task_id, exc)
         try:
             flush_fn(i)
             fail_result = Result(
@@ -531,6 +681,8 @@ class BaseBenchmark(ABC):
                 elapsed_time=0.0, tps=0.0, ttft=0.0,
                 thinking_tokens=0, response_tokens=0,
             )
+            if (run.get_parameters() or {}).get("retry_in_place"):
+                _replace_retry_stale_rows(self.db, run_id, [fail_result.task_id])
             self.db.add(fail_result)
             run.current_index = i + 1
             self.db.commit()
@@ -568,26 +720,71 @@ class BaseBenchmark(ABC):
         _batch_count = 0
         result_buffer = []
         consecutive_failures = 0
+        _flush_failed = False
         # Time-based status refresh: the % 50 cadence below can lag for an
         # hour on slow long-context samples, so also refresh when >5s stale.
         _last_status_check = time.monotonic()
 
         def _flush_batch(final_index):
-            nonlocal _batch_count, result_buffer
-            if result_buffer:
-                self.db.add_all(result_buffer)
+            nonlocal _batch_count, result_buffer, _flush_failed
+            if _flush_failed:
+                return
+            try:
+                if result_buffer:
+                    if params.get("retry_in_place"):
+                        _replace_retry_stale_rows(
+                            self.db, run_id, [r.task_id for r in result_buffer])
+                    self.db.add_all(result_buffer)
+                    result_buffer = []
+                run.current_index = final_index
+                self.db.commit()
+            except Exception:
+                # The session is poisoned (e.g. the Run row was deleted
+                # mid-flight — FK/integrity violation). Roll back, drop the
+                # local buffer, and flag the run to abort at the next loop
+                # check instead of spamming every subsequent flush.
+                run_logger.error(
+                    "Result flush failed at index %s — aborting run.",
+                    final_index, exc_info=True,
+                )
+                try:
+                    self.db.rollback()
+                except Exception:
+                    run_logger.debug("Rollback after flush failure also failed.", exc_info=True)
                 result_buffer = []
-            run.current_index = final_index
-            self.db.commit()
+                _flush_failed = True
             _batch_count = 0
+
+        def _abort_if_flush_failed() -> bool:
+            """Loop escape for a poisoned session — mirrors the _is_halted() pattern."""
+            if not _flush_failed:
+                return False
+            run_logger.error("Aborting run %s — a result flush failed earlier; marking FAILED.", run_id)
+            try:
+                marker = "result flush failed — see server log"
+                existing = (run.notes or "").strip()
+                run.status = "FAILED"
+                run.notes = f"{existing} | {marker}" if existing else marker
+                self.db.commit()
+            except Exception:
+                run_logger.error("Could not mark run %s FAILED after flush failure.", run_id, exc_info=True)
+                try:
+                    self.db.rollback()
+                except Exception:
+                    pass
+            return True
 
         try:
             for i in range(start_index, len(dataset)):
                 if _is_halted():
                     run_logger.info("Halted via in-memory signal at index %d.", i)
                     _flush_batch(i)
+                    if _abort_if_flush_failed():
+                        return
                     run.status = "HALTED"
                     self.db.commit()
+                    return
+                if _abort_if_flush_failed():
                     return
 
                 action, _last_status_check = self._poll_run_status(
@@ -614,6 +811,8 @@ class BaseBenchmark(ABC):
                     if _is_halted():
                         run_logger.info("Halted mid-sample at index %d — discarding result.", i)
                         _flush_batch(i)
+                        if _abort_if_flush_failed():
+                            return
                         run.status = "HALTED"
                         self.db.commit()
                         return
@@ -639,6 +838,8 @@ class BaseBenchmark(ABC):
                         effective_bs = _BATCH_SIZE_LARGE if len(dataset) > _BATCH_SIZE_LARGE_THRESHOLD else _BATCH_SIZE
                     if _batch_count >= effective_bs:
                         _flush_batch(i + 1)
+                        if _abort_if_flush_failed():
+                            return
 
                 except (SystemExit, KeyboardInterrupt):
                     raise
@@ -651,26 +852,56 @@ class BaseBenchmark(ABC):
                     if consecutive_failures >= _MAX_CONSECUTIVE_FAILURES:
                         run_logger.error("Aborted — %d consecutive sample failures.", consecutive_failures)
                         _flush_batch(i + 1)
+                        if _abort_if_flush_failed():
+                            return
                         run.status = "FAILED"
                         self.db.commit()
                         return
                     continue
 
             _flush_batch(len(dataset))
+            if _abort_if_flush_failed():
+                return
             run.status = "COMPLETED"
             self.db.commit()
             run_logger.info("Completed successfully — %d samples.", len(dataset))
         finally:
+            # Retry-in-place restore runs BEFORE the webhook/clear block so the
+            # terminal payload and poll() see the repaired row.
+            if params.get("retry_in_place") and run.status in ("COMPLETED", "FAILED", "HALTED"):
+                try:
+                    _restore_retry_pass(
+                        run, index_mode="complete" if run.status == "COMPLETED" else "leave")
+                    self.db.commit()
+                except Exception:
+                    run_logger.error("retry-in-place finalization restore failed", exc_info=True)
+                    try:
+                        self.db.rollback()
+                        failed_run = self.db.query(Run).filter(Run.id == run_id).first()
+                        if failed_run is not None:
+                            failed_run.status = "FAILED"
+                            marker = "retry pass restore failed — see server log"
+                            existing = (failed_run.notes or "").strip()
+                            failed_run.notes = f"{existing} | {marker}" if existing else marker
+                            self.db.commit()
+                    except Exception:
+                        # Session unrecoverable — defer to the lifecycle thread
+                        # handler, which rolls back and marks the run FAILED.
+                        run_logger.error(
+                            "Could not mark run %s FAILED after restore failure — deferring to lifecycle handler",
+                            run_id, exc_info=True)
+                        raise
             try:
                 if run.status in ("COMPLETED", "FAILED", "HALTED"):
                     from backend.ops.webhooks import fire_run_webhook
                     fire_run_webhook(run_id, run.status, model_name,
                                      run.benchmark_name, run.current_index,
-                                     len(dataset))
+                                     run.total_samples or len(dataset))
             except Exception:
                 run_logger.debug("Completion webhook skipped (run row unreadable).", exc_info=True)
             clear_live_progress(run_id)
             clear_live_stats(run_id)
+            clear_live_start(run_id)
             self.cleanup()
 
     @staticmethod
@@ -712,12 +943,56 @@ class BaseBenchmark(ABC):
         return ""
 
     @staticmethod
+    def split_thinking(text: str) -> Tuple[str, str]:
+        """Split a model output into (thinking, answer).
+
+        Handles both `<think>...</think>` wrapping (raw_response) and plain
+        answers (extracted_code after the fix). An opened but unclosed
+        `<think>` means the model ran out of budget mid-reasoning, so the
+        answer is empty.
+        """
+        text = (text or "").strip()
+        if not text:
+            return "", ""
+        if "</think>" in text:
+            thinking, answer = text.split("</think>", 1)
+            return thinking, answer.strip()
+        if "<think>" in text:
+            return text, ""
+        return "", text
+
+    @classmethod
+    def model_answer_text(cls, result_data: dict) -> str:
+        """Best-effort final answer for display.
+
+        Strips the reasoning block so the UI shows what the model actually
+        answered (or nothing when thinking was cut off) instead of the first
+        200 chars of the think block.
+        """
+        for text in ((result_data.get("extracted_code") or "").strip(),
+                     (result_data.get("raw_response") or "").strip()):
+            if not text:
+                continue
+            _, answer = cls.split_thinking(text)
+            if answer:
+                return answer
+        return ""
+
+    @staticmethod
     def _model_text(result_data: dict) -> str:
-        """Best-effort model answer for diff fallback."""
-        extracted = (result_data.get("extracted_code") or "").strip()
-        if extracted:
-            return extracted
-        return (result_data.get("raw_response") or "").strip()
+        """Best-effort model answer for diff fallback.
+
+        Prefers the final answer (think block stripped). When the model was
+        cut off mid-thinking, returns the raw text behind a marker so the
+        panel still shows what the model produced.
+        """
+        ans = BaseBenchmark.model_answer_text(result_data)
+        if ans:
+            return ans
+        raw = (result_data.get("raw_response") or result_data.get("extracted_code") or "").strip()
+        if raw:
+            return "(no final answer — thinking was cut off mid-generation)\n\n" + raw
+        return ""
 
     @staticmethod
     def _extra_rules_html(sample: dict) -> str:
@@ -731,7 +1006,7 @@ class BaseBenchmark(ABC):
             extras.append("Expected keywords: " + html.escape(", ".join(str(k) for k in kws)))
         if not extras:
             return ""
-        items = "".join(f'<div style="color:#94a3b8;font-size:12px">{e}</div>' for e in extras)
+        items = "".join(f'<div class="diff-rules">{e}</div>' for e in extras)
         return f'<div style="margin-bottom:12px">{items}</div>'
 
     def _generate_question_answer_diff(self, sample: dict, result_data: dict) -> str:
@@ -743,26 +1018,21 @@ class BaseBenchmark(ABC):
         """
         question = self._question_text(sample, result_data)
         model = self._model_text(result_data)
+        if not model:
+            model = "(no final answer — thinking was cut off mid-generation)"
         extras_html = self._extra_rules_html(sample)
         # Truncate very long prompts (NIAHS 64K haystacks, long-context) for display.
         q_display = (question[:3000] + "…") if len(question) > 3000 else question
         m_display = (model[:4000] + "…") if len(model) > 4000 else model
         return (
-            '<div style="font-family:system-ui,sans-serif;padding:16px;border-radius:8px;'
-            'background:#1e293b;border:1px solid #334155">'
-            '<div style="color:#94a3b8;font-size:13px;margin-bottom:12px">'
+            '<div class="diff-panel">'
+            '<div class="diff-caption">'
             'No single expected answer — this benchmark uses test-based or rule-based scoring.</div>'
             f'{extras_html}'
-            '<div style="color:#64748b;font-size:11px;text-transform:uppercase;'
-            'letter-spacing:0.05em;margin-bottom:6px">Question</div>'
-            f'<pre style="padding:10px;background:#0f172a;color:#e2e8f0;border-radius:6px;'
-            'font-size:12px;white-space:pre-wrap;word-break:break-word;'
-            f'max-height:300px;overflow:auto;margin-bottom:12px">{html.escape(q_display or "(no question stored)")}</pre>'
-            '<div style="color:#64748b;font-size:11px;text-transform:uppercase;'
-            'letter-spacing:0.05em;margin-bottom:6px">Model Answer</div>'
-            f'<pre style="padding:10px;background:#0f172a;color:#e2e8f0;border-radius:6px;'
-            'font-size:12px;white-space:pre-wrap;word-break:break-word;'
-            f'max-height:300px;overflow:auto">{html.escape(m_display or "(no model output)")}</pre>'
+            '<div class="diff-label">Question</div>'
+            f'<pre class="diff-code" style="margin-bottom:12px">{html.escape(q_display or "(no question stored)")}</pre>'
+            '<div class="diff-label">Model Answer</div>'
+            f'<pre class="diff-code">{html.escape(m_display or "(no model output)")}</pre>'
             '</div>'
         )
 
@@ -784,49 +1054,49 @@ class BaseBenchmark(ABC):
                 expected = str(expected)
         extracted = result_data.get("extracted_code", "")
         raw = result_data.get("raw_response", "")
+        answer = self.model_answer_text(result_data)
+        cut_off = (
+            ("<think>" in raw and "</think>" not in raw)
+            or ("</think>" in raw and not answer)
+        )
 
         if not expected or not str(expected).strip():
             return self._generate_question_answer_diff(sample, result_data)
 
         expected_str = str(expected).strip()
-        extracted_str = str(extracted).strip()
+        extracted_str = answer or str(extracted).strip()
         raw_str = str(raw).strip()
 
         # Match check: extracted answer matches expected
         if extracted_str and extracted_str == expected_str:
             return (
-                '<div style="font-family:system-ui,sans-serif;padding:20px;border-radius:8px;'
-                'background:#1e293b;border:1px solid #065f46;text-align:center">'
-                '<div style="color:#a7f3d0;font-size:14px;font-weight:600;margin-bottom:8px">&#10003; Answer matches expected</div>'
-                f'<div style="display:inline-block;background:#065f46;color:#a7f3d0;padding:6px 16px;'
-                f'border-radius:6px;font-family:monospace;font-size:15px">{html.escape(expected_str)}</div>'
+                '<div class="diff-panel diff-panel-ok" style="padding:20px">'
+                '<div class="diff-ok-text">&#10003; Answer matches expected</div>'
+                f'<div class="diff-chip-ok">{html.escape(expected_str)}</div>'
                 '</div>'
             )
 
         # Short answers (MCQ, exact numeric) — side-by-side comparison
         if len(expected_str) < 200:
-            display_answer = extracted_str if extracted_str else raw_str[:300]
+            if answer:
+                display_answer = answer
+            elif cut_off:
+                display_answer = "(no final answer — thinking was cut off mid-generation)"
+            else:
+                display_answer = raw_str[:300]
             return (
-                '<div style="font-family:system-ui,sans-serif;padding:16px;border-radius:8px;'
-                'background:#1e293b;border:1px solid #ef4444">'
-                '<div style="display:flex;gap:12px;margin-bottom:12px">'
-                '<div style="flex:1">'
-                '<div style="color:#64748b;font-size:11px;text-transform:uppercase;letter-spacing:0.05em;margin-bottom:6px">Expected</div>'
-                f'<div style="background:#065f46;color:#a7f3d0;padding:10px 14px;border-radius:6px;'
-                f'font-family:monospace;font-size:15px;font-weight:600;text-align:center">'
-                f'{html.escape(expected_str)}</div></div>'
-                '<div style="display:flex;align-items:end;padding-bottom:10px;color:#64748b;font-size:18px">&ne;</div>'
-                '<div style="flex:1">'
-                '<div style="color:#64748b;font-size:11px;text-transform:uppercase;letter-spacing:0.05em;margin-bottom:6px">Model Answer</div>'
-                f'<div style="background:#7f1d1d;color:#fecaca;padding:10px 14px;border-radius:6px;'
-                f'font-family:monospace;font-size:15px;font-weight:600;text-align:center">'
-                f'{html.escape(display_answer[:200])}</div></div>'
+                '<div class="diff-panel diff-panel-bad">'
+                '<div style="display:flex;gap:12px;margin-bottom:12px;flex-wrap:wrap">'
+                '<div style="flex:1 1 200px;min-width:0">'
+                '<div class="diff-label">Expected</div>'
+                f'<div class="diff-expected">{html.escape(expected_str)}</div></div>'
+                '<div class="diff-vs">&ne;</div>'
+                '<div style="flex:1 1 200px;min-width:0">'
+                '<div class="diff-label">Model Answer</div>'
+                f'<div class="diff-model">{html.escape(display_answer[:200])}</div></div>'
                 '</div>'
-                f'<details style="margin-top:8px"><summary style="color:#64748b;font-size:11px;cursor:pointer;'
-                f'text-transform:uppercase;letter-spacing:0.05em">Full model response</summary>'
-                f'<pre style="margin-top:8px;padding:10px;background:#0f172a;color:#94a3b8;border-radius:6px;'
-                f'font-size:11px;white-space:pre-wrap;word-break:break-word;max-height:200px;overflow:auto">'
-                f'{html.escape(raw_str[:2000])}</pre></details>'
+                f'<details class="diff-details"><summary>Full model response</summary>'
+                f'<pre class="diff-raw">{html.escape(raw_str[:4000])}</pre></details>'
                 '</div>'
             )
 
@@ -837,25 +1107,22 @@ class BaseBenchmark(ABC):
         ))
         if not diff:
             return (
-                '<div style="font-family:system-ui,sans-serif;padding:20px;border-radius:8px;'
-                'background:#1e293b;border:1px solid #065f46;text-align:center">'
-                '<div style="color:#a7f3d0;font-size:14px;font-weight:600">&#10003; Output matches expected</div></div>'
+                '<div class="diff-panel diff-panel-ok" style="padding:20px">'
+                '<div class="diff-ok-text" style="margin-bottom:0">&#10003; Output matches expected</div></div>'
             )
         lines_html = []
         for line in diff:
             escaped = html.escape(line.rstrip())
             if line.startswith("+") and not line.startswith("+++"):
-                lines_html.append(f'<div style="background:#065f4640;color:#a7f3d0;padding:1px 8px">{escaped}</div>')
+                lines_html.append(f'<div class="diff-line-add">{escaped}</div>')
             elif line.startswith("-") and not line.startswith("---"):
-                lines_html.append(f'<div style="background:#7f1d1d40;color:#fecaca;padding:1px 8px">{escaped}</div>')
+                lines_html.append(f'<div class="diff-line-sub">{escaped}</div>')
             elif line.startswith("@@"):
-                lines_html.append(f'<div style="color:#60a5fa;padding:1px 8px;font-weight:600">{escaped}</div>')
+                lines_html.append(f'<div class="diff-line-hunk">{escaped}</div>')
             else:
-                lines_html.append(f'<div style="color:#e2e8f0;padding:1px 8px">{escaped}</div>')
+                lines_html.append(f'<div class="diff-line-ctx">{escaped}</div>')
         return (
-            '<div style="font-family:monospace;font-size:12px;background:#0f172a;'
-            'border-radius:8px;border:1px solid #334155;overflow-x:auto">'
-            '<div style="padding:8px 12px;border-bottom:1px solid #334155;color:#64748b;font-size:11px;'
-            'text-transform:uppercase;letter-spacing:0.05em">Code Diff</div>'
+            '<div class="diff-block-mono">'
+            '<div class="diff-block-head">Code Diff</div>'
             f'<div style="padding:4px 0">{"".join(lines_html)}</div></div>'
         )

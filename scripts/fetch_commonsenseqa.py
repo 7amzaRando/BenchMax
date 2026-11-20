@@ -1,5 +1,6 @@
 """Download CommonSenseQA dataset from HuggingFace (validation split, 1,221 samples)."""
-import json, sys
+import json
+import sys
 from pathlib import Path
 
 try:
@@ -22,7 +23,6 @@ def download_commonsenseqa():
         choices = item.get("choices", {})
         answer_key = item.get("answerKey", "")
         texts = choices.get("text", [])
-        labels = choices.get("label", [])
         if not question or not texts or not answer_key:
             continue
         samples.append({

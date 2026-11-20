@@ -5,10 +5,8 @@ Docker container. Import-hook unit tests target the container_runner copy
 (the hooks execute in-container; safe_executor keeps no host copy).
 """
 import os
-import shutil
 import subprocess
 import tempfile
-import time
 import pytest
 
 from backend.sandbox.safe_executor import (
@@ -172,7 +170,7 @@ class TestBigCodeBench:
         )
         result = check_correctness_bigcodebench(
             code=code, test_code=test_code, timeout=10.0,
-            block_child_processes=False, block_network=False,
+            block_network=False,
         )
         assert result["passed"] is True
 
@@ -181,7 +179,7 @@ class TestBigCodeBench:
         test_code = "class TestCases:\n    pass"
         result = check_correctness_bigcodebench(
             code=code, test_code=test_code, timeout=2.0,
-            block_child_processes=False, block_network=False,
+            block_network=False,
         )
         assert result["passed"] is False
         assert "timed out" in result["result"]
@@ -191,7 +189,7 @@ class TestBigCodeBench:
         test_code = "class TestCases:\n    def test_bad("
         result = check_correctness_bigcodebench(
             code=code, test_code=test_code, timeout=10.0,
-            block_child_processes=False, block_network=False,
+            block_network=False,
         )
         assert result["passed"] is False
         assert len(result["details"]) > 0
