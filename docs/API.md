@@ -239,7 +239,7 @@ Register an HTTP(S) URL once; every run that reaches COMPLETED/FAILED/HALTED fir
 
 ## MCP Server
 
-BenchMax speaks the Model Context Protocol two ways (20 tools: benchmarks/history/results/status/control/resume-queue/cancel-resume/move/retry-failed/telemetry plus `set_endpoint`, `get_endpoint`, `list_models`, `check_endpoint_health`, `register_webhook`, `list_webhooks`, `delete_webhook`):
+BenchMax speaks the Model Context Protocol two ways (20 tools: benchmarks/history/results/status/control/resume-queue/cancel-resume/move/retry-failed/telemetry plus `run_benchmark`, `run_batch`, `compare_runs`, `set_endpoint`, `get_endpoint`, `list_models`, `check_endpoint_health`, `register_webhook`, `list_webhooks`, `delete_webhook`):
 
 - **Stdio** (same machine): `.venv\Scripts\python mcp_server.py` — point any MCP client at it.
 - **Remote** (LAN included): `http://127.0.0.1:8000/mcp` (Streamable HTTP, LAN clients need the Bearer token).

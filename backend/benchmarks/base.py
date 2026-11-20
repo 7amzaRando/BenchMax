@@ -790,6 +790,10 @@ class BaseBenchmark(ABC):
                 action, _last_status_check = self._poll_run_status(
                     run, run_logger, i, len(dataset), _last_status_check)
                 if action != "ok":
+                    # Don't lose buffered results on pause/halt/stop: flush
+                    # whatever has been evaluated before returning.
+                    _flush_batch(i)
+                    _abort_if_flush_failed()
                     return
 
                 sample = dataset[i]

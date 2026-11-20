@@ -237,7 +237,7 @@ export function haltRun(runId: number) {
 }
 
 export function retryFailedSamples(runId: number) {
-  return fetchJson<{ run_id: number; parent_run_id: number; retried: number; message: string }>(
+  return fetchJson<{ run_id: number; parent_run_id: number | null; retried: number; message: string }>(
     `/run/${runId}/retry-failed`, { method: 'POST' });
 }
 

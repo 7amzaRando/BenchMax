@@ -234,7 +234,7 @@ class BFCLBenchmark(BaseBenchmark):
             model_name=model_name,
         )
 
-        extracted, _no_answer = answer_text(generation)
+        extracted, no_answer = answer_text(generation)
         cleaned = re.sub(r'```(?:json)?\s*([\s\S]*?)\s*```', r'\1', extracted)
         cleaned = cleaned.strip()
 
@@ -246,7 +246,10 @@ class BFCLBenchmark(BaseBenchmark):
             actual_calls = []
 
         if category in ("irrelevance", "live_irrelevance"):
-            correct = len(actual_calls) == 0
+            # Abstaining is correct only when the model actually produced an
+            # answer that contains no calls; an empty/cut-off response is not
+            # a valid abstention.
+            correct = len(actual_calls) == 0 and not no_answer and bool(extracted.strip())
             score_data = {
                 "category": category,
                 "ast_score": 1.0 if correct else 0.0,

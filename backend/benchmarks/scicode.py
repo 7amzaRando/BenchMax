@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from backend.benchmarks.base import BaseBenchmark
-from backend.benchmarks.scoring import answer_text
+from backend.benchmarks.scoring import NO_ANSWER_ERROR, answer_text
 
 logger = logging.getLogger(__name__)
 
@@ -198,7 +198,18 @@ class SciCodeBenchmark(BaseBenchmark):
             total_thinking += int(gen.get("thinking_tokens", 0))
             total_response += int(gen.get("response_tokens", 0))
             total_prompt_tokens += int(gen.get("prompt_tokens", 0))
-            code = _extract_python_block(answer_text(gen)[0])
+            answer, no_answer = answer_text(gen)
+            if not answer.strip():
+                # An empty/cut-off generation cannot produce a valid step.
+                return self._result(
+                    prompt, gen,
+                    extracted_code="",
+                    correct=False,
+                    error_message=(NO_ANSWER_ERROR if no_answer else "Empty response"),
+                    scoring_details={"category": sample.get("category"), "skipped": False,
+                                     "skip_reason": "empty_answer"},
+                )
+            code = _extract_python_block(answer)
             code_so_far.append(code)
 
         # Accumulate dependencies + code through each step for grading.
