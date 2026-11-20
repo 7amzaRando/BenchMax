@@ -32,6 +32,7 @@ MAX_RUN_SECONDS = float(os.environ.get("BENCHMAX_TELEMETRY_MAX_SECONDS", "21600"
 FLUSH_EVERY = 6  # one DB write per ~30 s at the default interval
 
 _samplers: dict[int, threading.Event] = {}
+_sampler_threads: dict[int, threading.Thread] = {}
 _lock = threading.Lock()
 
 
@@ -49,8 +50,14 @@ def start_run_sampler(run_id: int) -> bool:
         logger.debug("Run telemetry disabled (BENCHMAX_TELEMETRY_INTERVAL=%s) — not starting sampler for run %s", SAMPLER_INTERVAL, run_id)
         return False
     with _lock:
-        if run_id in _samplers:
+        # A stale entry whose thread has exited (or never started) must not
+        # block a fresh start — otherwise resume after a timed-out stop
+        # silently gets no telemetry.
+        existing_thread = _sampler_threads.get(run_id)
+        if run_id in _samplers and (existing_thread is None or existing_thread.is_alive()):
             return False
+        _samplers.pop(run_id, None)
+        _sampler_threads.pop(run_id, None)
         stop_ev = threading.Event()
         _samplers[run_id] = stop_ev
     try:
@@ -64,8 +71,11 @@ def start_run_sampler(run_id: int) -> bool:
     except Exception:
         with _lock:
             _samplers.pop(run_id, None)
+            _sampler_threads.pop(run_id, None)
         logger.debug("Failed to start telemetry sampler thread for run %s", run_id, exc_info=True)
         return False
+    with _lock:
+        _sampler_threads[run_id] = thread
     return True
 
 
@@ -87,7 +97,11 @@ def stop_run_sampler(run_id: int, wait_seconds: float = 2.0) -> None:
         if is_sampling(run_id) is False:
             return
         time.sleep(0.05)
-
+    # Timed out waiting for the thread to exit — unregister so a later
+    # start (resume) is not blocked; the thread's own finally will no-op.
+    with _lock:
+        _samplers.pop(run_id, None)
+        _sampler_threads.pop(run_id, None)
 
 def is_sampling(run_id: int) -> bool:
     """True while a sampler thread for ``run_id`` is registered."""
@@ -152,3 +166,4 @@ def _run_sampler(run_id: int, stop_ev: threading.Event) -> None:
     finally:
         with _lock:
             _samplers.pop(run_id, None)
+            _sampler_threads.pop(run_id, None)

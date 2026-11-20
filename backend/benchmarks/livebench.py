@@ -7,7 +7,7 @@ from html.parser import HTMLParser
 from typing import Dict, Any, List, Optional
 
 from backend.benchmarks.base import BaseBenchmark
-from backend.benchmarks.scoring import answer_text
+from backend.benchmarks.scoring import NO_ANSWER_ERROR, answer_text
 from backend.benchmarks.aime import extract_aime_answer
 from backend.benchmarks.ifeval_official import instructions_registry
 
@@ -610,6 +610,9 @@ class LiveBenchBenchmark(BaseBenchmark):
         else:
             correct, error_message, extracted = self._grade_mcq(sample, answer_content)
 
+        if _no_answer:
+            correct = False
+            error_message = NO_ANSWER_ERROR
         return self._result(
             prompt, gen,
             extracted_code=extracted,

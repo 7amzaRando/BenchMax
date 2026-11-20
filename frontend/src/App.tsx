@@ -117,7 +117,7 @@ function AppContent() {
         <div className="flex-1 min-w-0 lg:pl-[68px] flex flex-col min-h-screen">
           <TopBar onMenu={() => setSidebarOpen(v => !v)} />
 
-          <main key={state.activeTab} className="flex-1 w-full max-w-[1680px] mx-auto px-4 lg:px-6 py-6 animate-pageIn">
+          <main className="flex-1 w-full max-w-[1680px] mx-auto px-4 lg:px-6 py-6 animate-pageIn">
             <UpdateBanner />
             {/* quick status strip when running — pause/resume from any tab */}
             {state.activeRunId && state.runStatus?.run_progress && (

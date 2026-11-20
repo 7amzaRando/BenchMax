@@ -21,7 +21,7 @@ CLI_CONFIG = Path(__file__).parent / ".cli_config.json"
 try:
     from backend.version import __version__ as VERSION
 except Exception:
-    VERSION = "2.0.3"
+    VERSION = "3.0.0"
 
 try:
     import httpx
@@ -877,7 +877,7 @@ def build_parser():
         description="BenchMax CLI — LLM benchmarking from the command line",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
-commands (49):
+commands (52):
   health                        Check server status
    connect --url URL             Connect to LM Studio / OpenAI-compatible API
    models                        List loaded models
@@ -1067,7 +1067,7 @@ examples:
                     help="up = starts sooner, down = starts later")
 
     rf = sub.add_parser("retry-failed", parents=[common],
-                        help="Re-run only the failed samples of a finished run as a new child run")
+                        help="Re-run only the failed samples of a finished run, in place")
     rf.add_argument("--run-id", type=int, required=True)
     rf.add_argument("--api-url", default="", help="Provider base URL for the child run (default: stored/default)")
     rf.add_argument("--api-key", default="", help="Provider API key for the child run (never persisted)")

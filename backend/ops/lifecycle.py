@@ -183,7 +183,13 @@ def _start_benchmark_thread(
                 logger.warning(f"Run {run_id} already has an active thread — skipping duplicate start.")
                 return None
             _active_threads[run_id] = thread
-        thread.start()
+        try:
+            thread.start()
+        except Exception:
+            with _active_threads_lock:
+                _active_threads.pop(run_id, None)
+            _run_slots.release()
+            raise
     return thread
 
 
@@ -770,7 +776,8 @@ def resume_run(
             # Queue it and drain synchronously: on an idle server this starts
             # the run right away, otherwise it stays queued and starts when
             # the active run's thread finishes.
-            stored_params = run.get_parameters()
+            original_params = run.get_parameters()
+            stored_params = dict(original_params)
             stored_params["disable_repetition_detection"] = disable_rep_detection
             stored_params["stream_timeout"] = stream_timeout
             stored_params["stream_retries"] = stream_retries
@@ -806,6 +813,11 @@ def resume_run(
             }
             ahead = _enqueue_resume(entry)
             if ahead == -1:
+                # Undo the mutation: the queued entry keeps the old settings,
+                # so the user's new params must not be persisted.
+                run.status = previous_status
+                run.set_parameters(original_params)
+                db.commit()
                 logger.info(f"Resume for run {run_id} already queued — leaving it queued.")
                 return f"Run {run_id} is already queued to resume — it will start when the active run finishes."
             started = _drain_resume_queue()

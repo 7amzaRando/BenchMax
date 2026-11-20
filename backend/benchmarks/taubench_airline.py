@@ -1164,7 +1164,15 @@ class Tau3AirlineBenchmark(MultiTurnBenchmark):
             # that made zero tool calls and did not end on a proper signal
             # (agent/user stop, transfer) is incorrect by construction.
             proper_end = termination in ("agent_stop", "user_stop", "transfer")
-            if tool_calls_made == 0 and not proper_end:
+            # Zero tool calls can only be legitimate when the agent genuinely
+            # engaged and stopped cleanly; an empty/abnormal/empty-response run
+            # never attempted the task and must not score correct (even for
+            # tasks with empty reference actions / communicate_info).
+            if tool_calls_made == 0 and (
+                not proper_end
+                or termination == "empty_response"
+                or not final_response.strip()
+            ):
                 logger.info(
                     "Tau3-Airline %s: no tool calls made (termination=%s) — "
                     "scoring incorrect", task_id, termination)
