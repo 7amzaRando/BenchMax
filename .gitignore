@@ -61,6 +61,7 @@ data/.lb_settings
 records/.hf_token
 records/.lb_settings
 records/.lan_password
+records/.lan_enabled
 .lan_password
 .hf_token
 .lb_settings
@@ -82,6 +83,12 @@ records/*.csv
 records/*.xlsx
 records/*.md
 records/*.json
+# DB backups and rotated logs (created during audits / runtime)
+records/*.bak-*
+records/*.db.bak-*
+records/*.log.*
+# User-authored custom benchmarks (personal data, kept out of git)
+records/custom_benchmarks/
 # Root-level stray exports (user ran export to project root)
 all_history_*.csv
 all_history_*.xlsx
@@ -102,11 +109,13 @@ records/*.log
 
 # ── Large / regeneratable datasets (fetch scripts recreate them) ───
 # Mini datasets (5 samples) stay tracked for tests/.exe; full corpora are large
-data/longbench_v2_full.json
 data/mmmu_pro_images/
 data/mmmu_pro_full.json
 data/livecodebench_full.json
-data/niahs_corpus.json
+data/scicode_test_data.h5
+# 119 MB with full LOCOMO contexts - over GitHub's 100 MB file limit.
+# Installed on demand: Connection -> Datasets (scripts/fetch_long_context_memory.py).
+data/long_context_memory_full.json
 # BFCL full is 16 MB — tracked but listed here if you need to save space:
 # data/bfcl/bfcl_full.json
 
@@ -129,7 +138,7 @@ site/out/
 
 # ── Temporary / scratch ─────────────────────────────────────────────
 tmp/
-.tmp_*/
+.tmp_*
 Testing-*/
 *.tmp
 *.bak
@@ -139,14 +148,23 @@ Testing-*/
 # All markdown ignored except root README (project docs stay local)
 *.md
 !README.md
+# Shipped with every release by .github/workflows/release.yml — must be tracked
+!NOTICE.md
 !docs/*.md
 !docs/releases/*.md
 # Tau3-Airline runtime files (vendored upstream data, required by the benchmark)
 !data/taubench_airline_policy.md
 !data/taubench_airline_user_guidelines.md
 
+# Generated project map (docs/PROJECT_MAP.md stays tracked; the HTML build does not)
+docs/PROJECT_MAP.html
+
 # ── Ad-hoc debugging scripts (not part of test suite) ───────────────
 test_*.py
 !tests/test_*.py
 debug_*.py
 scratch_*.py
+
+# GAIA validation attachments (license-gated, not redistributable)
+data/gaia_attachments/
+

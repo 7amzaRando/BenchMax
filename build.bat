@@ -30,7 +30,7 @@ if not exist ".venv\Scripts\python.exe" (
 :: 2. Install dependencies
 echo [2/5] Installing dependencies...
 ".venv\Scripts\python.exe" -m pip install --upgrade pip -q
-".venv\Scripts\python.exe" -m pip install -r backend\requirements.txt -q
+".venv\Scripts\python.exe" -m pip install --require-hashes -r backend\requirements.lock -q
 if %errorlevel% neq 0 (
     echo ERROR: Failed to install dependencies.
     pause
@@ -48,7 +48,7 @@ if %errorlevel% neq 0 (
 cd /d "%~dp0frontend"
 call npm ci --silent
 if %errorlevel% neq 0 (
-    echo WARNING: npm ci failed, trying npm install...
+    echo WARNING: npm ci failed — falling back to npm install; dependency drift possible
     call npm install --silent
     rem NOTE: same early-expansion rule as step 1, use IF ERRORLEVEL here.
     if errorlevel 1 (

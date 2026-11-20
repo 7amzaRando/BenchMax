@@ -1,0 +1,8 @@
+# Fetch-only dependencies for scripts/fetch_*.py tooling.
+# Not required to run the app; install only when fetching/refreshing datasets:
+#   .venv\Scripts\python -m pip install -r backend\requirements-scripts.txt
+datasets>=5.0.1
+huggingface_hub>=1.31.0
+pyarrow>=25.0.1
+gdown>=6.5.1
+uncensorbench>=0.3.7

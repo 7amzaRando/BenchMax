@@ -4,12 +4,11 @@ import os
 root_dir = os.path.abspath(".")
 
 def _data(src, dst):
-    """Add src→dst data file, skipping if src does not exist."""
+    """Add src→dst data file, hard-failing if src does not exist."""
     path = os.path.join(root_dir, src)
     if os.path.exists(path):
         return (path, dst)
-    print(f"  [SKIP] {src} not found, will be downloaded on first use")
-    return None
+    raise SystemExit(f"MISSING DATA FILE: {src} — build aborted; see fetch script or data/ for the fetch hint")
 
 datas = [
     # Mini datasets (always bundled)
@@ -19,7 +18,6 @@ datas = [
     _data("data/aime_mini.json", "data"),
     _data("data/bigcodebench_mini.json", "data"),
     _data("data/bigcodebench_hard_mini.json", "data"),
-    _data("data/longbench_v2_mini.json", "data"),
     _data("data/mmmu_pro_mini.json", "data"),
     _data("data/livebench_mini.json", "data"),
     _data("data/livecodebench_mini.json", "data"),
@@ -44,6 +42,11 @@ datas = [
     _data("data/gaia_mini.json", "data"),
     _data("data/taubench_airline_mini.json", "data"),
     _data("data/toolcall_mini.json", "data"),
+    _data("data/zebralogic_mini.json", "data"),
+    _data("data/ifbench_mini.json", "data"),
+    _data("data/cruxeval_mini.json", "data"),
+    _data("data/xstest_mini.json", "data"),
+    _data("data/scicode_mini.json", "data"),
     # Tau3-Airline runtime files (shared by full + mini runs — not fetched on demand in the .exe)
     _data("data/taubench_airline_db.json", "data"),
     _data("data/taubench_airline_policy.md", "data"),
@@ -117,7 +120,6 @@ a = Analysis(
         'backend.benchmarks.bigcodebench',
         'backend.benchmarks.bfcl',
         'backend.benchmarks.uncensor',
-        'backend.benchmarks.longbench_v2',
         'backend.benchmarks.aider_polyglot',
         'backend.benchmarks.mmmu_pro',
         'backend.benchmarks.livebench',
@@ -138,7 +140,21 @@ a = Analysis(
         'backend.benchmarks.gaia',
         'backend.benchmarks.taubench_airline',
         'backend.benchmarks.toolcall',
+        'backend.benchmarks.zebralogic',
+        'backend.benchmarks.ifbench',
+        'backend.benchmarks.ifbench_official.instructions',
+        'backend.benchmarks.ifbench_official.classic_instructions',
+        'backend.benchmarks.ifbench_official.instructions_registry',
+        'backend.benchmarks.ifbench_official.instructions_util',
+        'backend.benchmarks.cruxeval',
+        'backend.benchmarks.xstest',
+        'backend.benchmarks.ruler',
+        'backend.benchmarks.ruler_tasks',
+        'backend.benchmarks.scicode',
         'backend.benchmarks.multi_turn_base',
+        # Custom benchmark builder (user-authored JSON benchmarks in records/)
+        'backend.benchmarks.custom',
+        'backend.ops.custom',
         'backend.sandbox.safe_executor',
         'backend.sandbox.docker_executor',
         'backend.sandbox.bfcl_checker',
@@ -152,6 +168,7 @@ a = Analysis(
         'backend.logging_setup',
         'backend.lm_studio.client',
         'backend.telemetry.monitor',
+        'backend.telemetry.run_sampler',
         # Export / serialization deps (auto-detected but ensure bundled)
         'orjson',
         'openpyxl',

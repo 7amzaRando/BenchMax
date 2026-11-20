@@ -14,7 +14,7 @@ name: Release build
 on:
   push:
     tags:
-      - "v*.*.*"
+      - "v[0-9]+.[0-9]+.[0-9]+"
   workflow_dispatch:
     inputs:
       tag:
@@ -25,26 +25,27 @@ on:
         required: false
         default: ""
 
-permissions:
-  contents: write
-
 jobs:
   build-exe:
     runs-on: windows-latest
     timeout-minutes: 60
+    permissions:
+      contents: write   # create/update the GitHub Release + upload the .exe
+      id-token: write   # attest-build-provenance: OIDC token for provenance
+      attestations: write  # attest-build-provenance: write the attestation
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ inputs.tag || github.ref }}
 
       - name: Set up Python 3.11
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
           python-version: "3.11"
           cache: pip
 
       - name: Set up Node 22
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "22"
           cache: npm
@@ -53,8 +54,12 @@ jobs:
       - name: Install Python dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install -r backend/requirements.lock
-          pip install pyinstaller
+          pip install --require-hashes -r backend/requirements.lock
+          pip install pyinstaller==6.22.3
+        shell: bash
+
+      - name: Import smoke (fail fast on broken builds)
+        run: python -c "import backend.main"
         shell: bash
 
       - name: Build frontend
@@ -63,6 +68,10 @@ jobs:
           npm ci
           npm run build
           test -f dist/index.html || (echo "ERROR: frontend/dist/index.html missing" && exit 1)
+        shell: bash
+
+      - name: Content guard (niahs corpus)
+        run: test -f data/niahs_corpus.json || (echo "niahs_corpus.json missing from checkout" && exit 1)
         shell: bash
 
       - name: Build BenchMax.exe
@@ -74,12 +83,14 @@ jobs:
       - name: Resolve release notes
         id: notes
         shell: bash
+        env:
+          NOTES_FILE: ${{ inputs.notes_file }}
         run: |
           TAG="${{ inputs.tag || github.ref_name }}"
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
-          if [ -n "${{ inputs.notes_file }}" ] && [ -f "${{ inputs.notes_file }}" ]; then
-            cp "${{ inputs.notes_file }}" release_body.md
-            echo "source=${{ inputs.notes_file }}" >> "$GITHUB_OUTPUT"
+          if [ -n "$NOTES_FILE" ] && [ -f "$NOTES_FILE" ]; then
+            cp "$NOTES_FILE" release_body.md
+            echo "source=$NOTES_FILE" >> "$GITHUB_OUTPUT"
           elif [ -f "docs/releases/${TAG}.md" ]; then
             cp "docs/releases/${TAG}.md" release_body.md
             echo "source=docs/releases/${TAG}.md" >> "$GITHUB_OUTPUT"
@@ -88,10 +99,25 @@ jobs:
             echo "source=fallback" >> "$GITHUB_OUTPUT"
           fi
 
+      - name: Generate third-party license inventory
+        run: |
+          pip install pip-licenses==5.0.0
+          pip-licenses --format=json --with-license-urls --with-system > THIRD_PARTY_LICENSES.json
+        shell: bash
+
       - name: Publish GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           tag_name: ${{ steps.notes.outputs.tag }}
-          files: dist/BenchMax.exe
+          files: |
+            dist/BenchMax.exe
+            LICENSE
+            NOTICE.md
+            THIRD_PARTY_LICENSES.json
           fail_on_unmatched_files: true
           body_path: release_body.md
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/BenchMax.exe

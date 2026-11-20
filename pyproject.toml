@@ -11,9 +11,16 @@ markers = [
 [tool.coverage.run]
 relative_files = true
 source = ["backend"]
+# Vendored upstream verifiers (Apache-2.0) — kept as close to upstream as
+# practical; counting them against the gate punishes vendoring them and
+# dilutes what the percentage means. Mirrors the ruff per-file-ignores.
+omit = [
+  "backend/benchmarks/ifbench_official/*",
+  "backend/benchmarks/ifeval_official/*",
+]
 
 [tool.coverage.report]
-fail_under = 48
+fail_under = 55
 exclude_lines = [
   "if TYPE_CHECKING:",
   "@abstractmethod",
@@ -22,3 +29,12 @@ exclude_lines = [
 [tool.ruff.lint]
 select = ["E", "F"]
 ignore = ["E501", "E741"]
+
+[tool.ruff.lint.per-file-ignores]
+# Vendored upstream IfBench verifiers — kept byte-identical to upstream except
+# package imports (Apache-2.0, github.com/allenai/IFBench). Same rationale as
+# NOT linting upstream test fixtures.
+"backend/benchmarks/ifbench_official/**" = ["E", "F"]
+# Fetch scripts insert the repo root into sys.path before importing backend/*,
+# so imports after the bootstrap are intentional, not style drift.
+"scripts/fetch_*.py" = ["E402"]
