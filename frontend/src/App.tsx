@@ -1,15 +1,19 @@
 import { useCallback, useState, lazy, Suspense, type ReactNode } from 'react'
 import { BenchMaxProvider, useApp } from '@/lib/context'
-import { useRunPolling, useHealthPolling, useVisibilityPause, useHardwarePolling, useDarkModeSync, useTitleSync, useKeyboardShortcuts, useSettingsSync } from '@/lib/hooks'
+import { useRunPolling, useHealthPolling, useVisibilityPause, useHardwarePolling, useThemeSync, useTitleSync, useKeyboardShortcuts, useSettingsSync } from '@/lib/hooks'
+import { APP_VERSION, BENCHMARK_COUNT } from '@/lib/version'
 import Sidebar from '@/components/Sidebar'
 import TopBar from '@/components/TopBar'
 import ShortcutsDialog from '@/components/ShortcutsDialog'
 import ServerStatusBanner from '@/components/ServerStatusBanner'
 import UpdateBanner from '@/components/UpdateBanner'
+import RunStatusStrip from '@/components/RunStatusStrip'
 import LanLoginGate from '@/components/LanLoginGate'
+import CommandPalette from '@/components/CommandPalette'
+import GettingStarted from '@/components/GettingStarted'
 import Background from '@/components/ui/background'
-import * as api from '@/lib/api'
-import { ToastProvider, useToast } from '@/components/ui/toast-provider'
+import { ToastProvider } from '@/components/ui/toast-provider'
+import { SkeletonCard, SkeletonTable } from '@/components/Skeleton'
 import React from 'react'
 
 class ErrorBoundary extends React.Component<{children: React.ReactNode}, {hasError: boolean}> {
@@ -70,38 +74,33 @@ const LeaderboardTab = lazy(() => import('@/pages/LeaderboardTab'))
 const SettingsTab = lazy(() => import('@/pages/SettingsTab'))
 
 function LoadingFallback({ children }: { children: ReactNode }) {
-  return <Suspense fallback={<div className="p-8 text-center text-sm text-muted-foreground">Loading…</div>}>{children}</Suspense>
+  return (
+    <Suspense
+      fallback={
+        <div className="space-y-5 max-w-[1080px]" aria-busy="true" aria-label="Loading">
+          <SkeletonCard />
+          <SkeletonCard />
+          <SkeletonTable rows={4} />
+        </div>
+      }
+    >
+      {children}
+    </Suspense>
+  )
 }
 
 function AppContent() {
   const { state, dispatch } = useApp()
-  const { toast } = useToast()
   const [sidebarOpen, setSidebarOpen] = useState(false)
 
   useRunPolling()
   useHealthPolling()
   useHardwarePolling()
-  useDarkModeSync()
+  useThemeSync()
   useTitleSync()
   useKeyboardShortcuts()
   useVisibilityPause()
   useSettingsSync()
-
-  const handleConnect = useCallback(async () => {
-    const result = await api.connectLMStudio(state.connection.apiUrl, state.connection.apiKey)
-    if (result.status.startsWith('Connection failed')) {
-      dispatch({ type: 'SET_CONNECTION', payload: { connected: false, models: [] } })
-      toast({ title: "Connection Failed", description: result.status, variant: "error" })
-      return
-    }
-    dispatch({ type: 'SET_CONNECTION', payload: {
-      connected: true,
-      models: result.choices || [],
-      selectedModel: result.selected || '',
-      metadata: result.metadata || {},
-    }})
-    toast({ title: "Connected", description: `Connected to ${state.connection.apiUrl}`, variant: "success" })
-  }, [state.connection.apiUrl, state.connection.apiKey, toast, dispatch])
 
   const handleRerun = useCallback((model: string, benchmark: string, params: Record<string, unknown>) => {
     dispatch({ type: 'SET_PENDING_RERUN', payload: { model, benchmark, params } })
@@ -109,31 +108,24 @@ function AppContent() {
   }, [dispatch])
 
   return (
-    <div className={`min-h-screen bg-background text-foreground font-sans ${state.darkMode ? 'dark' : ''}`}>
+    <div className="min-h-screen bg-background text-foreground font-sans">
       <Background />
 
       <div className="relative z-10 min-h-screen flex">
         <Sidebar open={sidebarOpen} onClose={() => setSidebarOpen(false)} />
 
-        <div className="flex-1 min-w-0 lg:pl-[272px] flex flex-col min-h-screen">
+        <div className="flex-1 min-w-0 lg:pl-[68px] flex flex-col min-h-screen">
           <TopBar onMenu={() => setSidebarOpen(v => !v)} />
 
-          <main className="flex-1 w-full max-w-[1280px] mx-auto px-4 lg:px-6 py-6">
+          <main key={state.activeTab} className="flex-1 w-full max-w-[1680px] mx-auto px-4 lg:px-6 py-6 animate-pageIn">
             <UpdateBanner />
-            {/* quick status strip when running */}
+            {/* quick status strip when running — pause/resume from any tab */}
             {state.activeRunId && state.runStatus?.run_progress && (
-              <div className="mb-5 rounded-xl border bg-card shadow-sm px-4 py-3 flex items-center gap-3 text-xs">
-                <span className="w-2 h-2 rounded-full bg-amber-500 animate-pulse shrink-0" />
-                <span className="font-mono font-medium truncate">{state.runStatus.run_progress.active_task || `Run #${state.activeRunId}`}</span>
-                <span className="text-muted-foreground hidden sm:inline truncate">{state.runStatus.run_progress.status_md}</span>
-                <span className="ml-auto font-mono text-muted-foreground hidden md:inline">
-                  {state.runStatus.run_progress.accuracy} · {state.runStatus.run_progress.avg_tps} · {state.runStatus.run_progress.token_stats}
-                </span>
-              </div>
+              <RunStatusStrip runId={state.activeRunId} />
             )}
 
             {state.activeTab === 'connection' && (
-              <TabErrorBoundary name="Connection"><LoadingFallback><ConnectionTab onConnect={handleConnect} /></LoadingFallback></TabErrorBoundary>
+              <TabErrorBoundary name="Connection"><LoadingFallback><ConnectionTab /></LoadingFallback></TabErrorBoundary>
             )}
             {state.activeTab === 'run' && (
               <TabErrorBoundary name="Run"><LoadingFallback><RunBenchmarkTab /></LoadingFallback></TabErrorBoundary>
@@ -153,13 +145,13 @@ function AppContent() {
           </main>
 
           <footer className="border-t border-border/40 bg-card/30 backdrop-blur">
-            <div className="max-w-[1280px] mx-auto px-4 lg:px-6 py-3 flex flex-wrap items-center gap-2.5 text-[11px] text-muted-foreground">
-              <span className="font-mono font-medium tracking-tight">BenchMax <span className="text-foreground">v2.0.3</span></span>
+            <div className="max-w-[1680px] mx-auto px-4 lg:px-6 py-3 flex flex-wrap items-center gap-2.5 text-[11px] text-muted-foreground">
+              <span className="font-mono font-medium tracking-tight">BenchMax <span className="text-foreground">v{APP_VERSION}</span></span>
               <span className="hidden sm:inline-flex items-center gap-2">
                 <span className="w-px h-3 bg-border hidden sm:block" />
                 <span className="inline-flex items-center gap-1.5 rounded-full border border-border bg-muted/50 px-2.5 py-0.5 font-medium">
                   <span className="w-1.5 h-1.5 rounded-full bg-emerald-500" />
-                  30 benchmarks
+                  {BENCHMARK_COUNT} benchmarks
                 </span>
                 <span className="hidden md:inline">Fully local</span>
                 <span className="opacity-30 hidden md:inline">·</span>
@@ -168,10 +160,13 @@ function AppContent() {
               <span className="ml-auto flex items-center gap-2.5">
                 <span className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] font-medium ${state.serverOnline ? 'bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950/30 dark:text-emerald-300 dark:border-emerald-900' : 'bg-red-50 text-red-700 border-red-200 dark:bg-red-950/30 dark:text-red-300 dark:border-red-900'}`}>
                   <span className={`w-1.5 h-1.5 rounded-full ${state.serverOnline ? 'bg-emerald-500 animate-pulse' : 'bg-red-500'}`} />
-                  {state.serverOnline ? 'Online' : 'Offline'}
+                  {state.serverOnline ? 'Server online' : 'Server offline'}
                 </span>
                 <span className="hidden sm:inline-flex items-center gap-1">
                   Press <kbd className="px-1.5 py-0.5 rounded border bg-muted font-mono text-[10px] leading-none">?</kbd>
+                  <span className="opacity-60">or</span>
+                  <kbd className="px-1.5 py-0.5 rounded border bg-muted font-mono text-[10px] leading-none">Ctrl K</kbd>
+                  <span className="opacity-60">for commands</span>
                 </span>
               </span>
             </div>
@@ -181,6 +176,8 @@ function AppContent() {
 
       <ServerStatusBanner />
       <ShortcutsDialog />
+      <CommandPalette />
+      <GettingStarted />
     </div>
   )
 }

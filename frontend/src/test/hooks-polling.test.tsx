@@ -1,0 +1,313 @@
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
+import { render, screen, fireEvent, act, waitFor } from '@testing-library/react'
+import { BenchMaxProvider, useApp } from '@/lib/context'
+import {
+  useRunPolling, useHealthPolling, useHardwarePolling,
+  useTitleSync, useSettingsSync,
+} from '@/lib/hooks'
+import type { PollResponse } from '@/lib/api'
+
+const toastMock = vi.fn()
+
+vi.mock('@/components/ui/toast-provider', () => ({
+  useToast: () => ({ toast: toastMock }),
+  ToastProvider: ({ children }: { children: React.ReactNode }) => <>{children}</>,
+}))
+
+vi.mock('@/lib/api', () => ({
+  poll: vi.fn(),
+  pollStreamUrl: vi.fn((id?: number) => `http://test/poll/stream${id ? `?active_run_id=${id}` : ''}`),
+  health: vi.fn(() => Promise.resolve({ status: 'ok' })),
+  getTelemetry: vi.fn(() => Promise.resolve({
+    cpu_percent: 10, ram_used_gb: 4, ram_total_gb: 16, ram_percent: 25,
+    gpu_available: true, gpu_name: 'GPU', gpu_load: 30, vram_total_mb: 8192, vram_used_mb: 2048, vram_percent: 25,
+  })),
+}))
+
+import * as api from '@/lib/api'
+
+class MockEventSource {
+  static instances: MockEventSource[] = []
+  url: string
+  onmessage: ((ev: { data: string }) => void) | null = null
+  onerror: (() => void) | null = null
+  closed = false
+  constructor(url: string) { this.url = url; MockEventSource.instances.push(this) }
+  close() { this.closed = true }
+  emit(data: unknown) { this.onmessage?.({ data: JSON.stringify(data) }) }
+  fail() { this.onerror?.() }
+}
+
+function makePoll(overrides: Partial<PollResponse> = {}): PollResponse {
+  return {
+    telemetry: {
+      cpu_percent: 11, ram_used_gb: 4, ram_total_gb: 16, ram_percent: 25,
+      gpu_available: true, gpu_name: 'GPU', gpu_load: 22, vram_total_mb: 8192, vram_used_mb: 1024, vram_percent: 12.5,
+    },
+    run_progress: {
+      progress: 0, status_md: '', active_task: '', avg_tps: 0, avg_ttft: 0,
+      accuracy: '', token_stats: '',
+    },
+    batch_progress: {
+      progress: 0, status_md: '', eta: '', summary: [], batch_id: '',
+      completed: 0, total: 0, current_benchmark: '',
+    },
+    ...overrides,
+  } as PollResponse
+}
+
+function Probe() {
+  const { state, dispatch } = useApp()
+  return (
+    <div>
+      <span data-testid="activeRunId">{String(state.activeRunId)}</span>
+      <span data-testid="activeBatchId">{String(state.activeBatchId)}</span>
+      <span data-testid="spark">{state.sparkData.length}</span>
+      <span data-testid="refresh">{state.historyRefreshKey}</span>
+      <span data-testid="serverOnline">{String(state.serverOnline)}</span>
+      <span data-testid="hwLen">{state.hardwareHistory.length}</span>
+      <span data-testid="hwTick">{state.hardwareTick}</span>
+      <button onClick={() => dispatch({ type: 'SET_ACTIVE_RUN_ID', payload: 7 })}>set-run-7</button>
+      <button onClick={() => dispatch({ type: 'SET_ACTIVE_BATCH_ID', payload: 'batch-abc' })}>set-batch</button>
+      <button onClick={() => dispatch({ type: 'SET_SETTINGS', payload: { runPollMs: 5000 } })}>set-poll-5000</button>
+      <button onClick={() => dispatch({ type: 'SET_TELEMETRY_PAUSED', payload: true })}>pause-telemetry</button>
+    </div>
+  )
+}
+
+function RunPollingHarness() {
+  useRunPolling()
+  return <Probe />
+}
+
+function withProvider(ui: React.ReactElement) {
+  return render(<BenchMaxProvider>{ui}</BenchMaxProvider>)
+}
+
+beforeEach(() => {
+  localStorage.clear()
+  toastMock.mockClear()
+  vi.mocked(api.poll).mockReset()
+  vi.mocked(api.pollStreamUrl).mockClear()
+  vi.mocked(api.health).mockReset().mockResolvedValue({ status: 'ok' } as never)
+  vi.mocked(api.getTelemetry).mockClear()
+  MockEventSource.instances = []
+  document.title = 'BenchMax'
+  vi.stubGlobal('EventSource', MockEventSource)
+})
+
+afterEach(() => {
+  vi.unstubAllGlobals()
+  vi.useRealTimers()
+})
+
+describe('useRunPolling', () => {
+  it('opens an SSE stream (not polling) when EventSource is available', () => {
+    withProvider(<RunPollingHarness />)
+    expect(MockEventSource.instances).toHaveLength(1)
+    expect(MockEventSource.instances[0].url).toContain('/poll/stream')
+    expect(api.poll).not.toHaveBeenCalled()
+  })
+
+  it('dispatches run status and appends spark data on SSE messages', () => {
+    withProvider(<RunPollingHarness />)
+    const es = MockEventSource.instances[0]
+    act(() => { es.emit(makePoll({ run_progress: { ...makePoll().run_progress, status_md: 'RUNNING 3/10' } })) })
+    expect(screen.getByTestId('spark').textContent).toBe('1')
+  })
+
+  it('falls back to polling when EventSource is undefined', async () => {
+    vi.useFakeTimers()
+    vi.stubGlobal('EventSource', undefined)
+    vi.mocked(api.poll).mockResolvedValue(makePoll() as never)
+    withProvider(<RunPollingHarness />)
+    await act(async () => { await vi.advanceTimersByTimeAsync(3100) })
+    expect(api.poll).toHaveBeenCalled()
+  })
+
+  it('settles on polling after 5 SSE failures with no successful connect', async () => {
+    vi.useFakeTimers()
+    vi.mocked(api.poll).mockResolvedValue(makePoll() as never)
+    withProvider(<RunPollingHarness />)
+    for (let i = 0; i < 6; i++) {
+      const es = MockEventSource.instances[MockEventSource.instances.length - 1]
+      act(() => { es.fail() })
+      // Advance past any backoff cooldown so the watchdog retries SSE.
+      await act(async () => { await vi.advanceTimersByTimeAsync(61000) })
+    }
+    const countAfterDisable = MockEventSource.instances.length
+    await act(async () => { await vi.advanceTimersByTimeAsync(120000) })
+    expect(MockEventSource.instances.length).toBe(countAfterDisable)
+    expect(countAfterDisable).toBeLessThanOrEqual(6)
+    expect(api.poll).toHaveBeenCalled()
+  })
+
+  it('notifies exactly once per terminal run even if the status repeats', () => {
+    withProvider(<RunPollingHarness />)
+    fireEvent.click(screen.getByText('set-run-7'))
+    const es = MockEventSource.instances[0]
+    const terminal = makePoll({
+      run_progress: { ...makePoll().run_progress, status_md: 'COMPLETED — 10/10', accuracy: '80%' },
+    })
+    act(() => { es.emit(terminal) })
+    act(() => { es.emit(terminal) })
+    const finishedCalls = toastMock.mock.calls.filter(c => String(c[0]?.title).includes('finished'))
+    expect(finishedCalls).toHaveLength(1)
+  })
+
+  it('does not notify for non-terminal statuses', () => {
+    withProvider(<RunPollingHarness />)
+    fireEvent.click(screen.getByText('set-run-7'))
+    const es = MockEventSource.instances[0]
+    act(() => { es.emit(makePoll({ run_progress: { ...makePoll().run_progress, status_md: 'RUNNING 1/10' } })) })
+    expect(toastMock).not.toHaveBeenCalled()
+  })
+
+  it('adopts an externally-started RUNNING run when idle', () => {
+    withProvider(<RunPollingHarness />)
+    const es = MockEventSource.instances[0]
+    expect(screen.getByTestId('activeRunId').textContent).toBe('null')
+    act(() => {
+      es.emit(makePoll({
+        active_runs: [
+          { run_id: 42, model_name: 'm', benchmark_name: 'b', status: 'RUNNING', batch_id: 'batch-xyz', current_index: 1, total_samples: 10 },
+        ],
+      }))
+    })
+    expect(screen.getByTestId('activeRunId').textContent).toBe('42')
+    expect(screen.getByTestId('activeBatchId').textContent).toBe('batch-xyz')
+  })
+
+  it('does not adopt external runs while the user tracks their own run', () => {
+    withProvider(<RunPollingHarness />)
+    fireEvent.click(screen.getByText('set-run-7'))
+    const es = MockEventSource.instances[0]
+    act(() => {
+      es.emit(makePoll({
+        active_runs: [
+          { run_id: 42, model_name: 'm', benchmark_name: 'b', status: 'RUNNING', batch_id: null, current_index: 1, total_samples: 10 },
+        ],
+        run_progress: { ...makePoll().run_progress, status_md: 'RUNNING 1/10' },
+      }))
+    })
+    expect(screen.getByTestId('activeRunId').textContent).toBe('7')
+  })
+
+  it('clears the active run and bumps historyRefreshKey when the server goes idle after a terminal status', () => {
+    withProvider(<RunPollingHarness />)
+    fireEvent.click(screen.getByText('set-run-7'))
+    const es = MockEventSource.instances[0]
+    act(() => {
+      es.emit(makePoll({
+        run_progress: { ...makePoll().run_progress, status_md: 'COMPLETED — 10/10', accuracy: '90%' },
+        active_runs: [],
+      }))
+    })
+    expect(screen.getByTestId('activeRunId').textContent).toBe('null')
+    expect(Number(screen.getByTestId('refresh').textContent)).toBeGreaterThanOrEqual(1)
+  })
+})
+
+describe('useHealthPolling', () => {
+  function HealthHarness() {
+    useHealthPolling()
+    return <Probe />
+  }
+
+  it('sets serverOnline true when health succeeds', async () => {
+    withProvider(<HealthHarness />)
+    await waitFor(() => expect(screen.getByTestId('serverOnline').textContent).toBe('true'))
+  })
+
+  it('sets serverOnline false when health fails', async () => {
+    vi.mocked(api.health).mockRejectedValue(new Error('down') as never)
+    withProvider(<HealthHarness />)
+    await waitFor(() => expect(screen.getByTestId('serverOnline').textContent).toBe('false'))
+  })
+
+  it('re-polls on the configured interval', async () => {
+    vi.useFakeTimers()
+    withProvider(<HealthHarness />)
+    await act(async () => { await vi.advanceTimersByTimeAsync(0) })
+    const callsAfterMount = vi.mocked(api.health).mock.calls.length
+    await act(async () => { await vi.advanceTimersByTimeAsync(30000) })
+    expect(vi.mocked(api.health).mock.calls.length).toBeGreaterThan(callsAfterMount)
+  })
+})
+
+describe('useHardwarePolling', () => {
+  function HardwareHarness() {
+    useHardwarePolling()
+    return <Probe />
+  }
+
+  it('appends a hardware tick from telemetry', async () => {
+    withProvider(<HardwareHarness />)
+    await waitFor(() => expect(screen.getByTestId('hwLen').textContent).toBe('1'))
+    expect(screen.getByTestId('hwTick').textContent).toBe('1')
+  })
+
+  it('does not poll while telemetry is paused', async () => {
+    withProvider(<HardwareHarness />)
+    await waitFor(() => expect(vi.mocked(api.getTelemetry)).toHaveBeenCalled())
+    vi.mocked(api.getTelemetry).mockClear()
+    fireEvent.click(screen.getByText('pause-telemetry'))
+    await act(async () => { await new Promise(r => setTimeout(r, 20)) })
+    expect(vi.mocked(api.getTelemetry)).not.toHaveBeenCalled()
+  })
+
+  it('warns (not throws) when telemetry fails', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    vi.mocked(api.getTelemetry).mockRejectedValueOnce(new Error('boom') as never)
+    withProvider(<HardwareHarness />)
+    await waitFor(() => expect(warn).toHaveBeenCalled())
+    expect(screen.getByTestId('hwLen').textContent).toBe('0')
+    warn.mockRestore()
+  })
+})
+
+describe('useTitleSync', () => {
+  function TitleHarness({ statusMd, progress }: { statusMd: string; progress: number }) {
+    useTitleSync()
+    const { dispatch } = useApp()
+    return (
+      <button
+        data-testid="seed"
+        onClick={() => {
+          dispatch({ type: 'SET_ACTIVE_RUN_ID', payload: 7 })
+          dispatch({
+            type: 'SET_RUN_STATUS',
+            payload: makePoll({ run_progress: { ...makePoll().run_progress, status_md: statusMd, progress, active_task: 'MMLU-Pro' } }),
+          })
+        }}
+      >seed</button>
+    )
+  }
+
+  it('sets a [pct%] title while running and resets to BenchMax otherwise', async () => {
+    withProvider(<TitleHarness statusMd="RUNNING 4/10" progress={0.42} />)
+    fireEvent.click(screen.getByTestId('seed'))
+    await waitFor(() => expect(document.title).toBe('[42%] MMLU-Pro — BenchMax'))
+  })
+
+  it('resets the title to BenchMax when idle', async () => {
+    withProvider(<TitleHarness statusMd="" progress={0} />)
+    expect(document.title).toBe('BenchMax')
+  })
+})
+
+describe('useSettingsSync', () => {
+  function SettingsHarness() {
+    useSettingsSync()
+    return <Probe />
+  }
+
+  it('persists settings changes to localStorage', async () => {
+    withProvider(<SettingsHarness />)
+    fireEvent.click(screen.getByText('set-poll-5000'))
+    await waitFor(() => {
+      const raw = localStorage.getItem('benchmax-settings') || ''
+      expect(raw).toContain('"runPollMs":5000')
+    })
+  })
+})

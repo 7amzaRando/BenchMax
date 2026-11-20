@@ -35,31 +35,32 @@ export function ToastProvider({ children }: { children: React.ReactNode }) {
     <ToastContext.Provider value={{ toast }}>
       <ToastPrimitive.Provider swipeDirection="right">
         {children}
-        {toasts.map(({ id, title, description, variant }) => (
-          <ToastPrimitive.Root
-            key={id}
-            onOpenChange={(open) => {
-              if (!open) {
-                setToasts((prev) => prev.filter((t) => t.id !== id))
-              }
-            }}
-            className={cn(
-              "fixed bottom-4 right-4 z-[100] flex w-full max-w-sm flex-col gap-1 rounded-xl border p-4 shadow-xl transition-all duration-300 animate-fadeInUp",
-              variant === "default" && "bg-card border-l-4 border-l-border text-foreground",
-              variant === "success" && "bg-card border-l-4 border-l-emerald-500 text-foreground",
-              variant === "error" && "bg-card border-l-4 border-l-red-500 text-foreground",
-              variant === "warning" && "bg-card border-l-4 border-l-amber-500 text-foreground"
-            )}
-          >
-            {title && <ToastPrimitive.Title className="text-sm font-bold">{title}</ToastPrimitive.Title>}
-            {description && (
-              <ToastPrimitive.Description className="text-xs text-muted-foreground opacity-90">
-                {description}
-              </ToastPrimitive.Description>
-            )}
-          </ToastPrimitive.Root>
-        ))}
-        <ToastPrimitive.Viewport className="fixed bottom-4 right-4 z-[100] flex max-h-screen w-full flex-col-reverse p-4 sm:top-auto sm:flex-col md:max-w-[420px]" />
+        <ToastPrimitive.Viewport className="fixed bottom-4 right-4 z-[100] flex max-h-screen w-full flex-col-reverse p-4 sm:top-auto sm:flex-col md:max-w-[420px] gap-2">
+          {toasts.map(({ id, title, description, variant }) => (
+            <ToastPrimitive.Root
+              key={id}
+              onOpenChange={(open) => {
+                if (!open) {
+                  setToasts((prev) => prev.filter((t) => t.id !== id))
+                }
+              }}
+              className={cn(
+                "flex w-full max-w-sm flex-col gap-1 rounded-xl border p-4 shadow-xl transition-all duration-300 animate-fadeInUp",
+                variant === "default" && "bg-card border-l-4 border-l-border text-foreground",
+                variant === "success" && "bg-card border-l-4 border-l-emerald-500 text-foreground",
+                variant === "error" && "bg-card border-l-4 border-l-red-500 text-foreground",
+                variant === "warning" && "bg-card border-l-4 border-l-amber-500 text-foreground"
+              )}
+            >
+              {title && <ToastPrimitive.Title className="text-sm font-bold">{title}</ToastPrimitive.Title>}
+              {description && (
+                <ToastPrimitive.Description className="text-xs text-muted-foreground opacity-90">
+                  {description}
+                </ToastPrimitive.Description>
+              )}
+            </ToastPrimitive.Root>
+          ))}
+        </ToastPrimitive.Viewport>
       </ToastPrimitive.Provider>
     </ToastContext.Provider>
   )

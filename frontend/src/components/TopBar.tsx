@@ -1,6 +1,5 @@
 import { memo } from 'react'
 import { useApp } from '@/lib/context'
-import { Sun, Moon } from '@/components/ui/icons'
 
 const TITLES: Record<string, { title: string; desc: string }> = {
   connection: { title: 'Connection', desc: 'Providers, models, datasets & Docker sandbox' },
@@ -19,13 +18,13 @@ export default memo(function TopBar({ onMenu }: { onMenu: () => void }) {
 
   return (
     <header className="sticky top-0 z-30 backdrop-blur-xl border-b bg-[var(--topbar-bg)] border-border/60">
-      <div className="h-[64px] px-4 lg:px-6 flex items-center gap-4 max-w-[1280px] mx-auto w-full">
+      <div className="h-12 px-4 lg:px-6 flex items-center gap-4 max-w-[1680px] mx-auto w-full">
         <button
           onClick={onMenu}
           className="lg:hidden p-2 -ml-2 rounded-lg hover:bg-muted border border-transparent hover:border-border"
           aria-label="Open navigation"
         >
-          <svg width={18} height={18} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2}><path d="M4 6h16M4 12h16M4 18h16" /></svg>
+          <svg width={18} height={18} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.75}><path d="M4 6h16M4 12h16M4 18h16" /></svg>
         </button>
 
         <div className="min-w-0">
@@ -59,9 +58,9 @@ export default memo(function TopBar({ onMenu }: { onMenu: () => void }) {
           )}
 
           <div className="hidden sm:flex items-center gap-1.5 pl-2 ml-1 border-l border-border">
-            <span className={`inline-flex items-center gap-1.5 text-xs px-2.5 py-1.5 rounded-full border font-medium ${state.connection.connected ? 'bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950/30 dark:text-emerald-300 dark:border-emerald-900' : 'bg-muted text-muted-foreground border-border'}`}>
-              <span className={`w-1.5 h-1.5 rounded-full ${state.connection.connected ? 'bg-emerald-500 animate-pulse' : 'bg-zinc-400'}`} />
-              {state.connection.connected ? 'Connected' : 'Offline'}
+            <span className={`inline-flex items-center gap-1.5 text-xs px-2.5 py-1.5 rounded-full border font-medium ${state.connection.connected ? 'bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950/30 dark:text-emerald-300 dark:border-emerald-900' : 'bg-amber-50 text-amber-800 border-amber-200 dark:bg-amber-950/30 dark:text-amber-300 dark:border-amber-900'}`}>
+              <span className={`w-1.5 h-1.5 rounded-full ${state.connection.connected ? 'bg-emerald-500 animate-pulse' : 'bg-amber-500'}`} />
+              {state.connection.connected ? 'Model connected' : 'Model offline'}
             </span>
           </div>
 
@@ -72,15 +71,6 @@ export default memo(function TopBar({ onMenu }: { onMenu: () => void }) {
           >
             <span className="text-muted-foreground">?</span>
             <span className="hidden lg:inline text-muted-foreground">Shortcuts</span>
-          </button>
-
-          <button
-            onClick={() => dispatch({ type: 'SET_DARK_MODE', payload: !state.darkMode })}
-            className="p-2 rounded-lg border border-border bg-card hover:bg-muted transition-colors"
-            aria-label="Toggle theme"
-            title="Toggle dark mode"
-          >
-            {state.darkMode ? <Sun size={16} /> : <Moon size={16} />}
           </button>
         </div>
       </div>

@@ -2,7 +2,7 @@ import { render, screen, fireEvent, waitFor } from '@testing-library/react'
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import SettingsTab from '@/pages/SettingsTab'
 import { BenchMaxProvider } from '@/lib/context'
-import { useSettingsSync, useDarkModeSync } from '@/lib/hooks'
+import { useSettingsSync, useThemeSync } from '@/lib/hooks'
 
 vi.mock('@/lib/api', () => ({
   authStatus: vi.fn(() => Promise.resolve({ password_set: false })),
@@ -11,12 +11,19 @@ vi.mock('@/lib/api', () => ({
   setHfToken: vi.fn(() => Promise.resolve({ status: 'saved' })),
   getLeaderboardSettings: vi.fn(() => Promise.resolve({ api_key: '', supabase_url: '', auto_sync: false })),
   saveLeaderboardSettings: vi.fn(() => Promise.resolve({ status: 'saved' })),
-  exportHistoryLink: vi.fn(() => '/api/export/history'),
+  downloadAuthorized: vi.fn(() => Promise.resolve()),
   getMcpInfo: vi.fn(() => Promise.resolve({
     mounted: true, endpoint: '/mcp', tools: ['list_benchmarks', 'run_benchmark'],
     stdio_command: ['py', 'mcp_server.py'], install_command: 'py cli.py install-mcp --client all',
   })),
   installMcp: vi.fn(() => Promise.resolve({ status: 'ok', action: 'written to', configs: { claude: 'c.json' } })),
+  listCustomBenchmarks: vi.fn(() => Promise.resolve({ benchmarks: [] })),
+  getCustomBenchmark: vi.fn(() => Promise.resolve({ schema_version: 1, name: '', slug: '', samples: [] })),
+  createCustomBenchmark: vi.fn(() => Promise.resolve({ status: 'created' })),
+  updateCustomBenchmark: vi.fn(() => Promise.resolve({ status: 'updated' })),
+  deleteCustomBenchmark: vi.fn(() => Promise.resolve({ status: 'deleted' })),
+  validateCustomBenchmark: vi.fn(() => Promise.resolve({ ok: true, errors: [], samples: 0 })),
+  invalidateBenchmarksCache: vi.fn(),
 }))
 
 vi.mock('@/components/ui/toast-provider', () => ({
@@ -29,7 +36,7 @@ vi.mock('@/components/ui/toast-provider', () => ({
 function renderSettings() {
   function Boot() {
     useSettingsSync()
-    useDarkModeSync()
+    useThemeSync()
     return <SettingsTab />
   }
   return render(<BenchMaxProvider><Boot /></BenchMaxProvider>)
@@ -40,17 +47,43 @@ describe('SettingsTab', () => {
 
   it('renders all sections', () => {
     renderSettings()
-    expect(screen.getByText('Run defaults')).toBeInTheDocument()
-    expect(screen.getByText('Live updates')).toBeInTheDocument()
-    expect(screen.getByText('Appearance')).toBeInTheDocument()
-    expect(screen.getByText('Access & secrets')).toBeInTheDocument()
-    expect(screen.getByText('Data')).toBeInTheDocument()
-    expect(screen.getByText('About')).toBeInTheDocument()
+    // The sticky sub-nav repeats the section headings, so assert presence, not uniqueness.
+    for (const t of ['Run defaults', 'Connection resilience', 'Live updates', 'Appearance', 'Access & secrets', 'Data', 'About']) {
+      expect(screen.getAllByText(t).length).toBeGreaterThan(0)
+    }
+  })
+
+  it('shows the Custom benchmarks section with warning and empty state', async () => {
+    const api = await import('@/lib/api')
+    renderSettings()
+    expect(screen.getAllByText('Custom benchmarks').length).toBeGreaterThan(0)
+    expect(screen.getByText(/Custom benchmarks run locally and use the built-in scorers/)).toBeInTheDocument()
+    await waitFor(() => {
+      expect(api.listCustomBenchmarks).toHaveBeenCalled()
+      expect(screen.getByText(/No custom benchmarks yet/)).toBeInTheDocument()
+    })
+  })
+
+  it('lists a saved custom benchmark and opens the editor prefilled', async () => {
+    const api = await import('@/lib/api')
+    vi.mocked(api.listCustomBenchmarks).mockResolvedValueOnce({
+      benchmarks: [{ name: 'My Company Eval', slug: 'my-company-eval', samples: 12, category: 'Custom', updated_at: '2026-11-13T10:00:00Z' }],
+    })
+    vi.mocked(api.getCustomBenchmark).mockResolvedValueOnce({
+      schema_version: 1, name: 'My Company Eval', slug: 'my-company-eval',
+      description: 'internal product questions', category: 'Custom', samples: [],
+    })
+    renderSettings()
+    expect(await screen.findByText('My Company Eval')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Edit' }))
+    const jsonBox = await screen.findByLabelText('Custom benchmark JSON definition') as HTMLTextAreaElement
+    expect(JSON.parse(jsonBox.value).slug).toBe('my-company-eval')
+    expect(screen.getByLabelText('Custom benchmark name')).toBeInTheDocument()
   })
 
   it('shows MCP status and copyable endpoint once info loads', async () => {
     renderSettings()
-    expect(await screen.findByText('AI access (MCP)')).toBeInTheDocument()
+    expect((await screen.findAllByText('AI access (MCP)')).length).toBeGreaterThan(0)
     await waitFor(() => {
       expect(screen.getByText(/Live — 2 tools/)).toBeInTheDocument()
     })
@@ -79,15 +112,42 @@ describe('SettingsTab', () => {
     })
   })
 
-  it('toggles theme and resets all settings', async () => {    renderSettings()
-    fireEvent.click(screen.getByText('Switch to light mode'))
+  it('switches themes and resets all settings', async () => {
+    renderSettings()
+    fireEvent.click(screen.getByRole('button', { name: /Classic/ }))
     await waitFor(() => {
-      expect(localStorage.getItem('benchmax-theme-dark')).toBe('false')
+      expect(localStorage.getItem('benchmax-theme')).toBe('classic')
+      expect(document.documentElement.dataset.theme).toBe('classic')
+      expect(document.documentElement.classList.contains('dark')).toBe(false)
+    })
+    fireEvent.click(screen.getByRole('button', { name: /Walnut/ }))
+    await waitFor(() => {
+      expect(localStorage.getItem('benchmax-theme')).toBe('walnut')
+      expect(document.documentElement.dataset.theme).toBe('walnut')
+      expect(document.documentElement.classList.contains('dark')).toBe(true)
+    })
+    fireEvent.click(screen.getByRole('button', { name: /Obsidian/ }))
+    await waitFor(() => {
+      expect(document.documentElement.dataset.theme).toBe('obsidian')
+      expect(document.documentElement.classList.contains('dark')).toBe(true)
     })
     fireEvent.click(screen.getByText('Reset all settings'))
     await waitFor(() => {
       const raw = localStorage.getItem('benchmax-settings')
       expect(raw).toContain('8192')
+    })
+  })
+
+  it('persists stream timeout and retries', async () => {
+    renderSettings()
+    const timeout = screen.getByLabelText('Default stream timeout') as HTMLInputElement
+    fireEvent.change(timeout, { target: { value: '120' } })
+    const retries = screen.getByLabelText('Default stream retries') as HTMLInputElement
+    fireEvent.change(retries, { target: { value: '3' } })
+    await waitFor(() => {
+      const raw = localStorage.getItem('benchmax-settings') || ''
+      expect(raw).toContain('"streamTimeout":120')
+      expect(raw).toContain('"streamRetries":3')
     })
   })
 

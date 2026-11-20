@@ -20,6 +20,7 @@ vi.mock('@/lib/api', () => ({
   getActiveModelQueue: vi.fn(() => Promise.resolve({ queue_id: null, status: 'idle' })),
   haltModelQueue: vi.fn(() => Promise.resolve({ status: 'halted' })),
   skipModelQueue: vi.fn(() => Promise.resolve({ status: 'skipped' })),
+  getDockerStatus: vi.fn(() => Promise.resolve({ available: true, image_exists: true, message: 'Docker image ready.' })),
 }))
 
 vi.mock('@/components/ui/toast-provider', () => ({
@@ -65,8 +66,8 @@ describe('RunBenchmarkTab', () => {
       { label: 'LiveBench', name: 'LiveBench', category: 'Composite', docker: false, docker_partial: true, samples: 1436, short: 'Meta-benchmark' },
     ] } as any)
     renderWithProvider(<RunBenchmarkTab />)
-    expect(await screen.findByText('Docker · coding only')).toBeInTheDocument()
-    expect(await screen.findByText('◐ Docker for coding')).toBeInTheDocument()
+    expect(await screen.findByText('Docker · partial')).toBeInTheDocument()
+    expect(await screen.findByText('◐ Docker · partial')).toBeInTheDocument()
   })
   it('switches selection to the first benchmark when the category pill changes', async () => {
     vi.mocked(getBenchmarks).mockResolvedValueOnce({ benchmarks: [

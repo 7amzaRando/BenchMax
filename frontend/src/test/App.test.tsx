@@ -34,15 +34,14 @@ describe('App', () => {
 
   it('renders all nav items', () => {
     render(<App />)
-    expect(screen.getAllByText('Connection').length).toBeGreaterThan(0)
-    expect(screen.getAllByText('Run').length).toBeGreaterThan(0)
-    expect(screen.getByText('Hardware')).toBeInTheDocument()
-    expect(screen.getByText('History')).toBeInTheDocument()
-    expect(screen.getByText('Leaderboard')).toBeInTheDocument()
+    // The desktop rail exposes the six sections as icon buttons with accessible names.
+    for (const name of ['Connection', 'Run', 'Hardware', 'History', 'Leaderboard', 'Settings']) {
+      expect(screen.getByRole('button', { name })).toBeInTheDocument()
+    }
   })
 
-  it('renders dark mode toggle', () => {
+  it('does not render a dark/light theme toggle (theme picked in Settings)', () => {
     render(<App />)
-    expect(screen.getByLabelText('Toggle theme')).toBeInTheDocument()
+    expect(screen.queryByLabelText('Toggle theme')).not.toBeInTheDocument()
   })
 })

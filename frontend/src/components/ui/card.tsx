@@ -10,7 +10,7 @@ const Card = React.forwardRef<HTMLDivElement, React.HTMLAttributes<HTMLDivElemen
         ? "rounded-xl border border-border bg-card shadow-soft"
         : variant === 'outline'
         ? "rounded-xl border border-border bg-card/50"
-        : "rounded-xl border border-border bg-card shadow-card card-hover"
+        : "rounded-xl border border-border bg-card shadow-card card-hover card-highlight"
     return <div ref={ref} className={cn(styles, className)} {...props} />
   }
 )
@@ -44,11 +44,4 @@ const CardContent = React.forwardRef<HTMLDivElement, React.HTMLAttributes<HTMLDi
 )
 CardContent.displayName = "CardContent"
 
-const CardFooter = React.forwardRef<HTMLDivElement, React.HTMLAttributes<HTMLDivElement>>(
-  ({ className, ...props }, ref) => (
-    <div ref={ref} className={cn("flex items-center p-5 pt-0", className)} {...props} />
-  )
-)
-CardFooter.displayName = "CardFooter"
-
-export { Card, CardHeader, CardFooter, CardTitle, CardDescription, CardContent }
+export { Card, CardHeader, CardTitle, CardDescription, CardContent }

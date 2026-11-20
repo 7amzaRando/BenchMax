@@ -1,6 +1,6 @@
 import { memo } from 'react'
 
-export const SkeletonLine = memo(function SkeletonLine({ className = '' }: { className?: string }) {
+const SkeletonLine = memo(function SkeletonLine({ className = '' }: { className?: string }) {
   return <div className={`animate-pulse rounded bg-muted h-4 ${className}`} />
 })
 

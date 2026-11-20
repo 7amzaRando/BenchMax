@@ -1,17 +1,31 @@
-import { useState, useEffect, useMemo, useRef, Fragment } from 'react'
+import { useState, useEffect, useMemo, useRef, Fragment, useCallback } from 'react'
 import { useToast } from '@/components/ui/toast-provider'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Badge } from '@/components/ui/badge'
 import { CopyButton } from '@/components/ui/copy-button'
+import { Hint } from '@/components/ui/hint'
 import { ConfirmDialog } from '@/components/ui/confirm-dialog'
 import { TurnCharts, ConversationViewer } from '@/components/TurnCharts'
+import { RunTelemetryCharts } from '@/components/RunTelemetryCharts'
 import * as api from '@/lib/api'
+import DOMPurify from 'dompurify'
 import { useApp } from '@/lib/context'
-import { BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer, Cell, ReferenceLine } from 'recharts'
+import { BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer, Cell, ReferenceLine, Legend } from 'recharts'
+import ChartEmpty from '@/components/ui/chart-empty'
+import { REDUCED_MOTION } from '@/lib/motion'
 
 const PAGE_SIZE = 25
+const DELETE_GRACE_MS = 8000
+
+interface PendingDelete {
+  runs: api.HistoryEntry[] | null
+  kind: 'single' | 'bulk' | 'clear'
+  ids: number[]
+  timer: ReturnType<typeof setTimeout>
+  expiresAt: number
+}
 
 export default function HistoryResultsTab({ onRerun }: { onRerun?: (model: string, benchmark: string, params: Record<string, unknown>) => void }) {
   const { state, dispatch } = useApp()
@@ -43,10 +57,34 @@ export default function HistoryResultsTab({ onRerun }: { onRerun?: (model: strin
   const [showConversation, setShowConversation] = useState(false)
   const [deleteTarget, setDeleteTarget] = useState<number | null>(null)
   const [deleteTargets, setDeleteTargets] = useState<number[] | null>(null)
+  const [resumeQueue, setResumeQueue] = useState<api.ResumeQueueEntry[]>([])
+  const [hiddenIds, setHiddenIds] = useState<Set<number>>(new Set())
+  const [pendingDelete, setPendingDelete] = useState<PendingDelete | null>(null)
+  const [pendingSeconds, setPendingSeconds] = useState(0)
+  const pendingRef = useRef<PendingDelete | null>(null)
   const { toast } = useToast()
 
+  // Benchmark meta (runtime_generated flag) for the retry button's disabled state.
+  const [benchMetaMap, setBenchMetaMap] = useState<Record<string, { runtime_generated?: boolean }>>({})
+  useEffect(() => {
+    if (activeTab !== 'history') return
+    api.getBenchmarks().then(d => {
+      const m: Record<string, { runtime_generated?: boolean }> = {}
+      ;(d.benchmarks || []).forEach(b => { m[b.name] = { runtime_generated: b.runtime_generated } })
+      setBenchMetaMap(m)
+    }).catch(() => { /* non-fatal — retry button just stays enabled-looking */ })
+  }, [activeTab])
+
+  // Rows staged for deletion stay hidden across loadRuns() refreshes until the
+  // grace period flushes or the user undoes — filter once here so the whole
+  // tab (stats, table, pagination, selection) sees the same set.
+  const visibleRuns = useMemo(
+    () => hiddenIds.size === 0 ? runs : runs.filter(r => !hiddenIds.has(r['Run ID'])),
+    [runs, hiddenIds],
+  )
+
   const sortedRuns = useMemo(() => {
-    const sorted = [...runs].sort((a, b) => {
+    const sorted = [...visibleRuns].sort((a, b) => {
       const va = a[sortColumn as keyof api.HistoryEntry] ?? ''
       const vb = b[sortColumn as keyof api.HistoryEntry] ?? ''
       const numA = parseFloat(String(va).replace(/[^0-9.-]/g, ''))
@@ -55,7 +93,7 @@ export default function HistoryResultsTab({ onRerun }: { onRerun?: (model: strin
       return sortDir === 'asc' ? String(va).localeCompare(String(vb)) : String(vb).localeCompare(String(va))
     })
     return sorted
-  }, [runs, sortColumn, sortDir])
+  }, [visibleRuns, sortColumn, sortDir])
 
   const filteredRuns = useMemo(() => {
     if (!historyFilter.trim()) return sortedRuns
@@ -72,13 +110,165 @@ export default function HistoryResultsTab({ onRerun }: { onRerun?: (model: strin
   useEffect(() => { return () => { mountedRef.current = false } }, [])
   const loadDetailsRunIdRef = useRef<number | null>(null)
   function handleSort(col: string) { if (sortColumn === col) setSortDir(d => d === 'asc' ? 'desc' : 'asc'); else { setSortColumn(col); setSortDir('asc') } }
-  useEffect(() => { if (activeTab === 'history') loadRuns() }, [activeTab])
-  useEffect(() => { loadRuns() }, [historyRefreshKey])
+  // Mount-load + reload on refreshKey bump + reload on switch-to-history,
+  // via a single effect (the previous pair both fired on mount, double-fetching).
+  const historyDidMountRef = useRef(false)
+  useEffect(() => {
+    const first = !historyDidMountRef.current
+    historyDidMountRef.current = true
+    if (first || activeTab === 'history') loadRuns()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeTab, historyRefreshKey])
   async function loadRuns() { try { setLoadError(null); const data = await api.loadHistory(); setRuns(data.runs || []) } catch { setLoadError('Failed to load history') } }
+  const loadResumeQueue = useCallback(async () => {
+    try { const d = await api.getResumeQueue(); setResumeQueue(d.queue || []) } catch { setResumeQueue([]) }
+  }, [])
+  useEffect(() => {
+    if (activeTab !== 'history') return
+    loadResumeQueue()
+    const id = setInterval(loadResumeQueue, 4000)
+    return () => clearInterval(id)
+  }, [activeTab, loadResumeQueue])
+
+  // --- Pending deletion (8s grace + Undo / Delete now) -----------------------
+  // The API call is deferred until the grace timer expires, the user confirms
+  // ("Delete now"), another delete is staged (flushes this one), or the tab
+  // unmounts. Undo just cancels the timer and unhides the rows.
+
+  async function executePendingDelete(p: PendingDelete) {
+    const gone = new Set(p.ids)
+    try {
+      if (p.kind === 'single') {
+        const d = await api.deleteLeaderboardEntry(p.ids[0])
+        setRuns(prev => prev.filter(r => r['Run ID'] !== p.ids[0]))
+        // Selection/details were already detached at stage time if they pointed here.
+        toast({ title: 'Run deleted', description: d.status || `Run ${p.ids[0]} removed`, variant: 'default' })
+      } else if (p.kind === 'bulk') {
+        const d = await api.deleteRuns(p.ids)
+        setRuns(prev => prev.filter(r => !gone.has(r['Run ID'])))
+        // Selection was already detached at stage time if it pointed here.
+        setSelectedIds(prev => { const next = new Set(prev); p.ids.forEach(id => next.delete(id)); return next })
+        anchorRef.current = null
+        toast({ title: 'Runs deleted', description: d.status || `${p.ids.length} runs removed`, variant: 'default' })
+      } else {
+        const d = await api.clearAllHistory('CONFIRM')
+        setRuns(d.history || [])
+        setClearConfirm('')
+        setSelectedRunId(null); setRunDetails(null); setBatchSummary(null); setComparison(null); setDiffHtml('')
+        setSelectedIds(new Set()); anchorRef.current = null
+      }
+      dispatch({ type: 'INCREMENT_HISTORY_REFRESH' })
+    } catch (e: any) {
+      toast({ title: 'Delete failed', description: e?.message || 'Unexpected error', variant: 'error' })
+    } finally {
+      // Whether flushed or failed, drop the hidden marker — on failure the rows
+      // reappear (they were never removed from `runs`), on success they're gone.
+      setHiddenIds(prev => { const next = new Set(prev); p.ids.forEach(id => next.delete(id)); return next })
+    }
+  }
+
+  function stagePendingDelete(kind: PendingDelete['kind'], ids: number[], snapshot: api.HistoryEntry[] | null) {
+    // A new delete flushes the previous pending batch immediately so only one
+    // grace window is ever open; ordering stays intuitive.
+    const existing = pendingRef.current
+    if (existing) {
+      clearTimeout(existing.timer)
+      pendingRef.current = null
+      setPendingDelete(null)
+      void executePendingDelete(existing)
+    }
+    const uniqueIds = [...new Set(ids)]
+    const expiresAt = Date.now() + DELETE_GRACE_MS
+    const timer = setTimeout(() => {
+      const current = pendingRef.current
+      if (!current) return
+      pendingRef.current = null
+      setPendingDelete(null)
+      void executePendingDelete(current)
+    }, DELETE_GRACE_MS)
+    const pending: PendingDelete = { runs: snapshot, kind, ids: uniqueIds, timer, expiresAt }
+    pendingRef.current = pending
+    setPendingDelete(pending)
+    setPendingSeconds(Math.ceil(DELETE_GRACE_MS / 1000))
+    setHiddenIds(prev => { const next = new Set(prev); uniqueIds.forEach(id => next.add(id)); return next })
+    // Hide-and-clear any selection/details pointing at the staged rows, like the old delete did.
+    if (selectedRunId !== null && uniqueIds.includes(selectedRunId)) { setSelectedRunId(null); setRunDetails(null) }
+    setSelectedIds(prev => { const next = new Set(prev); uniqueIds.forEach(id => next.delete(id)); return next })
+    if (anchorRef.current !== null && uniqueIds.includes(anchorRef.current)) anchorRef.current = null
+  }
+
+  function undoPendingDelete() {
+    const p = pendingRef.current
+    if (!p) return
+    clearTimeout(p.timer)
+    pendingRef.current = null
+    setPendingDelete(null)
+    setHiddenIds(prev => { const next = new Set(prev); p.ids.forEach(id => next.delete(id)); return next })
+    toast({ title: 'Delete cancelled', variant: 'default' })
+  }
+
+  function flushPendingDeleteNow() {
+    const p = pendingRef.current
+    if (!p) return
+    clearTimeout(p.timer)
+    pendingRef.current = null
+    setPendingDelete(null)
+    void executePendingDelete(p)
+  }
+
+  // Countdown ticker for the banner (1s resolution). The setTimeout above is
+  // the source of truth for the flush; this only updates the label.
+  useEffect(() => {
+    if (!pendingDelete) return
+    const iv = setInterval(() => {
+      setPendingSeconds(Math.max(0, Math.ceil((pendingDelete.expiresAt - Date.now()) / 1000)))
+    }, 1000)
+    return () => clearInterval(iv)
+  }, [pendingDelete])
+
+  // Switching tabs unmounts this component — flush rather than silently drop
+  // the confirmed deletion.
+  useEffect(() => {
+    return () => {
+      const p = pendingRef.current
+      if (p) { clearTimeout(p.timer); pendingRef.current = null; void executePendingDelete(p) }
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [])
   const RESUMMABLE = ['PAUSED', 'HALTED', 'ERROR']
   async function handleResume(runId: number) {
     setLoadError(null)
-    try { const res = await api.resumeRun(runId, {}); if (res.status?.startsWith('Run ') && !res.status.includes('Cannot resume')) toast({ title: 'Resumed', description: res.status, variant: 'success' }); else toast({ title: 'Resume failed', description: res.status, variant: 'error' }); loadRuns() } catch { setLoadError('Failed to resume'); toast({ title: 'Resume failed', description: 'Unexpected error', variant: 'error' }) }
+    try { const res = await api.resumeRun(runId, {}); const ok = !!res.status?.startsWith('Run ') && !res.status.includes('Cannot resume'); const queued = !!res.status?.includes('queued'); if (ok) toast({ title: queued ? 'Queued' : 'Resumed', description: res.status, variant: 'success' }); else toast({ title: 'Resume failed', description: res.status, variant: 'error' }); loadRuns(); loadResumeQueue() } catch { setLoadError('Failed to resume'); toast({ title: 'Resume failed', description: 'Unexpected error', variant: 'error' }) }
+  }
+  async function handleCancelQueued(runId: number) {
+    try {
+      const res = await api.cancelResume(runId)
+      toast({ title: 'Cancelled', description: res.status, variant: 'success' })
+      loadResumeQueue()
+      loadRuns()
+    } catch (e:any) {
+      toast({ title: 'Cannot cancel', description: String(e?.message || 'Run is not queued.'), variant: 'error' })
+      loadResumeQueue()
+    }
+  }
+  async function handleMoveQueued(runId: number, direction: 'up' | 'down') {
+    try {
+      await api.moveQueuedResume(runId, direction)
+      loadResumeQueue()
+    } catch (e:any) {
+      toast({ title: 'Cannot move', description: String(e?.message || 'Unknown error.'), variant: 'error' })
+      loadResumeQueue()
+    }
+  }
+  async function handleRetryFailed(runId: number, failedCount: number) {
+    try {
+      const res = await api.retryFailedSamples(runId)
+      toast({ title: `Retrying ${res.retried ?? failedCount} samples in run #${res.run_id}`, description: res.message, variant: 'success' })
+      loadRuns()
+      dispatch({ type: 'INCREMENT_HISTORY_REFRESH' })
+    } catch (e: any) {
+      toast({ title: 'Retry failed', description: e?.message || 'Unexpected error', variant: 'error' })
+    }
   }
   const stats = useMemo(() => {
     const total = filteredRuns.length
@@ -155,11 +345,11 @@ export default function HistoryResultsTab({ onRerun }: { onRerun?: (model: strin
     api.loadComparison(ids).then(d => { if (mountedRef.current) setComparison(d) }).catch(() => setLoadError('Failed to compare'))
   }
 
-  async function loadDetails(runId: number) {
+  async function loadDetails(runId: number, loadAll = false) {
     loadDetailsRunIdRef.current = runId
     setSelectedRunId(runId); setDiffHtml(''); setRunDetails(null); setLoadError(null); setDepthResults([]); setSampleCategoryFilter('__all')
     try {
-      const data = await api.loadRunDetails(runId)
+      const data = await api.loadRunDetails(runId, loadAll ? undefined : 200)
       if (!mountedRef.current || loadDetailsRunIdRef.current !== runId) return
       setRunDetails(data as any)
       if (data.samples?.length) setSelectedTask(data.samples[0].Task || data.samples[0].task_id || '')
@@ -174,7 +364,7 @@ export default function HistoryResultsTab({ onRerun }: { onRerun?: (model: strin
   useEffect(()=>{ setShowConversation(false)}, [selectedTask])
   async function loadBatch(id?: string){ const bid=(id || batchId).trim(); if(!bid) return; if(id) setBatchId(bid); setLoadError(null); try{ const d=await api.loadBatchSummary(bid); if(mountedRef.current){ setBatchSummary(d); setTimeout(()=>{ document.querySelector('#batch-summary')?.scrollIntoView({ behavior:'smooth', block:'center'})},100)} }catch{ setLoadError('Failed to load batch') } }
   async function handleCompare(){ if(!compareIds.trim()) return; setLoadError(null); try{ const d=await api.loadComparison(compareIds); if(mountedRef.current) setComparison(d)}catch{ setLoadError('Failed to compare') } }
-  async function handleClear(){ setLoadError(null); try{ const d=await api.clearAllHistory(clearConfirm); if(mountedRef.current){ setRuns(d.history||[]); setClearConfirm(''); setSelectedRunId(null); setRunDetails(null); setBatchSummary(null); setComparison(null); setDiffHtml(''); dispatch({ type:'INCREMENT_HISTORY_REFRESH'}) } }catch{ setLoadError('Failed to clear') } }
+  async function handleClear(){ setLoadError(null); const snapshot = runs; stagePendingDelete('clear', snapshot.map(r => r['Run ID']), snapshot); setClearConfirm('') }
   // Group run-detail samples by per-question category (from scoring_details;
   // falls back to task-id prefix, then benchmark name, so single-category
   // benchmarks still show one group). Powers the category filter + headers.
@@ -207,28 +397,31 @@ export default function HistoryResultsTab({ onRerun }: { onRerun?: (model: strin
     return sampleGroups.filter(g => g.name === sampleCategoryFilter)
   }, [sampleGroups, sampleCategoryFilter])
 
-  async function handleDeleteRun(runId:number){    try{ const d=await api.deleteLeaderboardEntry(runId); setRuns(prev=>prev.filter(r=>r['Run ID']!==runId)); if(selectedRunId===runId){ setSelectedRunId(null); setRunDetails(null)} dispatch({ type:'INCREMENT_HISTORY_REFRESH'}); toast({ title:'Run deleted', description:d.status||`Run ${runId} removed`, variant:'default'}) }catch(e:any){ toast({ title:'Delete failed', description:e.message, variant:'error'})}
+  function handleDeleteRun(runId:number){
+    const snapshot = runs.find(r => r['Run ID'] === runId) || null
+    stagePendingDelete('single', [runId], snapshot ? [snapshot] : null)
     setDeleteTarget(null)
   }
 
-  async function handleDeleteRuns(ids:number[]){
-    try{
-      const d=await api.deleteRuns(ids)
-      const gone = new Set(ids)
-      setRuns(prev=>prev.filter(r=>!gone.has(r['Run ID'])))
-      if(selectedRunId!==null && gone.has(selectedRunId)){ setSelectedRunId(null); setRunDetails(null) }
-      setSelectedIds(prev=>{ const next=new Set(prev); ids.forEach(id=>next.delete(id)); return next })
-      anchorRef.current = null
-      dispatch({ type:'INCREMENT_HISTORY_REFRESH'})
-      toast({ title:'Runs deleted', description:d.status||`${ids.length} runs removed`, variant:'default'})
-    }catch(e:any){ toast({ title:'Delete failed', description:e.message, variant:'error'})}
+  function handleDeleteRuns(ids:number[]){
+    const gone = new Set(ids)
+    const snapshot = runs.filter(r => gone.has(r['Run ID']))
+    stagePendingDelete('bulk', ids, snapshot)
     setDeleteTargets(null)
   }
 
   const batchSummaryData = batchSummary as Record<string, unknown> | null
 
+  // Retry-failed action state for the details header.
+  const selectedRun = useMemo(() => visibleRuns.find(r => r['Run ID'] === selectedRunId) || null, [visibleRuns, selectedRunId])
+  const failedCount = runDetails?.failed_tasks?.length ?? 0
+  const RETRY_TERMINAL = ['COMPLETED', 'ERROR', 'FAILED', 'HALTED']
+  const retryBenchName = runDetails?.benchmark_name || selectedRun?.Benchmark || ''
+  const retryRuntimeGenerated = !!retryBenchName && !!benchMetaMap[retryBenchName]?.runtime_generated
+  const canRetry = failedCount > 0 && !!selectedRun && RETRY_TERMINAL.includes(selectedRun.Status)
+
   return (
-    <div className="space-y-5 max-w-[1080px]">
+    <div className="space-y-5 max-w-[1680px] w-full">
       {/* stats */}
       <div className="grid grid-cols-3 lg:grid-cols-6 gap-3">
         {[
@@ -237,36 +430,42 @@ export default function HistoryResultsTab({ onRerun }: { onRerun?: (model: strin
           { label:'Total tokens', value: (stats.total_tokens_generated||0).toLocaleString() },
           { label:'Benchmarks', value: (stats.benchmarks_run||[]).length },
           { label:'Models', value: (stats.models_tested||[]).length },
-          { label:'Best accuracy', value: stats.best_accuracy?.accuracy==='—' ? '—' : `${stats.best_accuracy?.accuracy}%` },
-        ].map(s=>(
-          <div key={s.label} className="rounded-xl border bg-card px-3.5 py-3">
+          { label:'Best accuracy', value: stats.best_accuracy?.accuracy==='—' ? '—' : `${stats.best_accuracy?.accuracy}%`, sub: stats.best_accuracy?.accuracy==='—' ? undefined : `${stats.best_accuracy?.benchmark} · ${String(stats.best_accuracy?.model ?? '').slice(0,24)}` },
+        ].map((s: { label: string; value: string | number; sub?: string })=>(
+          <div key={s.label} className="rounded-xl border bg-card px-3.5 py-3 min-w-0">
             <div className="text-[11px] tracking-widest uppercase text-muted-foreground font-semibold">{s.label}</div>
             <div className="font-mono text-sm font-semibold mt-1">{s.value}</div>
+            {s.sub && <div className="text-[10px] text-muted-foreground truncate mt-0.5" title={s.sub}>{s.sub}</div>}
           </div>
         ))}
       </div>
 
       {loadError && <div className="rounded-lg border border-red-200 bg-red-50 text-red-700 dark:bg-red-950/30 dark:text-red-300 dark:border-red-900 px-3 py-2 text-xs">{loadError}</div>}
 
+      {/* master–detail: the run list drives a persistent analysis pane on the right */}
+      <div className="grid grid-cols-1 xl:grid-cols-[minmax(0,9fr)_minmax(0,11fr)] gap-5 items-start">
+      <div className="space-y-4 min-w-0">
       <div className="flex flex-wrap items-center gap-3">
         <h2 className="text-sm font-semibold tracking-tight">All runs</h2>
-        <Badge variant="outline" className="font-mono">{filteredRuns.length}/{runs.length}</Badge>
+        <Badge variant="outline" className="font-mono">{filteredRuns.length}/{visibleRuns.length}</Badge>
         <div className="ml-auto flex gap-2 items-center">
           <select className="h-8 text-xs rounded-lg border bg-card px-2" value={exportFormat} onChange={e=>setExportFormat(e.target.value as any)}>
             <option value="CSV">CSV</option><option value="JSON">JSON</option><option value="XLSX">Excel</option><option value="MD">Markdown</option>
           </select>
-          <Button variant="outline" size="sm" asChild>
-            <a href={exportFormat==='MD' ? `/api/export/history/markdown` : `/api/export/history?format=${exportFormat}`} download>Export all</a>
-          </Button>
+          <Button variant="outline" size="sm" onClick={() =>
+            api.downloadAuthorized(
+              exportFormat === 'MD' ? '/export/history/markdown' : `/export/history?format=${exportFormat}`,
+              exportFormat === 'MD' ? 'all_history.md' : `all_history.${exportFormat === 'XLSX' ? 'xlsx' : exportFormat.toLowerCase()}`,
+            ).catch(err => toast({ title: 'Export failed', description: String(err?.message || err), variant: 'error' }))
+          }>Export all</Button>
           <Button variant="outline" size="sm" onClick={loadRuns}>Refresh</Button>
         </div>
       </div>
 
       <div className="flex gap-3 items-center">
         <Input placeholder="Filter by model, benchmark or status…" value={historyFilter} onChange={e=>setHistoryFilter(e.target.value)} className="h-8 text-xs max-w-sm" />
-        <span className="text-xs text-muted-foreground hidden sm:inline">{filteredRuns.length} shown · {PAGE_SIZE}/page</span>
+        <span className="text-xs text-muted-foreground hidden sm:inline">{filteredRuns.length} shown · {PAGE_SIZE}/page<Hint text="Ctrl+click toggles a run, Shift+click selects a range." /></span>
       </div>
-      <div className="text-[11px] text-muted-foreground">Tip: Ctrl+click toggles a run, Shift+click selects a range.</div>
       {selectedIds.size > 0 && (
         <div className="flex flex-wrap items-center gap-2 rounded-lg border bg-muted/30 px-3 py-2 text-xs">
           <Badge variant="outline" className="font-mono">{selectedIds.size} selected</Badge>
@@ -275,83 +474,131 @@ export default function HistoryResultsTab({ onRerun }: { onRerun?: (model: strin
           <select className="h-6 text-xs rounded-md border bg-card px-1" value={selFormat} onChange={e=>setSelFormat(e.target.value as any)} aria-label="Selected export format">
             <option value="CSV">CSV</option><option value="JSON">JSON</option><option value="XLSX">Excel</option>
           </select>
-          <Button variant="outline" size="xs" asChild>
-            <a href={`/api/export/selected?run_ids=${[...selectedIds].sort((a,b)=>a-b).join(',')}&format=${selFormat}`} download>Export selected</a>
-          </Button>
+          <Button variant="outline" size="xs" onClick={() =>
+            api.downloadAuthorized(
+              `/export/selected?run_ids=${[...selectedIds].sort((a, b) => a - b).join(',')}&format=${selFormat}`,
+              `selected_runs.${selFormat === 'XLSX' ? 'xlsx' : selFormat.toLowerCase()}`,
+            ).catch(err => toast({ title: 'Export failed', description: String(err?.message || err), variant: 'error' }))
+          }>Export selected</Button>
           <Button variant="destructive" size="xs" onClick={() => setDeleteTargets([...selectedIds].sort((a,b)=>a-b))}>Delete</Button>
           <Button variant="ghost" size="xs" onClick={() => { setSelectedIds(new Set()); anchorRef.current = null }}>Clear</Button>
         </div>
       )}
 
-      <Card>
-        <CardContent className="p-0 overflow-auto max-h-[460px]">
-          <table className="w-full text-sm min-w-[960px]">
-            <thead className="bg-muted/70 sticky top-0 z-10 backdrop-blur text-[11px] tracking-widest uppercase">
-              <tr className="border-b">
-                <th className="w-[36px] px-2 py-2.5" onClick={e => e.stopPropagation()}>
-                  <input
-                    type="checkbox"
-                    aria-label="Select all runs on this page"
-                    checked={paginatedRuns.length > 0 && paginatedRuns.every(r => selectedIds.has(r['Run ID']))}
-                    onChange={e => {
-                      e.stopPropagation()
-                      setSelectedIds(prev => {
-                        const next = new Set(prev)
-                        if (paginatedRuns.every(r => next.has(r['Run ID']))) paginatedRuns.forEach(r => next.delete(r['Run ID']))
-                        else paginatedRuns.forEach(r => next.add(r['Run ID']))
-                        return next
-                      })
-                    }}
-                  />
-                </th>
-                {[
-                  { k:'Run ID', label:'Run', w:'w-[72px]' },
-                  { k:'Model', label:'Model', w:'min-w-[160px]' },
-                  { k:'Benchmark', label:'Benchmark', w:'min-w-[170px]' },
-                  { k:'Status', label:'Status', w:'w-[110px]' },
-                  { k:'Progress', label:'Progress', w:'w-[110px]' },
-                  { k:'Accuracy', label:'Accuracy', w:'w-[110px]' },
-                  { k:'Avg TPS', label:'Speed', w:'w-[110px]' },
-                  { k:'Created', label:'Created', w:'w-[130px]' },
-                  { k:'Actions', label:'', w:'min-w-[160px]' },
-                ].map(col=>(
-                  <th key={col.k} className={`${col.w} px-3 py-2.5 text-left font-semibold text-muted-foreground whitespace-nowrap ${col.k!=='Actions' ? 'cursor-pointer hover:text-foreground' : ''}`} onClick={()=>col.k!=='Actions' && handleSort(col.k)}>
-                    {col.label}{sortColumn===col.k && <span className="ml-1 text-primary">{sortDir==='asc'?'▲':'▼'}</span>}
-                  </th>
-                ))}
-              </tr>
-            </thead>
-            <tbody className="divide-y divide-border/60">
-              {paginatedRuns.map((r, i)=>(
-                <tr key={r['Run ID']} data-run-id={r['Run ID']} aria-selected={selectedIds.has(r['Run ID'])} className={`group cursor-pointer ${(selectedRunId===r['Run ID'] || selectedIds.has(r['Run ID'])) ? 'bg-primary/[0.06]' : 'hover:bg-muted/40'}`} onClick={e=>handleRowClick(e, r['Run ID'], safePage * PAGE_SIZE + i)}>
-                  <td className="px-2 py-3" onClick={e=>e.stopPropagation()}>
-                    <input type="checkbox" aria-label={`Select run ${r['Run ID']}`} checked={selectedIds.has(r['Run ID'])} onChange={()=>toggleOne(r['Run ID'])} />
-                  </td>
-                  <td className="px-3 py-3 font-mono text-xs font-medium"><span className="inline-flex items-center gap-1.5"><span className={`w-1.5 h-1.5 rounded-full ${r.Status==='COMPLETED'?'bg-emerald-500':r.Status==='ERROR'?'bg-red-500':r.Status==='RUNNING'?'bg-amber-500 animate-pulse':'bg-zinc-400'}`} />#{r['Run ID']}</span></td>
-                  <td className="px-3 py-3"><div className="flex items-center gap-1.5 max-w-[180px]"><span className="truncate text-xs font-medium">{r.Model}</span><CopyButton value={r.Model} /></div>{r.Notes && r.Notes!=='—' && <div className="text-[11px] text-muted-foreground truncate max-w-[180px]">{r.Notes}</div>}</td>
-                  <td className="px-3 py-3"><div className="text-xs font-medium leading-tight">{r.Benchmark}</div><div className="flex items-center gap-1.5 mt-1">{r.Benchmark==='NIAHS' ? (r['Context K'] && r['Context K']!=='—' ? <Badge variant="outline" className="text-[10px] font-mono" title={`NIAHS context length${r['Context Length'] && r['Context Length']!=='—' ? `: ${r['Context Length']} tokens` : ''}`}>{r['Context K']}</Badge> : <span className="text-[11px] text-muted-foreground">64K</span>) : null}{r.Batch && r.Batch!=='—' && <button className="text-[10px] text-muted-foreground hover:text-primary underline decoration-dotted underline-offset-2" title={`Load batch summary (${r.Batch})`} onClick={e=>{ e.stopPropagation(); loadBatch(String(r.Batch)) }}>batch</button>}</div></td>
-                  <td className="px-3 py-3"><Badge variant={r.Status==='COMPLETED'?'success':r.Status==='ERROR'||r.Status==='FAILED'?'danger':r.Status==='RUNNING'?'warning':'secondary'} className="text-[11px]">{r.Status}</Badge></td>
-                  <td className="px-3 py-3"><div className="text-xs font-mono">{r.Progress}</div><div className="w-full h-1 rounded-full bg-muted mt-1.5 overflow-hidden"><div className="h-full bg-primary" style={{ width:`${(()=>{ const [a,b]=String(r.Progress).split('/').map(Number); return b? Math.min(100,Math.round(a/b*100)):0})()}%`}} /></div></td>
-                  <td className="px-3 py-3"><div className="text-xs font-semibold">{r.Accuracy}</div><div className="text-[11px] text-muted-foreground">{r.Benchmark==='NIAHS' && r.Needles && r.Needles!=='—' ? <span className="font-mono">{r.Needles}</span> : `${r['Avg Tokens'] ?? '—'} tok avg`}</div></td>
-                  <td className="px-3 py-3"><div className="text-xs font-mono">{r['Avg TPS'] ?? '—'} <span className="text-muted-foreground">t/s</span></div><div className="text-[11px] font-mono text-muted-foreground">{r['Avg TTFT'] ?? '—'}s</div></td>
-                  <td className="px-3 py-3 text-xs text-muted-foreground whitespace-nowrap"><div>{r.Created || '—'}</div>{r.Duration && r.Duration!=='—' && <div className="text-[11px]">{r.Duration}</div>}</td>
-                  <td className="px-3 py-3" onClick={e=>e.stopPropagation()}>
-                    <div className="flex items-center gap-1">
-                      <Button variant="outline" size="xs" onClick={()=>onRerun?.(r.Model, r.Benchmark, {})}>Re-run</Button>
-                      {RESUMMABLE.includes(r.Status) && <Button variant="soft" size="xs" onClick={()=>handleResume(r['Run ID'])}>Resume</Button>}
-                      <Button variant="ghost" size="xs" className="px-1.5 text-muted-foreground hover:text-red-600" onClick={()=>setDeleteTarget(r['Run ID'])}>✕</Button>
+      {resumeQueue.length > 0 && (
+        <Card className="border-amber-400/50 dark:border-amber-700 bg-amber-50/50 dark:bg-amber-950/20">
+          <CardContent className="p-3 flex flex-wrap items-center gap-2 text-xs">
+            <span aria-hidden className="text-sm">⏳</span>
+            <span className="font-semibold text-amber-800 dark:text-amber-400">Queued to run</span>
+            <span className="text-muted-foreground">starts one at a time, automatically, when the active run finishes — ↑↓ to reorder:</span>
+            {resumeQueue.map((q, i) => (
+              <span key={q.run_id} className="inline-flex items-center gap-1.5 rounded-full border border-amber-300 dark:border-amber-800 bg-card pl-2 pr-1 py-0.5 text-[11px] font-semibold">
+                <span className="font-mono text-muted-foreground">#{q.position}</span>
+                <span>#{q.run_id} {q.benchmark_name}</span>
+                <span className="text-muted-foreground font-mono max-w-[150px] truncate" title={q.model_name}>{q.model_name}</span>
+                <button type="button" aria-label={`Move run ${q.run_id} up`} title="Start sooner" disabled={i === 0} onClick={() => handleMoveQueued(q.run_id, 'up')} className="w-4 h-4 inline-flex items-center justify-center rounded-full text-muted-foreground hover:text-foreground hover:bg-muted disabled:opacity-30 disabled:pointer-events-none">↑</button>
+                <button type="button" aria-label={`Move run ${q.run_id} down`} title="Start later" disabled={i === resumeQueue.length - 1} onClick={() => handleMoveQueued(q.run_id, 'down')} className="w-4 h-4 inline-flex items-center justify-center rounded-full text-muted-foreground hover:text-foreground hover:bg-muted disabled:opacity-30 disabled:pointer-events-none">↓</button>
+                <button type="button" aria-label={`Cancel queued run ${q.run_id}`} title="Cancel — never auto-start" onClick={() => handleCancelQueued(q.run_id)} className="w-4 h-4 inline-flex items-center justify-center rounded-full text-muted-foreground hover:text-red-600 hover:bg-muted">✕</button>
+              </span>
+            ))}
+          </CardContent>
+        </Card>
+      )}
+
+      <Card className="overflow-hidden">
+        {/* master list header: select-all + sort (no table chrome — two-line rows, never scroll sideways) */}
+        <div className="sticky top-0 z-10 backdrop-blur bg-muted/70 border-b flex items-center gap-1.5 px-3 py-2 text-[10px] tracking-widest uppercase text-muted-foreground">
+          <input
+            type="checkbox"
+            className="mr-1.5"
+            aria-label="Select all runs on this page"
+            checked={paginatedRuns.length > 0 && paginatedRuns.every(r => selectedIds.has(r['Run ID']))}
+            onChange={e => {
+              e.stopPropagation()
+              setSelectedIds(prev => {
+                const next = new Set(prev)
+                if (paginatedRuns.every(r => next.has(r['Run ID']))) paginatedRuns.forEach(r => next.delete(r['Run ID']))
+                else paginatedRuns.forEach(r => next.add(r['Run ID']))
+                return next
+              })
+            }}
+          />
+          {[
+            { k: 'Run ID', label: 'Run' },
+            { k: 'Model', label: 'Model' },
+            { k: 'Benchmark', label: 'Benchmark' },
+            { k: 'Status', label: 'Status' },
+            { k: 'Accuracy', label: 'Accuracy' },
+          ].map(col => (
+            <button key={col.k} type="button" onClick={() => handleSort(col.k)} className="px-1.5 py-1 rounded hover:text-foreground hover:bg-muted transition-colors whitespace-nowrap">
+              {col.label}{sortColumn === col.k && <span className="ml-1 text-primary">{sortDir === 'asc' ? '▲' : '▼'}</span>}
+            </button>
+          ))}
+          <span className="ml-auto normal-case tracking-normal">{filteredRuns.length} shown</span>
+        </div>
+        <CardContent className="p-0 overflow-y-auto max-h-[560px]">
+          <div className="divide-y divide-border/60">
+            {paginatedRuns.map((r, i) => {
+              const statusDot = r.Status === 'COMPLETED' ? 'bg-emerald-500' : r.Status === 'ERROR' || r.Status === 'FAILED' ? 'bg-red-500' : r.Status === 'RUNNING' ? 'bg-amber-500 animate-pulse' : 'bg-zinc-400'
+              const statusBadge = r.Status === 'COMPLETED' ? 'success' : r.Status === 'ERROR' || r.Status === 'FAILED' ? 'danger' : r.Status === 'RUNNING' ? 'warning' : 'secondary'
+              const isSelected = selectedRunId === r['Run ID'] || selectedIds.has(r['Run ID'])
+              return (
+                <div
+                  key={r['Run ID']}
+                  data-run-id={r['Run ID']}
+                  role="listitem"
+                  tabIndex={0}
+                  aria-selected={isSelected}
+                  aria-label={`Run ${r['Run ID']}, ${r.Model}, ${r.Benchmark}, ${r.Status}, ${r.Accuracy} — Enter to open`}
+                  className={`group cursor-pointer outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--ring)] ${isSelected ? 'bg-primary/[0.06]' : 'hover:bg-muted/40'}`}
+                  onClick={e => handleRowClick(e, r['Run ID'], safePage * PAGE_SIZE + i)}
+                  onKeyDown={e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); handleRowClick(e as unknown as React.MouseEvent, r['Run ID'], safePage * PAGE_SIZE + i) } }}
+                >
+                  <div className="flex items-center gap-3 px-3 py-2.5">
+                    <span onClick={e => e.stopPropagation()} onKeyDown={e => e.stopPropagation()} className="shrink-0">
+                      <input type="checkbox" aria-label={`Select run ${r['Run ID']}`} checked={selectedIds.has(r['Run ID'])} onChange={() => toggleOne(r['Run ID'])} />
+                    </span>
+                    <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${statusDot}`} aria-hidden="true" />
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-2 min-w-0">
+                        <span className="font-mono text-[11px] font-medium shrink-0 whitespace-nowrap">#{r['Run ID']}{(r['Retry Count'] ?? 0) > 0 ? <span className="text-muted-foreground" title={`Retried ${r['Retry Count']}x in place`}> ↻{r['Retry Count']}</span> : (r['Retry Of'] ? <span className="text-muted-foreground" title={`Retry of run ${r['Retry Of']}`}> ↻</span> : null)}</span>
+                        <span className="truncate text-xs font-semibold" title={r.Model}>{r.Model}</span>
+                        <CopyButton value={r.Model} className="shrink-0 opacity-70 hover:opacity-100" />
+                        <span className="ml-auto shrink-0"><Badge variant={statusBadge as never} className="text-[10px]">{r.Status}</Badge></span>
+                      </div>
+                      <div className="flex items-center gap-2 mt-0.5 min-w-0 text-[11px] text-muted-foreground">
+                        <span className="truncate font-medium text-foreground/80" title={r.Benchmark}>{r.Benchmark}</span>
+                        {r.Benchmark === 'NIAHS' && r.Needles && r.Needles !== '—' ? <span className="shrink-0 font-mono">{r.Needles}</span> : <span className="shrink-0 whitespace-nowrap">{r['Avg Tokens'] ?? '—'} tok · med {r['Median Tokens'] ?? '—'}</span>}
+                        {r.Batch && r.Batch !== '—' && <button className="shrink-0 hover:text-primary underline decoration-dotted underline-offset-2" title={`Load batch summary (${r.Batch})`} onClick={e => { e.stopPropagation(); loadBatch(String(r.Batch)) }}>batch</button>}
+                      </div>
+                      {r.Notes && r.Notes !== '—' ? (
+                        <div className="text-[10px] text-muted-foreground truncate mt-0.5" title={r.Notes}>📝 {r.Notes}</div>
+                      ) : null}
                     </div>
-                    {editingNotes===r['Run ID'] ? (
-                      <div className="flex gap-1 mt-1.5"><input className="flex-1 h-6 text-xs rounded border bg-card px-1.5" value={notesValue} onChange={e=>setNotesValue(e.target.value)} onKeyDown={e=>{ if(e.key==='Enter') saveNotes(r['Run ID']); if(e.key==='Escape') setEditingNotes(null)}} autoFocus placeholder="Notes…" /><Button variant="ghost" size="xs" onClick={()=>saveNotes(r['Run ID'])}>✓</Button></div>
-                    ) : (
-                      <button className="text-[11px] text-muted-foreground hover:text-primary mt-1 block text-left truncate max-w-[160px]" onClick={e=>{ e.stopPropagation(); setEditingNotes(r['Run ID']); setNotesValue(r.Notes||'')}}>{r.Notes ? `📝 ${r.Notes}` : '＋ notes'}</button>
-                    )}
-                  </td>
-                </tr>
-              ))}
-              {!paginatedRuns.length && <tr><td colSpan={10} className="px-4 py-12 text-center text-sm text-muted-foreground">{historyFilter? 'No runs match filter' : 'No runs yet — start one from the Run tab.'}</td></tr>}
-            </tbody>
-          </table>
+                    <div className="shrink-0 w-14 text-right">
+                      <div className="text-xs font-bold leading-none">{r.Accuracy}</div>
+                    </div>
+                    <div className="shrink-0 flex items-center gap-0.5" onClick={e => e.stopPropagation()} onKeyDown={e => e.stopPropagation()}>
+                      <Button variant="outline" size="xs" aria-label={`Re-run ${r.Benchmark}`} title={`Re-run ${r.Benchmark}`} className="px-2" onClick={() => onRerun?.(r.Model, r.Benchmark, {})}>↻</Button>
+                      {RESUMMABLE.includes(r.Status) && <Button variant="soft" size="xs" aria-label={`Resume run ${r['Run ID']}`} title={`Resume run ${r['Run ID']}`} className="px-2" onClick={() => handleResume(r['Run ID'])}>▶</Button>}
+                      <Button variant="ghost" size="xs" aria-label={`Delete run #${r['Run ID']}`} title="Delete run" className="px-1.5 text-muted-foreground hover:text-red-600" onClick={() => setDeleteTarget(r['Run ID'])}>✕</Button>
+                    </div>
+                  </div>
+                  {editingNotes === r['Run ID'] ? (
+                    <div className="flex gap-1 px-3 pb-2" onClick={e => e.stopPropagation()} onKeyDown={e => e.stopPropagation()}>
+                      <input className="flex-1 h-6 text-xs rounded border bg-card px-1.5" value={notesValue} onChange={e => setNotesValue(e.target.value)} onKeyDown={e => { if (e.key === 'Enter') saveNotes(r['Run ID']); if (e.key === 'Escape') setEditingNotes(null) }} autoFocus placeholder="Notes…" />
+                      <Button variant="ghost" size="xs" onClick={() => saveNotes(r['Run ID'])}>✓</Button>
+                    </div>
+                  ) : (
+                    <div className="px-3 pb-1.5 -mt-0.5" onClick={e => e.stopPropagation()} onKeyDown={e => e.stopPropagation()}>
+                      <button className="text-[10px] text-muted-foreground hover:text-primary block text-left" onClick={() => { setEditingNotes(r['Run ID']); setNotesValue(!r.Notes || r.Notes === '—' ? '' : r.Notes) }}>＋ notes</button>
+                    </div>
+                  )}
+                </div>
+              )
+            })}
+            {!paginatedRuns.length && <div className="px-4 py-12 text-center text-sm text-muted-foreground">{historyFilter ? 'No runs match filter' : 'No runs yet — start one from the Run tab.'}</div>}
+          </div>
         </CardContent>
       </Card>
 
@@ -363,6 +610,17 @@ export default function HistoryResultsTab({ onRerun }: { onRerun?: (model: strin
         </div>
       )}
 
+      </div>{/* ── end left column: master list ── */}
+
+      {/* ── right column: persistent analysis pane ── */}
+      <aside className="space-y-4 min-w-0 xl:sticky xl:top-[4.5rem] xl:max-h-[calc(100vh-6rem)] xl:overflow-y-auto xl:pr-1" aria-label="Run details">
+        {!runDetails && (
+          <Card>
+            <CardHeader><CardTitle className="text-sm">Run analysis</CardTitle></CardHeader>
+            <CardContent className="h-48"><ChartEmpty message="Select a run from the list to see its full analysis." className="h-full" /></CardContent>
+          </Card>
+        )}
+
       {runDetails && (
         <div className="space-y-4">
           <Card>
@@ -371,6 +629,18 @@ export default function HistoryResultsTab({ onRerun }: { onRerun?: (model: strin
                 Run #{selectedRunId}
                 {runDetails.benchmark_name==='NIAHS' && runDetails.context_length && <Badge variant="outline" className="font-mono text-xs" title={typeof runDetails.context_length==='number' ? `${runDetails.context_length.toLocaleString()} tokens` : String(runDetails.context_length)}>{typeof runDetails.context_length==='number' ? `${Math.floor((runDetails.context_length as number)/1024)}K` : String(runDetails.context_length)}</Badge>}
                 {runDetails.benchmark_name && <Badge variant="soft">{runDetails.benchmark_name}</Badge>}
+                {!!runDetails.retry_of && <Badge variant="outline" className="text-xs" title={`This run re-ran only the failed samples of run ${runDetails.retry_of}`}>↻ Retry of run {runDetails.retry_of}</Badge>}
+                {(runDetails.retry_count ?? 0) > 0 && <Badge variant="soft" className="font-mono text-xs" title="Accuracy after re-scoring this run's failed samples (in place or via a retry chain) — latest result per question wins">↻ {runDetails.retry_count} {runDetails.retry_count===1?'retry':'retries'} · effective accuracy {runDetails.effective_correct}/{runDetails.effective_total} ({runDetails.effective_accuracy}%)</Badge>}
+                {canRetry && (
+                  <Button
+                    variant="outline" size="xs"
+                    disabled={retryRuntimeGenerated}
+                    title={retryRuntimeGenerated ? `${retryBenchName} generates its samples at runtime — failed samples cannot be retried; re-run instead` : `Re-run the ${failedCount} failed samples as a new child run`}
+                    onClick={() => selectedRunId !== null && handleRetryFailed(selectedRunId, failedCount)}
+                  >
+                    Retry failed ({failedCount})
+                  </Button>
+                )}
                 <Button variant="outline" size="xs" className="ml-auto" onClick={() => selectedRunId !== null && copyCard(selectedRunId)}>Copy trusted card</Button>
               </CardTitle>
             </CardHeader>
@@ -378,12 +648,24 @@ export default function HistoryResultsTab({ onRerun }: { onRerun?: (model: strin
               <div className="text-xs leading-relaxed text-muted-foreground whitespace-pre-wrap rounded-lg border bg-muted/30 p-3">{runDetails.summary}</div>
               <div className="flex gap-2">
                 <select className="h-8 text-xs rounded-lg border bg-card px-2" value={exportFormat} onChange={e=>setExportFormat(e.target.value as any)}><option value="CSV">CSV</option><option value="JSON">JSON</option><option value="XLSX">Excel</option><option value="MD">Markdown</option></select>
-                <Button variant="outline" size="sm" asChild><a href={exportFormat==='MD' ? `/api/export/runs/${selectedRunId}/markdown` : `/api/export/runs/${selectedRunId}?format=${exportFormat}`} download>Export run</a></Button>
+                <Button variant="outline" size="sm" onClick={() => selectedRunId !== null && api.downloadAuthorized(
+                  exportFormat === 'MD' ? `/export/runs/${selectedRunId}/markdown` : `/export/runs/${selectedRunId}?format=${exportFormat}`,
+                  exportFormat === 'MD' ? `run_${selectedRunId}.md` : `run_${selectedRunId}.${exportFormat === 'XLSX' ? 'xlsx' : exportFormat.toLowerCase()}`,
+                ).catch(err => toast({ title: 'Export failed', description: String(err?.message || err), variant: 'error' }))}>Export run</Button>
               </div>
 
               <div className="flex flex-wrap items-center gap-2">
                 <span className="text-xs font-semibold">Questions</span>
                 <Badge variant="outline" className="font-mono">{runDetails.samples?.length || 0}</Badge>
+                {(runDetails.samples_total ?? 0) > (runDetails.samples?.length || 0) && (
+                  <button
+                    type="button"
+                    className="text-[11px] text-primary hover:underline"
+                    onClick={() => selectedRunId !== null && loadDetails(selectedRunId, true)}
+                  >
+                    Showing {runDetails.samples?.length || 0} of {runDetails.samples_total} — Load all samples
+                  </button>
+                )}
                 {sampleGroups.length > 1 && (
                   <select className="h-7 text-xs rounded-lg border bg-card px-2 ml-auto" value={sampleCategoryFilter} onChange={e=>setSampleCategoryFilter(e.target.value)}>
                     <option value="__all">All categories ({sampleGroups.length})</option>
@@ -440,7 +722,7 @@ export default function HistoryResultsTab({ onRerun }: { onRerun?: (model: strin
               {diffHtml && (
                 <div className="rounded-lg border overflow-hidden">
                   <div className="flex items-center justify-between px-3 py-2 bg-muted/50 border-b"><span className="text-xs font-semibold">Diff</span><button onClick={()=>setDiffHtml('')} className="text-xs text-muted-foreground hover:text-foreground px-2 py-1 rounded hover:bg-muted">Close</button></div>
-                  <div className="p-3 overflow-auto max-h-[520px] text-xs" dangerouslySetInnerHTML={{ __html: diffHtml }} />
+                  <div className="p-3 overflow-auto max-h-[520px] text-xs" dangerouslySetInnerHTML={{ __html: DOMPurify.sanitize(diffHtml) }} />
                 </div>
               )}
 
@@ -452,33 +734,35 @@ export default function HistoryResultsTab({ onRerun }: { onRerun?: (model: strin
                 </div>
               )})()}
 
+              {selectedRunId !== null && <RunTelemetryCharts runId={selectedRunId} />}
+
               <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                 {runDetails.token_chart?.length>0 ? (()=>{
                   const samples:any[]=runDetails.samples||[]; const n=samples.length||1; const totalTokens=samples.reduce((s:number,x:any)=>s+(x.Tokens ?? ((x.Thinking||0)+(x.Response||0))),0); const avgTotal=n?(totalTokens/n):0; const avgThink=n?samples.reduce((s:number,x:any)=>s+(x.Thinking||0),0)/n:0; const avgResp=n?samples.reduce((s:number,x:any)=>s+(x.Response||0),0)/n:0
                   return (
                     <Card><CardHeader className="pb-2"><CardTitle className="text-sm flex flex-wrap items-center gap-2">Token distribution <Badge variant="outline" className="font-mono text-[11px]">avg {avgTotal.toFixed(1)}</Badge><span className="text-[11px] text-muted-foreground font-normal">think {avgThink.toFixed(0)} · resp {avgResp.toFixed(0)}</span></CardTitle></CardHeader>
-                      <CardContent className="h-64"><ResponsiveContainer width="100%" height="100%"><BarChart data={runDetails.token_chart} margin={{ bottom:40 }}><CartesianGrid strokeDasharray="3 3" stroke="var(--chart-grid)" /><XAxis dataKey="Task" hide /><YAxis stroke="var(--chart-axis)" fontSize={11} /><Tooltip /><Bar dataKey="Thinking" fill="var(--chart-thinking)" stackId="a" /><Bar dataKey="Response" fill="var(--chart-response)" stackId="a" /><ReferenceLine y={avgTotal} stroke="var(--chart-accuracy)" strokeDasharray="4 4" /></BarChart></ResponsiveContainer></CardContent>
+                      <CardContent className="h-64" role="img" aria-label="Token distribution per sample, Thinking and Response stacked"><ResponsiveContainer width="100%" height="100%"><BarChart data={runDetails.token_chart} margin={{ bottom:40 }}><CartesianGrid strokeDasharray="3 3" stroke="var(--chart-grid)" /><XAxis dataKey="Task" hide /><YAxis stroke="var(--chart-axis)" fontSize={11} /><Tooltip /><Bar isAnimationActive={!REDUCED_MOTION} dataKey="Thinking" fill="var(--chart-thinking)" stackId="a" /><Bar isAnimationActive={!REDUCED_MOTION} dataKey="Response" fill="var(--chart-response)" stackId="a" /><ReferenceLine y={avgTotal} stroke="var(--chart-accuracy)" strokeDasharray="4 4" /></BarChart></ResponsiveContainer></CardContent>
                     </Card>
                   )
-                })() : <Card><CardHeader><CardTitle className="text-sm">Token distribution</CardTitle></CardHeader><CardContent className="h-64 flex items-center justify-center text-sm text-muted-foreground">No samples yet</CardContent></Card>}
+                })() : <Card><CardHeader><CardTitle className="text-sm">Token distribution</CardTitle></CardHeader><CardContent className="h-64"><ChartEmpty message="No samples yet" className="h-full" /></CardContent></Card>}
 
                 {runDetails.ttft_histogram?.length>0 ? (()=>{
                   const vals=(runDetails.samples||[]).map((s:any)=>parseFloat(s['TTFT (s)']?? s.ttft ?? 0)).filter((v:number)=>v>0); const avg=vals.length? vals.reduce((a:number,b:number)=>a+b,0)/vals.length:0
-                  return <Card><CardHeader className="pb-2"><CardTitle className="text-sm flex items-center gap-2">TTFT histogram <Badge variant="outline" className="font-mono text-[11px]">avg {avg.toFixed(3)}s</Badge></CardTitle></CardHeader><CardContent className="h-64"><ResponsiveContainer width="100%" height="100%"><BarChart data={runDetails.ttft_histogram}><CartesianGrid strokeDasharray="3 3" stroke="var(--chart-grid)" /><XAxis dataKey="TTFT Range (s)" stroke="var(--chart-axis)" fontSize={11} /><YAxis stroke="var(--chart-axis)" fontSize={11} /><Tooltip /><Bar dataKey="Count" fill="var(--chart-ttft)" /></BarChart></ResponsiveContainer></CardContent></Card>
-                })() : <Card><CardHeader><CardTitle className="text-sm">TTFT histogram</CardTitle></CardHeader><CardContent className="h-64 flex items-center justify-center text-sm text-muted-foreground">No samples yet</CardContent></Card>}
+                  return <Card><CardHeader className="pb-2"><CardTitle className="text-sm flex items-center gap-2">TTFT histogram <Badge variant="outline" className="font-mono text-[11px]">avg {avg.toFixed(3)}s</Badge></CardTitle></CardHeader><CardContent className="h-64" role="img" aria-label="Time to first token histogram"><ResponsiveContainer width="100%" height="100%"><BarChart data={runDetails.ttft_histogram}><CartesianGrid strokeDasharray="3 3" stroke="var(--chart-grid)" /><XAxis dataKey="TTFT Range (s)" stroke="var(--chart-axis)" fontSize={11} /><YAxis stroke="var(--chart-axis)" fontSize={11} /><Tooltip /><Bar isAnimationActive={!REDUCED_MOTION} dataKey="Count" fill="var(--chart-ttft)" /></BarChart></ResponsiveContainer></CardContent></Card>
+                })() : <Card><CardHeader><CardTitle className="text-sm">TTFT histogram</CardTitle></CardHeader><CardContent className="h-64"><ChartEmpty message="No samples yet" className="h-full" /></CardContent></Card>}
 
                 {runDetails.tps_histogram?.length>0 ? (()=>{
                   const vals=(runDetails.samples||[]).map((s:any)=>parseFloat(s.TPS ?? s.tps ?? 0)).filter((v:number)=>v>0); const avg=vals.length? vals.reduce((a:number,b:number)=>a+b,0)/vals.length:0
-                  return <Card><CardHeader className="pb-2"><CardTitle className="text-sm flex items-center gap-2">TPS histogram <Badge variant="outline" className="font-mono text-[11px]">avg {avg.toFixed(1)} tok/s</Badge></CardTitle></CardHeader><CardContent className="h-64"><ResponsiveContainer width="100%" height="100%"><BarChart data={runDetails.tps_histogram}><CartesianGrid strokeDasharray="3 3" stroke="var(--chart-grid)" /><XAxis dataKey="TPS Range" stroke="var(--chart-axis)" fontSize={11} /><YAxis stroke="var(--chart-axis)" fontSize={11} /><Tooltip /><Bar dataKey="Count" fill="var(--chart-tps)" /></BarChart></ResponsiveContainer></CardContent></Card>
-                })() : <Card><CardHeader><CardTitle className="text-sm">TPS histogram</CardTitle></CardHeader><CardContent className="h-64 flex items-center justify-center text-sm text-muted-foreground">No samples yet</CardContent></Card>}
+                  return <Card><CardHeader className="pb-2"><CardTitle className="text-sm flex items-center gap-2">TPS histogram <Badge variant="outline" className="font-mono text-[11px]">avg {avg.toFixed(1)} tok/s</Badge></CardTitle></CardHeader><CardContent className="h-64" role="img" aria-label="Tokens per second histogram"><ResponsiveContainer width="100%" height="100%"><BarChart data={runDetails.tps_histogram}><CartesianGrid strokeDasharray="3 3" stroke="var(--chart-grid)" /><XAxis dataKey="TPS Range" stroke="var(--chart-axis)" fontSize={11} /><YAxis stroke="var(--chart-axis)" fontSize={11} /><Tooltip /><Bar isAnimationActive={!REDUCED_MOTION} dataKey="Count" fill="var(--chart-tps)" /></BarChart></ResponsiveContainer></CardContent></Card>
+                })() : <Card><CardHeader><CardTitle className="text-sm">TPS histogram</CardTitle></CardHeader><CardContent className="h-64"><ChartEmpty message="No samples yet" className="h-full" /></CardContent></Card>}
 
                 {runDetails.category_chart?.length>0 ? (
-                  <Card><CardHeader><CardTitle className="text-sm">Category scores</CardTitle></CardHeader><CardContent className="h-64"><ResponsiveContainer width="100%" height="100%"><BarChart data={runDetails.category_chart}><CartesianGrid strokeDasharray="3 3" stroke="var(--chart-grid)" /><XAxis dataKey="Category" stroke="var(--chart-axis)" fontSize={11} /><YAxis stroke="var(--chart-axis)" fontSize={11} /><Tooltip /><Bar dataKey="Accuracy" fill="var(--chart-category)" /></BarChart></ResponsiveContainer></CardContent></Card>
-                ) : <Card><CardHeader><CardTitle className="text-sm">Category scores</CardTitle></CardHeader><CardContent className="h-64 flex items-center justify-center text-sm text-muted-foreground">Single-category benchmark</CardContent></Card>}
+                  <Card><CardHeader><CardTitle className="text-sm">Category scores</CardTitle></CardHeader><CardContent className="h-64" role="img" aria-label="Accuracy by category"><ResponsiveContainer width="100%" height="100%"><BarChart data={runDetails.category_chart}><CartesianGrid strokeDasharray="3 3" stroke="var(--chart-grid)" /><XAxis dataKey="Category" stroke="var(--chart-axis)" fontSize={11} /><YAxis stroke="var(--chart-axis)" fontSize={11} /><Tooltip /><Bar isAnimationActive={!REDUCED_MOTION} dataKey="Accuracy" fill="var(--chart-category)" /></BarChart></ResponsiveContainer></CardContent></Card>
+                ) : <Card><CardHeader><CardTitle className="text-sm">Category scores</CardTitle></CardHeader><CardContent className="h-64"><ChartEmpty message="Single-category benchmark" className="h-full" /></CardContent></Card>}
 
                 {depthResults.length>0 && (()=>{
                   const buckets=[10,25,50,75,90]; const data=buckets.map(d=>{ const samples=depthResults.filter(r=>Math.round(r.depth*100)===d); const correct=samples.filter(r=>r.correct).length; return { Depth:`${d}%`, Accuracy: samples.length? Math.round(correct/samples.length*100):0, Total:samples.length}}).filter(d=>d.Total>0)
-                  return data.length? <Card><CardHeader><CardTitle className="text-sm">NIAHS — success by depth</CardTitle></CardHeader><CardContent className="h-64"><ResponsiveContainer width="100%" height="100%"><BarChart data={data}><CartesianGrid strokeDasharray="3 3" stroke="var(--chart-grid)" /><XAxis dataKey="Depth" stroke="var(--chart-axis)" /><YAxis stroke="var(--chart-axis)" domain={[0,100]} /><Tooltip formatter={(v:number)=>`${v}%`} /><Bar dataKey="Accuracy">{data.map((d,i)=><Cell key={i} fill={d.Accuracy>=80?'#10b981':d.Accuracy>=50?'#f59e0b':'#ef4444'} />)}</Bar></BarChart></ResponsiveContainer></CardContent></Card> : null
+                  return data.length? <Card><CardHeader><CardTitle className="text-sm">NIAHS — success by depth</CardTitle></CardHeader><CardContent className="h-64" role="img" aria-label="NIAHS success rate by haystack depth"><ResponsiveContainer width="100%" height="100%"><BarChart data={data}><CartesianGrid strokeDasharray="3 3" stroke="var(--chart-grid)" /><XAxis dataKey="Depth" stroke="var(--chart-axis)" /><YAxis stroke="var(--chart-axis)" domain={[0,100]} /><Tooltip formatter={(v:number)=>`${v}%`} /><Bar isAnimationActive={!REDUCED_MOTION} dataKey="Accuracy">{data.map((d,i)=><Cell key={i} fill={d.Accuracy>=80?'var(--success)':d.Accuracy>=50?'var(--warning)':'var(--danger)'} />)}</Bar></BarChart></ResponsiveContainer></CardContent></Card> : null
                 })()}
               </div>
             </CardContent>
@@ -510,15 +794,64 @@ export default function HistoryResultsTab({ onRerun }: { onRerun?: (model: strin
           <div className="flex gap-2">
             <Input placeholder="Run IDs, e.g. 1,2,3" value={compareIds} onChange={e=>setCompareIds(e.target.value)} className="h-8 text-xs" />
             <Button size="sm" onClick={handleCompare}>Compare</Button>
-            {compareIds.trim() && <Button variant="outline" size="sm" asChild><a href={`/api/export/comparison?run_ids=${encodeURIComponent(compareIds)}&format=${exportFormat}`} download>Export</a></Button>}
+            {compareIds.trim() && <Button variant="outline" size="sm" title={exportFormat === 'MD' ? 'Comparison export supports CSV/JSON/Excel only — exporting CSV' : undefined} onClick={() =>
+              api.downloadAuthorized(
+                `/export/comparison?run_ids=${encodeURIComponent(compareIds)}&format=${exportFormat === 'MD' ? 'CSV' : exportFormat}`,
+                `comparison.${exportFormat === 'XLSX' ? 'xlsx' : exportFormat === 'MD' ? 'csv' : exportFormat.toLowerCase()}`,
+              ).catch(err => toast({ title: 'Export failed', description: String(err?.message || err), variant: 'error' }))
+            }>Export</Button>}
           </div>
-          {comparison && (
-            <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-              {comparison.accuracy?.length>0 && <Card><CardHeader><CardTitle className="text-sm">Accuracy</CardTitle></CardHeader><CardContent className="h-64"><ResponsiveContainer width="100%" height="100%"><BarChart data={comparison.accuracy}><CartesianGrid strokeDasharray="3 3" stroke="var(--chart-grid)" /><XAxis dataKey="Run" stroke="var(--chart-axis)" fontSize={11} /><YAxis stroke="var(--chart-axis)" fontSize={11} /><Tooltip /><Bar dataKey="Accuracy %" fill="var(--chart-accuracy)" /></BarChart></ResponsiveContainer></CardContent></Card>}
-              {comparison.latency?.length>0 && <Card><CardHeader><CardTitle className="text-sm">Latency</CardTitle></CardHeader><CardContent className="h-64"><ResponsiveContainer width="100%" height="100%"><BarChart data={comparison.latency}><CartesianGrid strokeDasharray="3 3" stroke="var(--chart-grid)" /><XAxis dataKey="Run" stroke="var(--chart-axis)" fontSize={11} /><YAxis stroke="var(--chart-axis)" fontSize={11} /><Tooltip /><Bar dataKey="Avg TPS" fill="var(--chart-latency-tps)" /><Bar dataKey="Avg TTFT" fill="var(--chart-latency-ttft)" /></BarChart></ResponsiveContainer></CardContent></Card>}
-              {comparison.tokens?.length>0 && <Card><CardHeader><CardTitle className="text-sm">Tokens</CardTitle></CardHeader><CardContent className="h-64"><ResponsiveContainer width="100%" height="100%"><BarChart data={comparison.tokens}><CartesianGrid strokeDasharray="3 3" stroke="var(--chart-grid)" /><XAxis dataKey="Run" stroke="var(--chart-axis)" fontSize={11} /><YAxis stroke="var(--chart-axis)" fontSize={11} /><Tooltip /><Bar dataKey="Avg Tokens" fill="var(--chart-tokens)" /></BarChart></ResponsiveContainer></CardContent></Card>}
-            </div>
-          )}
+          {comparison && (() => {
+            // Merge the three frames (accuracy/latency/tokens) client-side by Run ID
+            // so the user gets one dense comparison table, plus per-metric charts.
+            const byId = new Map<number, any>();
+            const mergeRows = (rows?: any[]) => (rows ?? []).forEach(r => {
+              const key = r?.['Run ID'] ?? r?.Run;
+              byId.set(key, { ...(byId.get(key) ?? {}), ...r });
+            });
+            mergeRows(comparison.accuracy);
+            mergeRows(comparison.latency);
+            mergeRows(comparison.tokens);
+            const rows = [...byId.values()];
+            const fmt = (v: any, digits = 1) => (v === undefined || v === null || Number.isNaN(Number(v)) ? '—' : Number(v).toFixed(digits));
+            const int = (v: any) => (v === undefined || v === null ? '—' : Number(v).toLocaleString());
+            return (
+              <div className="space-y-4">
+                {rows.length>0 && (
+                  <div className="overflow-auto rounded-lg border max-h-[320px]">
+                    <table className="w-full text-xs whitespace-nowrap">
+                      <thead className="bg-muted sticky top-0"><tr>{['Run','Model','Benchmark','Status','Acc %','Corr/Total','Avg TPS','TTFT (s)','Prompt TPS','Thinking','Response','Total Tokens','Avg Tok/Sample','Med Tok/Sample','Skipped'].map(h=><th key={h} className="p-2 text-left font-semibold">{h}</th>)}</tr></thead>
+                      <tbody className="divide-y">{rows.map((r, i) => (
+                        <tr key={r['Run ID'] ?? i} className="hover:bg-muted/40">
+                          <td className="p-2 font-mono">#{r['Run ID'] ?? '—'}</td>
+                          <td className="p-2 max-w-[150px] truncate" title={r.Model}>{r.Model}</td>
+                          <td className="p-2 max-w-[150px] truncate" title={r.Benchmark}>{r.Benchmark}</td>
+                          <td className="p-2">{r.Status ?? '—'}</td>
+                          <td className="p-2 font-semibold">{fmt(r.Accuracy)}%</td>
+                          <td className="p-2 font-mono">{r.Correct ?? '—'} / {r.Total ?? '—'}</td>
+                          <td className="p-2 font-mono">{fmt(r['Avg TPS'])}</td>
+                          <td className="p-2 font-mono">{fmt(r['Avg TTFT (s)'], 3)}</td>
+                          <td className="p-2 font-mono">{fmt(r['Avg Prompt TPS (t/s)'])}</td>
+                          <td className="p-2 font-mono">{int(r.Thinking)}</td>
+                          <td className="p-2 font-mono">{int(r.Response)}</td>
+                          <td className="p-2 font-mono">{int(r['Total Tokens'])}</td>
+                          <td className="p-2 font-mono">{fmt(r['Avg Tokens/Sample'])}</td>
+                          <td className="p-2 font-mono">{fmt(r['Median Tokens/Sample'])}</td>
+                          <td className="p-2 font-mono">{r.Skipped ?? 0}</td>
+                        </tr>
+                      ))}</tbody>
+                    </table>
+                  </div>
+                )}
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                  {comparison.accuracy?.length>0 && <Card><CardHeader className="pb-2"><CardTitle className="text-sm">Accuracy</CardTitle></CardHeader><CardContent className="h-64" role="img" aria-label="Accuracy per run in comparison"><ResponsiveContainer width="100%" height="100%"><BarChart data={comparison.accuracy}><CartesianGrid strokeDasharray="3 3" stroke="var(--chart-grid)" /><XAxis dataKey="Run" stroke="var(--chart-axis)" fontSize={11} /><YAxis stroke="var(--chart-axis)" fontSize={11} domain={[0,100]} /><Tooltip /><Bar isAnimationActive={!REDUCED_MOTION} dataKey="Accuracy" name="Accuracy %" fill="var(--chart-accuracy)" /></BarChart></ResponsiveContainer></CardContent></Card>}
+                  {comparison.tokens?.length>0 && <Card><CardHeader className="pb-2"><CardTitle className="text-sm">Tokens / sample</CardTitle></CardHeader><CardContent className="h-64" role="img" aria-label="Average and median tokens per sample per run"><ResponsiveContainer width="100%" height="100%"><BarChart data={comparison.tokens}><CartesianGrid strokeDasharray="3 3" stroke="var(--chart-grid)" /><XAxis dataKey="Run" stroke="var(--chart-axis)" fontSize={11} /><YAxis stroke="var(--chart-axis)" fontSize={11} /><Tooltip /><Legend /><Bar isAnimationActive={!REDUCED_MOTION} dataKey="Avg Tokens/Sample" name="Avg" fill="var(--chart-tokens)" /><Bar isAnimationActive={!REDUCED_MOTION} dataKey="Median Tokens/Sample" name="Median" fill="var(--chart-thinking)" /></BarChart></ResponsiveContainer></CardContent></Card>}
+                  {comparison.latency?.length>0 && <Card><CardHeader className="pb-2"><CardTitle className="text-sm">Speed (avg TPS)</CardTitle></CardHeader><CardContent className="h-64" role="img" aria-label="Average tokens per second per run"><ResponsiveContainer width="100%" height="100%"><BarChart data={comparison.latency}><CartesianGrid strokeDasharray="3 3" stroke="var(--chart-grid)" /><XAxis dataKey="Run" stroke="var(--chart-axis)" fontSize={11} /><YAxis stroke="var(--chart-axis)" fontSize={11} /><Tooltip /><Bar isAnimationActive={!REDUCED_MOTION} dataKey="Avg TPS" fill="var(--chart-latency-tps)" /></BarChart></ResponsiveContainer></CardContent></Card>}
+                  {comparison.latency?.length>0 && <Card><CardHeader className="pb-2"><CardTitle className="text-sm">Time to first token</CardTitle></CardHeader><CardContent className="h-64" role="img" aria-label="Average time to first token per run"><ResponsiveContainer width="100%" height="100%"><BarChart data={comparison.latency}><CartesianGrid strokeDasharray="3 3" stroke="var(--chart-grid)" /><XAxis dataKey="Run" stroke="var(--chart-axis)" fontSize={11} /><YAxis stroke="var(--chart-axis)" fontSize={11} /><Tooltip /><Bar isAnimationActive={!REDUCED_MOTION} dataKey="Avg TTFT (s)" name="Avg TTFT (s)" fill="var(--chart-latency-ttft)" /></BarChart></ResponsiveContainer></CardContent></Card>}
+                </div>
+              </div>
+            );
+          })()}
         </CardContent>
       </Card>
 
@@ -529,9 +862,31 @@ export default function HistoryResultsTab({ onRerun }: { onRerun?: (model: strin
           <Button variant="destructive" size="sm" onClick={handleClear} disabled={clearConfirm!=='CONFIRM'}>Clear all</Button>
         </CardContent>
       </Card>
+      </aside>
+      </div>{/* ── end master–detail grid ── */}
 
-      <ConfirmDialog open={deleteTarget!==null} onOpenChange={o=>{ if(!o) setDeleteTarget(null)}} onConfirm={()=>{ if(deleteTarget!==null) handleDeleteRun(deleteTarget)}} title="Delete run" description={`Delete run #${deleteTarget}? This removes it from history and leaderboard and cannot be undone.`} confirmText="Delete" />
-      <ConfirmDialog open={deleteTargets!==null} onOpenChange={o=>{ if(!o) setDeleteTargets(null)}} onConfirm={()=>{ if(deleteTargets!==null) handleDeleteRuns(deleteTargets)}} title={`Delete ${deleteTargets?.length || 0} runs`} description={`Delete runs ${deleteTargets?.join(', ')}? This removes them from history and leaderboard and cannot be undone.`} confirmText="Delete" />
+      <ConfirmDialog open={deleteTarget!==null} onOpenChange={o=>{ if(!o) setDeleteTarget(null)}} onConfirm={()=>{ if(deleteTarget!==null) handleDeleteRun(deleteTarget)}} title="Delete run" description={`Delete run #${deleteTarget}? It will be removed after an 8-second grace period — you can undo from the banner.`} confirmText="Delete" />
+      <ConfirmDialog open={deleteTargets!==null} onOpenChange={o=>{ if(!o) setDeleteTargets(null)}} onConfirm={()=>{ if(deleteTargets!==null) handleDeleteRuns(deleteTargets)}} title={`Delete ${deleteTargets?.length || 0} runs`} description={`Delete runs ${deleteTargets?.join(', ')}? They will be removed after an 8-second grace period — you can undo from the banner.`} confirmText="Delete" />
+
+      {pendingDelete && (
+        <div role="alert" aria-live="assertive" className="fixed bottom-4 left-4 z-50 w-[320px] rounded-xl border border-amber-400/60 dark:border-amber-700 bg-card shadow-xl text-xs p-3 flex flex-col gap-2">
+          <div className="flex items-start gap-2">
+            <span aria-hidden className="mt-0.5 text-sm leading-none text-amber-500">⚠</span>
+            <div className="min-w-0">
+              <div className="font-semibold text-amber-700 dark:text-amber-400">
+                {pendingDelete.kind === 'clear'
+                  ? 'All history pending deletion'
+                  : `${pendingDelete.ids.length} ${pendingDelete.ids.length === 1 ? 'run' : 'runs'} pending deletion`}
+              </div>
+              <div className="mt-0.5 text-muted-foreground">Server deletion in {pendingSeconds}s — undo to keep {pendingDelete.kind === 'clear' ? 'everything' : 'them'}.</div>
+            </div>
+          </div>
+          <div className="flex items-center justify-end gap-2">
+            <Button variant="outline" size="xs" onClick={undoPendingDelete}>Undo</Button>
+            <Button variant="destructive" size="xs" onClick={flushPendingDeleteNow}>Delete now ({pendingSeconds}s)</Button>
+          </div>
+        </div>
+      )}
     </div>
   )
 }

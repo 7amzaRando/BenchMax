@@ -8,8 +8,8 @@ const buttonVariants = cva(
   {
     variants: {
       variant: {
-        default: "bg-primary text-white hover:bg-[var(--primary-dark)] shadow-sm hover:shadow-md active:scale-[0.98]",
-        primary: "bg-primary text-white hover:bg-[var(--primary-dark)] shadow-sm hover:shadow-md active:scale-[0.98]",
+        default: "btn-primary-sheen text-white shadow-sm hover:shadow-md active:scale-[0.97]",
+        primary: "btn-primary-sheen text-white shadow-sm hover:shadow-md active:scale-[0.97]",
         ghost: "text-muted-foreground hover:text-foreground hover:bg-muted",
         outline: "border border-border bg-card hover:bg-muted hover:border-[var(--border-strong)]",
         soft: "bg-[var(--primary-soft)] text-primary hover:brightness-[0.97] dark:hover:brightness-125",
@@ -41,4 +41,4 @@ const Button = React.forwardRef<HTMLButtonElement, ButtonProps>(
 )
 Button.displayName = "Button"
 
-export { Button, buttonVariants }
+export { Button }

@@ -23,24 +23,58 @@ async function fetchJson<T>(url: string, options?: RequestInit): Promise<T> {
   });
   if (!res.ok) {
     const err = await res.text().catch(() => 'Unknown error');
-    throw new Error(`HTTP ${res.status}: ${err}`);
+    let msg = err;
+    try { const j = JSON.parse(err); if (j?.detail) msg = typeof j.detail === 'string' ? j.detail : JSON.stringify(j.detail); } catch { /* not JSON — keep raw text */ }
+    throw new Error(`HTTP ${res.status}: ${msg}`);
   }
   return res.json();
 }
 
-export function isLanUnauthorized(err: unknown): boolean {
-  if (!(err instanceof Error)) return false;
-  return err.message.includes('HTTP 401') && err.message.includes('LAN login required');
+/** Fetch a file from /api with the LAN Bearer token attached, then trigger a
+ *  browser download. Plain `<a href>` links never carry Authorization, so
+ *  they 401 on LAN-gated servers. Honours the server's Content-Disposition
+ *  filename when present; otherwise uses `fallbackFilename`. */
+export async function downloadAuthorized(path: string, fallbackFilename: string) {
+  const token = getLanToken();
+  const res = await fetch(`${BASE}${path}`, {
+    headers: token ? { Authorization: `Bearer ${token}` } : {},
+  });
+  if (!res.ok) {
+    const text = await res.text().catch(() => 'Unknown error');
+    throw new Error(`HTTP ${res.status}: ${text}`);
+  }
+  const cd = res.headers.get('content-disposition') || '';
+  const match = cd.match(/filename="?([^";]+)"?/i);
+  const filename = match?.[1] || fallbackFilename;
+  const blob = await res.blob();
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  URL.revokeObjectURL(url);
 }
 
 export interface AuthStatus {
   lan_required: boolean;
   password_set: boolean;
   authenticated: boolean;
+  /** Runtime LAN switch (records/.lan_enabled). Optional-compatible: older payloads omit it. */
+  lan_enabled?: boolean;
 }
 
 export function authStatus() {
   return fetchJson<AuthStatus>('/auth/status');
+}
+
+/** Flip the runtime LAN access switch (loopback only). Instant, no restart. */
+export function setLanAccess(enabled: boolean) {
+  return fetchJson<{ status: string; enabled: boolean }>('/lan', {
+    method: 'POST',
+    body: JSON.stringify({ enabled }),
+  });
 }
 
 export function authLogin(password: string) {
@@ -64,7 +98,7 @@ export interface ModelMetadata {
   [key: string]: any;
 }
 
-export interface ConnectResult {
+interface ConnectResult {
   status: string;
   models: { id: string; Model: string }[];
   choices: string[];
@@ -123,12 +157,12 @@ export function setHfToken(token: string) {
   });
 }
 
-export interface RunResponse {
+interface RunResponse {
   run_id: number | null;
   message: string;
 }
 
-export interface BatchResponse {
+interface BatchResponse {
   run_id: number | null;
   batch_id: string | null;
   message: string;
@@ -147,6 +181,8 @@ export function startRun(params: {
   quick_test?: boolean;
   disable_repetition_detection?: boolean;
   context_length?: number;
+  stream_timeout?: number;
+  stream_retries?: number;
 }) {
   return fetchJson<RunResponse>('/run/start', {
     method: 'POST',
@@ -165,6 +201,8 @@ export function startBatch(params: {
   quick_test?: boolean;
   disable_repetition_detection?: boolean;
   context_length?: number;
+  stream_timeout?: number;
+  stream_retries?: number;
 }) {
   return fetchJson<BatchResponse>('/batch/start', {
     method: 'POST',
@@ -185,6 +223,8 @@ export function resumeRun(runId: number, params: {
   quick_test?: boolean;
   disable_repetition_detection?: boolean;
   context_length?: number;
+  stream_timeout?: number;
+  stream_retries?: number;
 } = {}) {
   return fetchJson<{ status: string }>(`/run/${runId}/resume`, {
     method: 'POST',
@@ -194,6 +234,11 @@ export function resumeRun(runId: number, params: {
 
 export function haltRun(runId: number) {
   return fetchJson<{ status: string }>(`/run/${runId}/halt`, { method: 'POST' });
+}
+
+export function retryFailedSamples(runId: number) {
+  return fetchJson<{ run_id: number; parent_run_id: number; retried: number; message: string }>(
+    `/run/${runId}/retry-failed`, { method: 'POST' });
 }
 
 export interface RunStatus {
@@ -240,10 +285,15 @@ export interface PollResponse {
     progress: number;
     status_md: string;
     active_task: string;
+    status?: string;
+    current?: number;
+    total?: number;
     avg_tps: number | string;
     avg_ttft: number | string;
     accuracy: string;
     token_stats: string;
+    eta?: string;
+    eta_seconds?: number | null;
   };
   batch_progress: {
     progress: number;
@@ -258,6 +308,30 @@ export interface PollResponse {
   active_run_override?: number | null;
   live_turn?: { run_id: number; turn: number; max_turns: number; elapsed: number; ts: number } | null;
   active_runs?: { run_id: number; model_name: string; benchmark_name: string; status: string; batch_id: string | null; current_index: number; total_samples: number }[];
+  resume_queue?: ResumeQueueEntry[];
+}
+
+export interface ResumeQueueEntry {
+  run_id: number;
+  model_name: string;
+  benchmark_name: string;
+  batch_id: string;
+  position: number;
+}
+
+export function getResumeQueue() {
+  return fetchJson<{ queue: ResumeQueueEntry[] }>('/resume-queue');
+}
+
+export function cancelResume(runId: number) {
+  return fetchJson<{ status: string }>(`/run/${runId}/cancel-resume`, { method: 'POST' });
+}
+
+export function moveQueuedResume(runId: number, direction: 'up' | 'down') {
+  return fetchJson<{ status: string }>(`/resume-queue/${runId}/move`, {
+    method: 'POST',
+    body: JSON.stringify({ direction }),
+  });
 }
 
 export function poll(activeRunId?: number) {
@@ -283,18 +357,25 @@ export interface HistoryEntry {
   'Avg TTFT': string;
   'Avg Prompt TPS': number;
   'Avg Tokens': number;
+  'Median Tokens': number;
   'Total Tokens': number;
   'Context Length'?: string;
   'Context Length Raw'?: number | string;
   'Context K'?: string;
   Duration?: string;
   Batch?: string;
+  'Retry Of'?: number | null;
+  'Retry Count'?: number;
   Notes?: string;
   Created: string;
 }
 
-export function loadHistory() {
-  return fetchJson<{ runs: HistoryEntry[] }>('/runs');
+export function loadHistory(limit?: number) {
+  // `limit` is the server-side pagination param (0/absent = all, cap 500/page)
+  if (limit && limit > 0) {
+    return fetchJson<{ runs: HistoryEntry[] }>(`/runs?limit=${encodeURIComponent(limit)}`);
+  }
+  return fetchJson<{ runs: HistoryEntry[] }>(`/runs`);
 }
 
 export interface RunDetails {
@@ -311,9 +392,20 @@ export interface RunDetails {
   ttft_histogram: any[];
   tps_histogram: any[];
   category_chart: any[];
+  // Effective-accuracy chain (retry_of null / retry_count 0 when un-retried)
+  effective_correct?: number;
+  effective_total?: number;
+  effective_accuracy?: number;
+  retry_chain?: number[];
+  retry_of?: number | null;
+  retry_count?: number;
 }
 
-export function loadRunDetails(runId: number) {
+export function loadRunDetails(runId: number, sampleLimit?: number) {
+  // `sampleLimit` is the server-side `sample_limit` query param (default 0 = all).
+  if (sampleLimit && sampleLimit > 0) {
+    return fetchJson<RunDetails>(`/runs/${runId}?sample_limit=${encodeURIComponent(sampleLimit)}`);
+  }
   return fetchJson<RunDetails>(`/runs/${runId}`);
 }
 
@@ -321,7 +413,7 @@ export function getDiff(runId: number, taskId: string) {
   return fetchJson<{ html: string }>(`/runs/${runId}/diff/${encodeURIComponent(taskId)}`);
 }
 
-export interface TrustedCard {
+interface TrustedCard {
   run_id: number;
   text: string;
   display_name: string;
@@ -350,6 +442,47 @@ export interface TrustedCard {
 
 export function loadTrustedCard(runId: number) {
   return fetchJson<TrustedCard>(`/runs/${runId}/card`);
+}
+
+interface RunTelemetrySummary {
+  samples: number;
+  duration_s: number;
+  avg_cpu_percent: number;
+  peak_cpu_percent: number;
+  avg_ram_mb: number;
+  peak_ram_mb: number;
+  avg_gpu_load: number;
+  peak_gpu_load: number;
+  peak_gpu_temp_c: number | null;
+  peak_vram_mb: number;
+  peak_vram_percent: number;
+  vram_total_mb: number | null;
+  tokens_total: number;
+  tokens_per_gb_vram: number | null;
+  avg_tps_per_gb_vram: number | null;
+  gpu_name: string | null;
+}
+
+interface RunTelemetrySeries {
+  t: number[];
+  cpu_percent: number[];
+  ram_used_mb: number[];
+  ram_percent: number[];
+  gpu_load: number[];
+  gpu_temp_c: (number | null)[];
+  vram_used_mb: number[];
+  vram_percent: number[];
+}
+
+export interface RunTelemetry {
+  run_id: number;
+  enabled: boolean;
+  summary: RunTelemetrySummary;
+  series: RunTelemetrySeries;
+}
+
+export function getRunTelemetry(runId: number, maxPoints = 600) {
+  return fetchJson<RunTelemetry>(`/runs/${runId}/telemetry?max_points=${maxPoints}`);
 }
 
 export function updateRunNotes(runId: number, notes: string) {
@@ -381,15 +514,9 @@ export function loadBatchSummary(batchId: string) {
   return fetchJson<BatchSummary>(`/batch/${batchId}`);
 }
 
-export function exportBatch(batchId: string, format: string = 'CSV') {
-  return fetch(`${BASE}/export/batch/${batchId}?format=${format}`);
-}
 
-export function exportHistoryLink() {
-  return `${BASE}/export/history`;
-}
 
-export interface ModelQueueResponse {
+interface ModelQueueResponse {
   queue_id: string;
   message: string;
 }
@@ -405,6 +532,8 @@ export function startModelQueue(params: {
   quick_test?: boolean;
   disable_repetition_detection?: boolean;
   context_length?: number;
+  stream_timeout?: number;
+  stream_retries?: number;
 }) {
   return fetchJson<ModelQueueResponse>('/model-queue/start', {
     method: 'POST',
@@ -524,14 +653,14 @@ export function getTelemetry() {
   return fetchJson<TelemetryData>('/telemetry');
 }
 
-let _benchmarksCache: { data: { benchmarks: { label: string; name: string }[] }; ts: number } | null = null
+let _benchmarksCache: { data: { benchmarks: { label: string; name: string; docker?: boolean; docker_partial?: boolean; runtime_generated?: boolean }[] }; ts: number } | null = null
 const BENCHMARKS_CACHE_TTL = 5 * 60 * 1000
 
 export function getBenchmarks() {
   if (_benchmarksCache && Date.now() - _benchmarksCache.ts < BENCHMARKS_CACHE_TTL) {
     return Promise.resolve(_benchmarksCache.data)
   }
-  return fetchJson<{ benchmarks: { label: string; name: string; docker?: boolean; docker_partial?: boolean }[] }>('/benchmarks').then(data => {
+  return fetchJson<{ benchmarks: { label: string; name: string; docker?: boolean; docker_partial?: boolean; runtime_generated?: boolean }[] }>('/benchmarks').then(data => {
     _benchmarksCache = { data, ts: Date.now() }
     return data
   })
@@ -599,6 +728,63 @@ export function installMcp(body: { clients?: string[]; url?: string; remote?: bo
     method: 'POST',
     body: JSON.stringify(body),
   });
+}
+
+// — Custom benchmarks (user-authored JSON definitions) —
+
+export interface CustomBenchmarkMeta {
+  name: string
+  slug: string
+  description?: string
+  category?: string
+  samples: number
+  updated_at?: string
+}
+
+export interface CustomBenchmarkDoc {
+  schema_version: number
+  name: string
+  slug: string
+  description?: string
+  category?: string
+  samples: Record<string, unknown>[]
+  created_at?: string
+  updated_at?: string
+}
+
+export function listCustomBenchmarks() {
+  return fetchJson<{ benchmarks: CustomBenchmarkMeta[] }>('/custom-benchmarks')
+}
+
+export function getCustomBenchmark(slug: string) {
+  return fetchJson<CustomBenchmarkDoc>(`/custom-benchmarks/${encodeURIComponent(slug)}`)
+}
+
+export function createCustomBenchmark(doc: Record<string, unknown>) {
+  return fetchJson<{ status: string; benchmark: CustomBenchmarkDoc }>('/custom-benchmarks', {
+    method: 'POST',
+    body: JSON.stringify(doc),
+  })
+}
+
+export function updateCustomBenchmark(slug: string, doc: Record<string, unknown>) {
+  return fetchJson<{ status: string; benchmark: CustomBenchmarkDoc }>(`/custom-benchmarks/${encodeURIComponent(slug)}`, {
+    method: 'PUT',
+    body: JSON.stringify(doc),
+  })
+}
+
+export function deleteCustomBenchmark(slug: string) {
+  return fetchJson<{ status: string }>(`/custom-benchmarks/${encodeURIComponent(slug)}`, {
+    method: 'DELETE',
+  })
+}
+
+export function validateCustomBenchmark(doc: Record<string, unknown>) {
+  return fetchJson<{ ok: boolean; errors: string[]; samples: number }>('/custom-benchmarks/validate', {
+    method: 'POST',
+    body: JSON.stringify(doc),
+  })
 }
 
 

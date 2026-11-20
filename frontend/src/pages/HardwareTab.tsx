@@ -5,6 +5,7 @@ import { Button } from '@/components/ui/button'
 import { getTelemetry } from '@/lib/api'
 import { useApp } from '@/lib/context'
 import { AreaChart, Area, XAxis, YAxis, Tooltip, ResponsiveContainer } from 'recharts'
+import ChartEmpty from '@/components/ui/chart-empty'
 
 function MetricChart({ title, data, dataKey, color, unit, desc }: { title: string; data: { t: number; [k: string]: number }[]; dataKey?: string; color?: string; unit?: string; desc?: string }) {
   const c = color || 'var(--chart-cpu)'
@@ -20,14 +21,17 @@ function MetricChart({ title, data, dataKey, color, unit, desc }: { title: strin
         <div>
           <div className="text-xs font-semibold tracking-wide">{title}</div>
           {desc && <div className="text-[11px] text-muted-foreground mt-0.5">{desc}</div>}
-          <div className="text-[22px] font-bold tracking-tight leading-none mt-2" style={{ color: c }}>{latest.toFixed(1)}<span className="text-[13px] font-medium text-muted-foreground ml-1">{unit}</span></div>
+          <div className="text-[22px] font-display font-semibold tracking-tight leading-none mt-2" style={{ color: c }}>{latest.toFixed(1)}<span className="text-[13px] font-medium text-muted-foreground ml-1">{unit}</span></div>
         </div>
         <div className="text-right text-[11px] font-mono leading-none space-y-1 text-muted-foreground">
           <div>max {max.toFixed(0)}{unit}</div>
           <div>min {min.toFixed(0)}{unit}</div>
         </div>
       </div>
-      <div className="mt-3 -mx-1">
+      <div className="mt-3 -mx-1" role="img" aria-label={`${title} over time`}>
+        {data.length === 0 ? (
+          <ChartEmpty message="Waiting for the first sample…" className="h-[96px] py-1" />
+        ) : (
         <ResponsiveContainer width="100%" height={96}>
           <AreaChart data={data} margin={{ top: 4, right: 0, left: 0, bottom: 0 }}>
             <defs>
@@ -46,6 +50,7 @@ function MetricChart({ title, data, dataKey, color, unit, desc }: { title: strin
             <Area type="monotone" dataKey={key} stroke={c} strokeWidth={2} fill={`url(#${gid})`} isAnimationActive={false} dot={false} activeDot={{ r: 3, fill: c, strokeWidth: 0 }} />
           </AreaChart>
         </ResponsiveContainer>
+        )}
       </div>
     </div>
   )
@@ -58,11 +63,21 @@ export default function HardwareTab() {
   const [current, setCurrent] = useState<import('@/lib/api').TelemetryData | null>(null)
 
   useEffect(() => {
+    // Don't duplicate polling while telemetry is paused (the global poller
+    // respects pause; this one did not).
+    if (state.telemetryPaused) return
     let cancelled = false
-    async function fetchCurrent(){ try{ const t=await getTelemetry(); if(!cancelled) setCurrent(t)}catch{}}
-    fetchCurrent(); const id=setInterval(fetchCurrent,3000)
-    return ()=>{ cancelled=true; clearInterval(id)}
-  }, [])
+    async function fetchCurrent() {
+      try {
+        const t = await getTelemetry()
+        if (!cancelled) setCurrent(t)
+      } catch (err) {
+        console.warn('Hardware telemetry poll failed:', err)
+      }
+    }
+    fetchCurrent(); const id = setInterval(fetchCurrent, 3000)
+    return () => { cancelled = true; clearInterval(id) }
+  }, [state.telemetryPaused])
 
   useEffect(() => {
     if (history.length && !current) {
@@ -75,7 +90,7 @@ export default function HardwareTab() {
   const paused = state.telemetryPaused
 
   return (
-    <div className="space-y-5 max-w-[1080px]">
+    <div className="space-y-5 max-w-[1680px] w-full">
       <div className="rounded-xl border bg-card p-4 flex flex-wrap items-center gap-3">
         <div>
           <h2 className="text-sm font-semibold tracking-tight">Real-time host telemetry</h2>
@@ -97,28 +112,28 @@ export default function HardwareTab() {
         <Card>
           <CardHeader className="pb-2"><CardTitle className="text-xs flex items-center gap-2"><span className={`w-2 h-2 rounded-full ${paused ? 'bg-zinc-400' : 'bg-emerald-500 animate-pulse'}`} /> CPU</CardTitle></CardHeader>
           <CardContent>
-            <div className="text-[22px] font-bold tracking-tight leading-none">{current?.cpu_percent?.toFixed(1) ?? '—'}<span className="text-sm font-medium text-muted-foreground">%</span></div>
+            <div className="text-[22px] font-display font-semibold tracking-tight leading-none">{current?.cpu_percent?.toFixed(1) ?? '—'}<span className="text-sm font-medium text-muted-foreground">%</span></div>
             <div className="text-xs text-muted-foreground mt-1">Tick #{tick} · {paused ? 'paused' : 'updating'}</div>
           </CardContent>
         </Card>
         <Card>
           <CardHeader className="pb-2"><CardTitle className="text-xs">System RAM</CardTitle></CardHeader>
           <CardContent>
-            <div className="text-[18px] font-bold tracking-tight leading-none">{current ? `${current.ram_used_gb.toFixed(1)} / ${current.ram_total_gb.toFixed(1)} GB` : '—'}</div>
+            <div className="text-[18px] font-display font-semibold tracking-tight leading-none">{current ? `${current.ram_used_gb.toFixed(1)} / ${current.ram_total_gb.toFixed(1)} GB` : '—'}</div>
             <div className="text-xs text-muted-foreground mt-1">{current?.ram_percent?.toFixed(1) ?? '—'}% used</div>
           </CardContent>
         </Card>
         <Card>
           <CardHeader className="pb-2"><CardTitle className="text-xs">GPU</CardTitle></CardHeader>
           <CardContent>
-            <div className="text-[22px] font-bold tracking-tight leading-none">{gpuAvail ? `${current!.gpu_load.toFixed(1)}%` : 'N/A'}</div>
+            <div className="text-[22px] font-display font-semibold tracking-tight leading-none">{gpuAvail ? `${current!.gpu_load.toFixed(1)}%` : 'N/A'}</div>
             <div className="text-xs text-muted-foreground truncate mt-1">{gpuAvail ? (current!.gpu_name || 'GPU detected') : 'No GPU — CPU/MPS fallback'}</div>
           </CardContent>
         </Card>
         <Card>
           <CardHeader className="pb-2"><CardTitle className="text-xs">VRAM</CardTitle></CardHeader>
           <CardContent>
-            <div className="text-[18px] font-bold tracking-tight leading-none">{gpuAvail ? `${current!.vram_used_mb.toFixed(0)} / ${current!.vram_total_mb.toFixed(0)} MB` : 'N/A'}</div>
+            <div className="text-[18px] font-display font-semibold tracking-tight leading-none">{gpuAvail ? `${current!.vram_used_mb.toFixed(0)} / ${current!.vram_total_mb.toFixed(0)} MB` : 'N/A'}</div>
             <div className="text-xs text-muted-foreground mt-1">{gpuAvail ? `${current!.vram_percent.toFixed(1)}% used` : '—'}</div>
           </CardContent>
         </Card>

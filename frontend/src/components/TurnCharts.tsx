@@ -1,10 +1,12 @@
 import { BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer, Cell } from 'recharts'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
+import { REDUCED_MOTION } from '@/lib/motion'
 
 interface TurnEntry {
   turn: number
   role: string
   content: string
+  tool?: string
   tps?: number
   ttft?: number
   thinking_tokens?: number
@@ -32,28 +34,28 @@ export function TurnCharts({ turns }: { turns: TurnEntry[] }) {
     <div className="grid grid-cols-2 gap-4">
       <Card>
         <CardHeader><CardTitle className="text-sm">Per-Turn TPS</CardTitle></CardHeader>
-        <CardContent className="h-64">
+        <CardContent className="h-64" role="img" aria-label="Tokens per second per assistant turn">
           <ResponsiveContainer width="100%" height="100%">
             <BarChart data={tpsData}>
               <CartesianGrid strokeDasharray="3 3" stroke="var(--chart-grid)" />
               <XAxis dataKey="Turn" stroke="var(--chart-axis)" />
               <YAxis stroke="var(--chart-axis)" />
               <Tooltip />
-              <Bar dataKey="TPS" fill="var(--chart-tps)" />
+              <Bar isAnimationActive={!REDUCED_MOTION} dataKey="TPS" fill="var(--chart-tps)" />
             </BarChart>
           </ResponsiveContainer>
         </CardContent>
       </Card>
       <Card>
         <CardHeader><CardTitle className="text-sm">Per-Turn TTFT</CardTitle></CardHeader>
-        <CardContent className="h-64">
+        <CardContent className="h-64" role="img" aria-label="Time to first token per assistant turn">
           <ResponsiveContainer width="100%" height="100%">
             <BarChart data={ttftData}>
               <CartesianGrid strokeDasharray="3 3" stroke="var(--chart-grid)" />
               <XAxis dataKey="Turn" stroke="var(--chart-axis)" />
               <YAxis stroke="var(--chart-axis)" />
               <Tooltip />
-              <Bar dataKey="TTFT" fill="var(--chart-ttft)" />
+              <Bar isAnimationActive={!REDUCED_MOTION} dataKey="TTFT" fill="var(--chart-ttft)" />
             </BarChart>
           </ResponsiveContainer>
         </CardContent>

@@ -30,7 +30,7 @@ describe('ConnectionTab', () => {
   })
   it('renders API URL input', () => {
     renderWithProvider(<ConnectionTab />)
-    expect(screen.getByLabelText('Base URL')).toBeInTheDocument()
+    expect(screen.getByLabelText(/Base URL/)).toBeInTheDocument()
   })
   it('renders Connect button', () => {
     renderWithProvider(<ConnectionTab />)

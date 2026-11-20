@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
-import { deleteRuns, health, pollStreamUrl, updateRunNotes } from '@/lib/api'
+import { deleteRuns, health, pollStreamUrl, updateRunNotes, downloadAuthorized } from '@/lib/api'
 
 // Tests the REAL fetchJson layer in lib/api.ts (no '@/lib/api' mock here).
 // Regression context: fetchJson must merge caller headers AFTER the default
@@ -75,5 +75,60 @@ describe('lib/api fetchJson layer', () => {
     expect(pollStreamUrl()).toBe('/api/poll/stream')
     expect(pollStreamUrl(5)).toBe('/api/poll/stream?active_run_id=5')
     expect(fetchMock).not.toHaveBeenCalled()
+  })
+})
+
+describe('downloadAuthorized', () => {
+  let clicked: Array<{ href: string; download: string }>
+  const originalCreate = URL.createObjectURL
+  const originalRevoke = URL.revokeObjectURL
+
+  beforeEach(() => {
+    localStorage.clear()
+    clicked = []
+    URL.createObjectURL = vi.fn(() => 'blob:mock-url') as typeof URL.createObjectURL
+    URL.revokeObjectURL = vi.fn() as typeof URL.revokeObjectURL
+    vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(function (this: HTMLAnchorElement) {
+      clicked.push({ href: this.href, download: this.download })
+    })
+  })
+
+  afterEach(() => {
+    vi.restoreAllMocks()
+    URL.createObjectURL = originalCreate
+    URL.revokeObjectURL = originalRevoke
+  })
+
+  it('sends the LAN Bearer token and honours the server filename', async () => {
+    localStorage.setItem('bm_lan_token', 'tok-123')
+    fetchMock.mockResolvedValue(new Response(new Blob(['a,b\n1,2']), {
+      status: 200,
+      headers: { 'Content-Disposition': 'attachment; filename="history.csv"' },
+    }))
+
+    await downloadAuthorized('/export/history?format=CSV', 'fallback.csv')
+
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit]
+    expect(url).toBe('/api/export/history?format=CSV')
+    expect((init.headers as Record<string, string>)['Authorization']).toBe('Bearer tok-123')
+    expect(clicked).toHaveLength(1)
+    expect(clicked[0].download).toBe('history.csv')
+    expect(clicked[0].href).toBe('blob:mock-url')
+  })
+
+  it('falls back to the provided filename when the server sends none', async () => {
+    fetchMock.mockResolvedValue(new Response(new Blob(['{}']), { status: 200 }))
+    await downloadAuthorized('/export/leaderboard?format=JSON', 'leaderboard.json')
+    expect(clicked).toHaveLength(1)
+    expect(clicked[0].download).toBe('leaderboard.json')
+    const [, init] = fetchMock.mock.calls[0] as [string, RequestInit]
+    expect((init.headers as Record<string, string>)['Authorization']).toBeUndefined()
+  })
+
+  it('throws on non-ok responses (no download triggered)', async () => {
+    fetchMock.mockImplementation(() => Promise.resolve(new Response('LAN login required.', { status: 401 })))
+    await expect(downloadAuthorized('/export/history', 'x.csv')).rejects.toThrow(/HTTP 401/)
+    expect(clicked).toHaveLength(0)
   })
 })

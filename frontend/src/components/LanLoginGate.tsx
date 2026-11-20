@@ -5,6 +5,7 @@ type GateState =
   | { kind: 'loading' }
   | { kind: 'open' }
   | { kind: 'no-password' }
+  | { kind: 'disabled' }
   | { kind: 'login' };
 
 export default function LanLoginGate({ children }: { children: ReactNode }) {
@@ -20,6 +21,8 @@ export default function LanLoginGate({ children }: { children: ReactNode }) {
       const s = await authStatus();
       if (!s.lan_required || s.authenticated) {
         setGate({ kind: 'open' });
+      } else if (s.lan_enabled === false) {
+        setGate({ kind: 'disabled' });
       } else if (!s.password_set) {
         setGate({ kind: 'no-password' });
       } else {
@@ -64,6 +67,26 @@ export default function LanLoginGate({ children }: { children: ReactNode }) {
   }
 
   if (gate.kind === 'open') return <>{children}</>;
+
+  if (gate.kind === 'disabled') {
+    return (
+      <div className="min-h-screen bg-background text-foreground flex items-center justify-center p-8">
+        <div className="w-full max-w-md rounded-xl border border-border bg-card p-8 text-center shadow-sm space-y-4">
+          <h1 className="text-xl font-bold font-display">LAN access is turned off</h1>
+          <p className="text-sm text-muted-foreground">
+            The owner disabled network access to this BenchMax server. Ask them to turn it back on in Settings → Access &amp; secrets.
+          </p>
+          <button
+            type="button"
+            onClick={() => void check()}
+            className="px-4 py-2 bg-primary text-white rounded-lg text-sm font-medium hover:bg-[var(--primary-dark)]"
+          >
+            Retry
+          </button>
+        </div>
+      </div>
+    );
+  }
 
   if (gate.kind === 'no-password') {
     return (

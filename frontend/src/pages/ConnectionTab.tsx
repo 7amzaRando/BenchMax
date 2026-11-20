@@ -7,6 +7,7 @@ import { ConfirmDialog } from '@/components/ui/confirm-dialog'
 import * as api from '@/lib/api'
 import { useToast } from '@/components/ui/toast-provider'
 import { useApp } from '@/lib/context'
+import { Hint } from '@/components/ui/hint'
 
 const PROVIDERS: { label: string; url: string; needsKey: boolean; desc: string }[] = [
   { label: 'LM Studio',  url: 'http://127.0.0.1:1234/v1',        needsKey: false, desc: 'Local · default' },
@@ -19,7 +20,7 @@ const PROVIDERS: { label: string; url: string; needsKey: boolean; desc: string }
   { label: 'SiliconFlow',url: 'https://api.siliconflow.cn/v1',  needsKey: true,  desc: 'Cloud · CN' },
 ]
 
-export default function ConnectionTab({ onConnect }: { onConnect?: () => void }) {
+export default function ConnectionTab() {
   const { state, dispatch } = useApp()
   const { connection } = state
   const { toast } = useToast()
@@ -40,6 +41,9 @@ export default function ConnectionTab({ onConnect }: { onConnect?: () => void })
   const mountedRef = useRef(true)
 
   useEffect(() => { return () => { mountedRef.current = false } }, [])
+
+  // Probe Docker once on mount so the card (and the Run tab's chip) reflects reality without a manual Refresh.
+  useEffect(() => { api.getDockerStatus().then(s => { if (mountedRef.current) setDockerStatus(s) }).catch(() => {}) }, [])
 
   useEffect(() => {
     api.getHfToken().then(r => {
@@ -112,10 +116,9 @@ export default function ConnectionTab({ onConnect }: { onConnect?: () => void })
 
   const currentProvider = PROVIDERS.find(p => p.url === connection.apiUrl)
   const filteredDatasets = datasets.filter(d => !datasetFilter.trim() || d.Benchmark.toLowerCase().includes(datasetFilter.toLowerCase()))
-  const installedCount = datasets.filter(d => d.Installed === '✅').length
 
   return (
-    <div className="space-y-5 max-w-[1080px]">
+    <div className="space-y-5 max-w-[1680px] w-full">
       {/* hero */}
       <div className="rounded-xl border bg-gradient-to-br from-primary/10 via-secondary/5 to-transparent dark:from-primary/15 dark:via-secondary/10 p-5 flex flex-wrap gap-4 items-start">
         <div className="flex-1 min-w-[260px]">
@@ -160,9 +163,8 @@ export default function ConnectionTab({ onConnect }: { onConnect?: () => void })
 
             <div className="space-y-3 pt-1">
               <div className="space-y-1.5">
-                <label htmlFor="api-url" className="text-xs font-semibold tracking-wide uppercase text-muted-foreground">Base URL</label>
+                <label htmlFor="api-url" className="text-xs font-semibold tracking-wide uppercase text-muted-foreground">Base URL<Hint text={<>LM Studio default is <code className="font-mono">http://127.0.0.1:1234/v1</code> · Ollama <code className="font-mono">http://127.0.0.1:11434/v1</code></>} /></label>
                 <Input id="api-url" value={connection.apiUrl} onChange={e => dispatch({ type: 'SET_CONNECTION', payload: { apiUrl: e.target.value } })} placeholder="http://127.0.0.1:1234/v1" className="font-mono text-[13px]" />
-                <p className="text-[11px] text-muted-foreground">LM Studio default is <span className="font-mono">http://127.0.0.1:1234/v1</span> · Ollama <span className="font-mono">http://127.0.0.1:11434/v1</span></p>
               </div>
               <div className="space-y-1.5">
                 <label htmlFor="api-key" className="text-xs font-semibold tracking-wide uppercase text-muted-foreground">API key <span className="normal-case font-normal text-muted-foreground/70">(only for cloud providers)</span></label>
@@ -231,8 +233,8 @@ export default function ConnectionTab({ onConnect }: { onConnect?: () => void })
 
           <Card>
             <CardHeader>
-              <CardTitle>Docker sandbox</CardTitle>
-              <CardDescription>Required for 5 code benchmarks: HumanEval, BigCodeBench ×2, LiveCodeBench, Aider Polyglot — plus LiveBench coding questions (skipped without it). Image is <span className="font-mono">benchmax-sandbox</span>.</CardDescription>
+              <CardTitle>Docker sandbox<Hint text={<>Required for 6 code benchmarks: HumanEval, BigCodeBench ×2, LiveCodeBench, Aider Polyglot, SciCode — plus LiveBench coding questions (skipped without it). Image is <code className="font-mono">benchmax-sandbox</code>. Build runs in the background — the image state above refreshes automatically. 6 languages inside: Python 3.11, Node 22, GCC, Java 17, Go 1.22, Rust 1.75 — isolated with <code className="font-mono">--cap-drop ALL --network none</code> (Aider Polyglot runs offline by default; only the 3 Rust samples that need crates.io get network, host pinned to loopback).</>} /></CardTitle>
+              <CardDescription>Needed for the code benchmarks.</CardDescription>
             </CardHeader>
             <CardContent className="space-y-3">
               <div className="flex items-center gap-2 flex-wrap">
@@ -251,7 +253,6 @@ export default function ConnectionTab({ onConnect }: { onConnect?: () => void })
                   {dockerLoading ? 'Building…' : dockerStatus?.image_exists ? 'Image ready' : 'Build image'}
                 </Button>
               </div>
-              <p className="text-[11px] leading-relaxed text-muted-foreground">Build streams logs via SSE. 6 languages inside: Python 3.11, Node 20, GCC, Java 17, Go 1.22, Rust 1.75 — isolated with <span className="font-mono">--cap-drop ALL --network none</span>.</p>
             </CardContent>
           </Card>
         </div>
@@ -261,10 +262,8 @@ export default function ConnectionTab({ onConnect }: { onConnect?: () => void })
         <CardHeader>
           <div className="flex flex-wrap items-start justify-between gap-3">
             <div>
-              <CardTitle>Datasets</CardTitle>
-              <CardDescription>
-                {datasets.length ? `${installedCount}/${datasets.length} installed` : 'Scan to see install status for all 30 benchmarks. NIAHS needs 2 files (dataset + corpus).'} · Filter and install per-benchmark or all at once.
-              </CardDescription>
+              <CardTitle>Datasets<Hint text="Scan to see install status for all 35 benchmarks. NIAHS and RULER share the corpus file; SciCode needs ~1 GB of test data (dataset + H5). Filter and install per-benchmark or all at once." /></CardTitle>
+              <CardDescription>Scan to see install status, then install per-benchmark or all at once.</CardDescription>
             </div>
             <div className="flex gap-2">
               <Button variant="outline" size="sm" onClick={handleScanDatasets} disabled={datasetsLoading}>{datasetsLoading ? 'Scanning…' : 'Scan'}</Button>
@@ -300,23 +299,30 @@ export default function ConnectionTab({ onConnect }: { onConnect?: () => void })
                       <td className="px-3 py-2.5 font-mono text-xs text-muted-foreground hidden md:table-cell">{d.Samples}</td>
                       <td className="px-3 py-2.5 text-center text-xs">{(d as any).Docker ? '🐳' : '—'}</td>
                       <td className="px-3 py-2.5">
-                        <Button
-                          variant={d.Installed === '✅' ? 'outline' : 'soft'}
-                          size="xs"
-                          disabled={d.Installed === '✅' || installingAll || installingSingle.has(d.Benchmark)}
-                          onClick={async () => {
-                            setInstallingSingle(s => new Set(s).add(d.Benchmark))
-                            try {
-                              const r = await api.installDataset(d.Benchmark, hfTokenRef.current ?? hfToken)
-                              await handleScanDatasets()
-                              const fail = r.status.includes('failed') || r.status.includes('Error') || r.status.includes('timed out')
-                              toast({ title: fail ? 'Install failed' : 'Installed', description: r.status, variant: fail ? 'error' : 'success' })
-                            } catch (e: any) { toast({ title: 'Install failed', description: e?.message ?? `Could not install ${d.Benchmark}`, variant: 'error' }) }
-                            setInstallingSingle(s => { const n = new Set(s); n.delete(d.Benchmark); return n })
-                          }}
-                        >
-                          {installingSingle.has(d.Benchmark) ? '…' : d.Installed === '✅' ? 'Installed' : 'Install'}
-                        </Button>
+                        {d.Installed === '✅' ? (
+                          <span className="inline-flex items-center gap-1.5 text-xs text-emerald-700 dark:text-emerald-400 font-medium" title="Installed">
+                            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" aria-hidden><path d="M20 6 9 17l-5-5"/></svg>
+                            Installed
+                          </span>
+                        ) : (
+                          <Button
+                            variant="soft"
+                            size="xs"
+                            disabled={installingAll || installingSingle.has(d.Benchmark)}
+                            onClick={async () => {
+                              setInstallingSingle(s => new Set(s).add(d.Benchmark))
+                              try {
+                                const r = await api.installDataset(d.Benchmark, hfTokenRef.current ?? hfToken)
+                                await handleScanDatasets()
+                                const fail = r.status.includes('failed') || r.status.includes('Error') || r.status.includes('timed out')
+                                toast({ title: fail ? 'Install failed' : 'Installed', description: r.status, variant: fail ? 'error' : 'success' })
+                              } catch (e: any) { toast({ title: 'Install failed', description: e?.message ?? `Could not install ${d.Benchmark}`, variant: 'error' }) }
+                              setInstallingSingle(s => { const n = new Set(s); n.delete(d.Benchmark); return n })
+                            }}
+                          >
+                            {installingSingle.has(d.Benchmark) ? '…' : 'Install'}
+                          </Button>
+                        )}
                       </td>
                     </tr>
                   ))}
@@ -326,7 +332,7 @@ export default function ConnectionTab({ onConnect }: { onConnect?: () => void })
           ) : (
             <div className="rounded-lg border border-dashed p-8 text-center">
               <div className="text-sm font-medium">{datasetsLoading ? 'Scanning…' : 'No datasets scanned yet'}</div>
-              <div className="text-xs text-muted-foreground mt-1">Click <span className="font-mono">Scan</span> to check which of the 30 benchmark datasets are present in <span className="font-mono">data/</span>.</div>
+              <div className="text-xs text-muted-foreground mt-1">Click <span className="font-mono">Scan</span> to check which of the 35 benchmark datasets are present in <span className="font-mono">data/</span>.</div>
             </div>
           )}
         </CardContent>
@@ -340,7 +346,7 @@ export default function ConnectionTab({ onConnect }: { onConnect?: () => void })
         <CardContent className="flex flex-wrap items-center gap-3">
           <Button variant="destructive" size="sm" onClick={() => setShowExitConfirm(true)}>Shut down server</Button>
           {exitMsg && <span className="text-xs px-3 py-2 rounded-lg border bg-muted text-muted-foreground max-w-[560px]">{exitMsg}</span>}
-          <span className="ml-auto text-xs text-muted-foreground hidden sm:inline">Tip: <kbd className="px-1 py-0.5 rounded border bg-muted font-mono text-[11px]">Ctrl+.</kbd> also halts the active run.</span>
+
           <ConfirmDialog open={showExitConfirm} onOpenChange={setShowExitConfirm} title="Shut down server?" description="This stops BenchMax. Any running benchmark will be interrupted. You will need to restart it manually." onConfirm={handleExit} />
         </CardContent>
       </Card>

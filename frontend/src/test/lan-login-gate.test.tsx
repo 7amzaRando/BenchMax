@@ -1,7 +1,12 @@
 import { render, screen, fireEvent, waitFor } from '@testing-library/react'
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import LanLoginGate from '@/components/LanLoginGate'
-import { isLanUnauthorized } from '@/lib/api'
+
+// Mirror of the retired api.ts helper — pins the 401 contract the gate relies on.
+function isLanUnauthorized(err: unknown): boolean {
+  if (!(err instanceof Error)) return false;
+  return err.message.includes('HTTP 401') && err.message.includes('LAN login required');
+}
 
 const fetchMock = vi.fn()
 
@@ -23,6 +28,18 @@ afterEach(() => {
 })
 
 describe('LanLoginGate', () => {
+  it('blocks with "LAN access is turned off" when the owner disabled it', async () => {
+    fetchMock.mockResolvedValue(jsonResponse({ lan_required: true, password_set: true, authenticated: false, lan_enabled: false }))
+    render(<LanLoginGate><div>secret-child</div></LanLoginGate>)
+    expect(await screen.findByText('LAN access is turned off')).toBeInTheDocument()
+    expect(screen.queryByText('secret-child')).not.toBeInTheDocument()
+    expect(screen.queryByLabelText('LAN password')).not.toBeInTheDocument()
+    // Retry flips it open once the owner re-enables
+    fetchMock.mockResolvedValue(jsonResponse({ lan_required: true, password_set: true, authenticated: false, lan_enabled: true }))
+    fireEvent.click(screen.getByRole('button', { name: 'Retry' }))
+    expect(await screen.findByText('BenchMax LAN Login')).toBeInTheDocument()
+  })
+
   it('renders children when LAN login is not required', async () => {
     fetchMock.mockResolvedValue(jsonResponse({ lan_required: false, password_set: true, authenticated: false }))
     render(<LanLoginGate><div>secret-child</div></LanLoginGate>)

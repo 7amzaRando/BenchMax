@@ -35,6 +35,7 @@ export function CopyButton({ value, className }: CopyButtonProps) {
       className={`h-5 w-5 p-0 text-muted-foreground hover:text-foreground ${className}`}
       onClick={handleCopy}
       title="Copy to clipboard"
+      aria-label="Copy to clipboard"
     >
       {copied ? (
         <span className="text-[10px] text-green-400 font-bold">✓</span>

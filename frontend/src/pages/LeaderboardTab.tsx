@@ -4,9 +4,12 @@ import { Input } from '@/components/ui/input'
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from '@/components/ui/card'
 import { Badge } from '@/components/ui/badge'
 import { CopyButton } from '@/components/ui/copy-button'
+import { Hint } from '@/components/ui/hint'
 import { LineChart, Line, BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer, Legend } from 'recharts'
 import * as api from '@/lib/api'
+import { BENCHMARK_COUNT } from '@/lib/version'
 import { useApp } from '@/lib/context'
+import { REDUCED_MOTION } from '@/lib/motion'
 
 function getSyncStyle(status: string): string {
   const isError = status.includes('Error') || status.includes('failed') || status.includes('❌') || status.includes('first') || status.includes('enter') || status.includes('Synced 0/')
@@ -86,12 +89,22 @@ export default function LeaderboardTab({ onDelete }: { onDelete?: () => void }) 
     try{ localStorage.setItem('lbApiKey',key); const d=await api.syncLeaderboard(key); setSyncStatus(d.status)}catch(e:any){ setSyncStatus(e.message)}
   }
   function handleExportLB(){
-    const data=exportFormat==='CSV' ? 'Run ID,Model,Benchmark,Accuracy,Avg TPS,Avg TTFT,Passed,Tokens,Date\n'+sorted.map(e=>`"${e['Run ID']}","${e.Model}","${e.Benchmark}","${e.Accuracy}","${e['Avg TPS']}","${e['Avg TTFT']}","${e.Passed}","${e.Tokens}","${e.Date}"`).join('\n') : JSON.stringify(sorted,null,2)
+    // Browser-side for CSV (properly escaped) and JSON; Excel goes through
+    // the server export (a real .xlsx writer is not bundled client-side).
+    if (exportFormat === 'XLSX') {
+      api.downloadAuthorized('/export/leaderboard?format=XLSX', 'leaderboard.xlsx')
+        .catch(err => setSyncStatus(`Server export failed: ${String(err?.message || err)}`))
+      return
+    }
+    const csvCell = (v: unknown) => `"${String(v ?? '').replace(/"/g, '""')}"`
+    const data = exportFormat==='CSV'
+      ? 'Run ID,Model,Benchmark,Accuracy,Avg TPS,Avg TTFT,Passed,Tokens,Date\n' + sorted.map(e=>[e['Run ID'],e.Model,e.Benchmark,e.Accuracy,e['Avg TPS'],e['Avg TTFT'],e.Passed,e.Tokens,e.Date].map(csvCell).join(',')).join('\n')
+      : JSON.stringify(sorted, null, 2)
     const blob=new Blob([data],{ type: exportFormat==='CSV'?'text/csv':'application/json'}); const url=URL.createObjectURL(blob); const a=document.createElement('a'); a.href=url; a.download=`leaderboard.${exportFormat.toLowerCase()}`; a.click(); URL.revokeObjectURL(url)
   }
 
   return (
-    <div className="space-y-5 max-w-[1080px]">
+    <div className="space-y-5 max-w-[1680px] w-full">
       {/* header */}
       <div className="rounded-xl border bg-gradient-to-br from-amber-500/10 via-orange-500/5 to-transparent dark:from-amber-500/15 dark:via-orange-500/10 p-4 flex flex-wrap items-center gap-3">
         <div className="w-9 h-9 rounded-xl bg-gradient-to-br from-amber-400 to-orange-500 flex items-center justify-center text-white shadow-sm">🏆</div>
@@ -101,7 +114,7 @@ export default function LeaderboardTab({ onDelete }: { onDelete?: () => void }) 
         </div>
         <div className="ml-auto flex items-center gap-2">
           <Badge variant="soft">{entries.length} entries</Badge>
-          <Badge variant="outline" className="hidden sm:inline-flex font-mono">30 benchmarks</Badge>
+          <Badge variant="outline" className="hidden sm:inline-flex font-mono">{BENCHMARK_COUNT} benchmarks</Badge>
         </div>
       </div>
 
@@ -109,10 +122,20 @@ export default function LeaderboardTab({ onDelete }: { onDelete?: () => void }) 
         <Input placeholder="Filter by model, benchmark or ID…" value={filter} onChange={e=>setFilter(e.target.value)} className="h-8 text-xs max-w-[260px]" />
         <label className="flex items-center gap-1.5 text-xs cursor-pointer"><input type="checkbox" checked={hideQuickTests} onChange={e=>setHideQuickTests(e.target.checked)} className="rounded" /> Hide quick tests</label>
         <div className="ml-auto flex gap-2 items-center">
-          <select className="h-8 text-xs rounded-lg border bg-card px-2" value={exportFormat} onChange={e=>setExportFormat(e.target.value as any)}><option value="CSV">CSV</option><option value="JSON">JSON</option><option value="XLSX">Excel</option></select>
-          <Button variant="outline" size="sm" onClick={handleExportLB}>Export</Button>
-          <Button variant="outline" size="sm" asChild><a href={`/api/export/leaderboard?format=${exportFormat}`} download>Server export</a></Button>
-          <Button variant="outline" size="sm" onClick={loadLeaderboard}>Refresh</Button>
+          <div className="flex items-stretch rounded-lg border border-border bg-card overflow-hidden">
+            <select aria-label="Export format" className="h-8 text-xs border-0 bg-transparent px-2 focus:outline-none" value={exportFormat} onChange={e=>setExportFormat(e.target.value as any)}><option value="CSV">CSV</option><option value="JSON">JSON</option><option value="XLSX">Excel</option></select>
+            <div className="w-px bg-border" />
+            <details className="relative group">
+              <summary className="h-8 flex items-center gap-1.5 px-3 text-xs font-medium cursor-pointer select-none hover:bg-muted list-none [&::-webkit-details-marker]:hidden">
+                Export <span className="text-[9px] text-muted-foreground group-open:rotate-180 transition-transform">▾</span>
+              </summary>
+              <div className="absolute right-0 mt-1 z-20 w-56 rounded-lg border border-border bg-card shadow-lg p-1.5">
+                <button onClick={handleExportLB} className="w-full text-left px-2.5 py-2 rounded-md text-xs hover:bg-muted">Download (browser-side)</button>
+                <button onClick={() => api.downloadAuthorized(`/export/leaderboard?format=${exportFormat}`, `leaderboard.${exportFormat === 'XLSX' ? 'xlsx' : exportFormat.toLowerCase()}`).catch(err => setSyncStatus(`Server export failed: ${String(err?.message || err)}`))} className="w-full text-left px-2.5 py-2 rounded-md text-xs hover:bg-muted">Server export</button>
+              </div>
+            </details>
+          </div>
+          <Button variant="outline" size="sm" onClick={loadLeaderboard} title="Refresh leaderboard">↻</Button>
           <Button variant={showTrend?'default':'outline'} size="sm" onClick={()=>setShowTrend(!showTrend)}>{showTrend?'Hide trend':'Trend'}</Button>
         </div>
         <span className="text-xs text-muted-foreground font-mono w-full sm:w-auto">{sorted.length} / {entries.length}</span>
@@ -128,18 +151,18 @@ export default function LeaderboardTab({ onDelete }: { onDelete?: () => void }) 
             </CardTitle>
             <CardDescription>Accuracy over time per model, or average accuracy per model for a benchmark.</CardDescription>
           </CardHeader>
-          <CardContent className={trendBenchmark && !trendModel ? 'h-52' : 'h-64'}>
+          <CardContent className={trendBenchmark && !trendModel ? 'h-52' : 'h-64'} role="img" aria-label={trendModel ? 'Accuracy over time for the selected model' : trendBenchmark ? `Average accuracy per model for ${trendBenchmark}` : 'Performance trend chart'}>
             {trendModel ? (()=>{
-              const filtered=[...entries].filter(e=>{ if(trendModel && e.Model!==trendModel) return false; if(trendBenchmark && e.Benchmark!==trendBenchmark) return false; if(hideQuickTests && e.QuickTest) return false; return !!e.Date}).sort((a,b)=> new Date(a.Date).getTime() - new Date(b.Date).getTime())
+              const filtered=[...entries].filter(e=>{ if(trendModel && e.Model!==trendModel) return false; if(trendBenchmark && e.Benchmark!==trendBenchmark) return false; if(hideQuickTests && e.QuickTest) return false; return !!e.Date}).sort((a,b)=>{ const da=new Date(String(a.Date)).getTime(); const db=new Date(String(b.Date)).getTime(); if(isNaN(da)||isNaN(db)) return String(a.Date).localeCompare(String(b.Date)); return da-db })
               if(filtered.length<2) return <div className="text-sm text-muted-foreground text-center pt-10">Need at least 2 runs for a trend.</div>
               const data=filtered.map(e=>({ ...e, AccuracyNum: parseFloat(String(e.Accuracy).replace(/[^0-9.-]/g,'')) }))
-              return <ResponsiveContainer width="100%" height="100%"><LineChart data={data}><CartesianGrid strokeDasharray="3 3" stroke="var(--chart-grid)" /><XAxis dataKey="Date" stroke="var(--chart-axis)" fontSize={11} /><YAxis stroke="var(--chart-axis)" fontSize={11} domain={[0,100]} /><Tooltip /><Line type="monotone" dataKey="AccuracyNum" name="Accuracy %" stroke="var(--chart-accuracy)" strokeWidth={2} dot={{ r:3 }} /></LineChart></ResponsiveContainer>
+              return <ResponsiveContainer width="100%" height="100%"><LineChart data={data}><CartesianGrid strokeDasharray="3 3" stroke="var(--chart-grid)" /><XAxis dataKey="Date" stroke="var(--chart-axis)" fontSize={11} /><YAxis stroke="var(--chart-axis)" fontSize={11} domain={[0,100]} /><Tooltip /><Line isAnimationActive={!REDUCED_MOTION} type="monotone" dataKey="AccuracyNum" name="Accuracy %" stroke="var(--chart-accuracy)" strokeWidth={2} dot={{ r:3 }} /></LineChart></ResponsiveContainer>
             })() : trendBenchmark ? (()=>{
               const models=[...new Set(entries.filter(e=> e.Benchmark===trendBenchmark && e.Date && (!hideQuickTests || !e.QuickTest)).map(e=>e.Model))]
               if(!models.length) return <div className="text-sm text-muted-foreground text-center pt-10">No data for this benchmark.</div>
               const grouped:Record<string,number[]>={}; entries.filter(e=> e.Benchmark===trendBenchmark && e.Date && (!hideQuickTests || !e.QuickTest)).forEach(e=>{ const acc=parseFloat(String(e.Accuracy).replace(/[^0-9.-]/g,'')); if(!isNaN(acc)){ if(!grouped[e.Model]) grouped[e.Model]=[]; grouped[e.Model].push(acc)}})
               const barData=Object.entries(grouped).map(([model,vals])=>({ Model: model.length>18? model.slice(0,18)+'…': model, AccuracyNum: Math.round((vals.reduce((a,b)=>a+b,0)/vals.length)*10)/10}))
-              return <ResponsiveContainer width="100%" height="100%"><BarChart data={barData}><CartesianGrid strokeDasharray="3 3" stroke="var(--chart-grid)" /><XAxis dataKey="Model" stroke="var(--chart-axis)" fontSize={11} /><YAxis stroke="var(--chart-axis)" fontSize={11} domain={[0,100]} /><Tooltip /><Legend /><Bar dataKey="AccuracyNum" name="Accuracy %" fill="var(--chart-category)" /></BarChart></ResponsiveContainer>
+              return <ResponsiveContainer width="100%" height="100%"><BarChart data={barData}><CartesianGrid strokeDasharray="3 3" stroke="var(--chart-grid)" /><XAxis dataKey="Model" stroke="var(--chart-axis)" fontSize={11} /><YAxis stroke="var(--chart-axis)" fontSize={11} domain={[0,100]} /><Tooltip /><Legend /><Bar isAnimationActive={!REDUCED_MOTION} dataKey="AccuracyNum" name="Accuracy %" fill="var(--chart-category)" /></BarChart></ResponsiveContainer>
             })() : <div className="text-sm text-muted-foreground text-center pt-10">Select a model to see accuracy over time, or a benchmark to compare models.</div>}
           </CardContent>
         </Card>
@@ -183,7 +206,7 @@ export default function LeaderboardTab({ onDelete }: { onDelete?: () => void }) 
 
       <Card>
         <CardHeader>
-          <CardTitle className="text-sm">Online sync</CardTitle>
+          <CardTitle className="text-sm">Online sync<Hint text="Runs are private until you sync. Sync is idempotent — re-syncing updates existing entries." /></CardTitle>
           <CardDescription>Sync completed runs to the community Supabase leaderboard. Needs an API key from the project author.</CardDescription>
         </CardHeader>
         <CardContent className="space-y-3">
@@ -194,7 +217,6 @@ export default function LeaderboardTab({ onDelete }: { onDelete?: () => void }) 
             <Button size="sm" onClick={handleSync} disabled={!apiKey.trim()}>Sync</Button>
           </div>
           {syncStatus && <div className={getSyncStyle(syncStatus)}>{syncStatus}</div>}
-          <p className="text-[11px] text-muted-foreground">Runs are private until you sync. Sync is idempotent — re-syncing updates existing entries.</p>
         </CardContent>
       </Card>
     </div>
