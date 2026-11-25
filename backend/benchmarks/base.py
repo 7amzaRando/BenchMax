@@ -56,6 +56,7 @@ def _restore_retry_pass(run, index_mode: str = "leave") -> None:
     orig_index = params.pop("original_current_index", None)
     params.pop("retry_task_ids", None)
     params.pop("retry_in_place", None)
+    params.pop("retry_failure_types", None)
     run.set_parameters(params)
     if orig_total is not None:
         run.total_samples = int(orig_total)
@@ -895,6 +896,16 @@ class BaseBenchmark(ABC):
                             "Could not mark run %s FAILED after restore failure — deferring to lifecycle handler",
                             run_id, exc_info=True)
                         raise
+            try:
+                if run.status in ("COMPLETED", "FAILED", "HALTED"):
+                    from backend.ops.stats import compute_anti_loop_aggregate
+                    _al = compute_anti_loop_aggregate(run_id, self.db, run)
+                    _params = run.get_parameters() or {}
+                    _params["anti_loop"] = _al
+                    run.set_parameters(_params)
+                    self.db.commit()
+            except Exception:
+                run_logger.debug("anti-loop aggregate persist skipped.", exc_info=True)
             try:
                 if run.status in ("COMPLETED", "FAILED", "HALTED"):
                     from backend.ops.webhooks import fire_run_webhook

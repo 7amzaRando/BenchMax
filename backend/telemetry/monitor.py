@@ -43,6 +43,13 @@ _telemetry_cache_ttl = 5.0  # seconds — covers 1-2 frontend poll intervals (3s
 import threading  # noqa: E402
 _telemetry_cache_lock = threading.Lock()
 
+# Last real CPU reading, used only to paper over psutil's non-blocking 0.0
+# artifact (see _sample_cpu_percent). Guarded by its own lock so sampling
+# never contends with the telemetry cache lock.
+_cpu_sample_lock = threading.Lock()
+_last_cpu_sample = {"value": 0.0, "at": 0.0}  # monotonic timestamp
+_CPU_REUSE_WINDOW = 5.0  # seconds — one UI poll interval plus slack
+
 # Static GPU identity cache (name + VRAM total) for _get_wmi_gpu_static.
 # None = not resolved yet; dict (possibly empty) = resolved, return a copy.
 _wmi_static_cache: dict | None = None
@@ -210,10 +217,42 @@ def _get_wmi_gpu_static() -> dict:
     return result
 
 
-def _gather_system_metrics_fresh() -> dict:
-    """Internal: collects fresh system metrics without cache."""
+def _sample_cpu_percent() -> float:
+    """Take exactly one non-blocking CPU reading for a telemetry call.
+
+    ``psutil.cpu_percent(interval=None)`` reports utilization since the previous
+    call, so two calls microseconds apart average over a near-zero window and
+    return 0.0 even on a fully loaded machine. Blocking for a full second to get
+    an authoritative figure would stall the API, so instead a 0.0 that lands
+    within ``_CPU_REUSE_WINDOW`` of a real non-zero reading reuses that recent
+    reading. Values are never invented: only a genuine, very recent sample is
+    replayed, and a 0.0 with no recent good sample is returned as-is.
+    """
+    value = _sanitize_float(psutil.cpu_percent(interval=None))
+    now = time.monotonic()
+    with _cpu_sample_lock:
+        last_value = _last_cpu_sample["value"]
+        last_at = _last_cpu_sample["at"]
+        if value <= 0.0 and last_value > 0.0 and (now - last_at) <= _CPU_REUSE_WINDOW:
+            return last_value
+        _last_cpu_sample["value"] = value
+        _last_cpu_sample["at"] = now
+        return value
+
+
+def _gather_system_metrics_fresh(cpu_percent: float | None = None) -> dict:
+    """Internal: collects fresh system metrics without cache.
+
+    ``cpu_percent`` is sampled once by ``get_system_metrics()`` and passed in
+    here so both CPU fields come from the same reading; psutil is not queried
+    again (a second immediate call would measure a near-zero interval).
+    """
+    if cpu_percent is None:
+        cpu_percent = _sample_cpu_percent()
+    cpu_percent = _sanitize_float(cpu_percent)
+
     metrics = {
-        "cpu_percent": 0.0,
+        "cpu_percent": cpu_percent,
         "ram_total_gb": 0.0,
         "ram_used_gb": 0.0,
         "ram_percent": 0.0,
@@ -223,14 +262,12 @@ def _gather_system_metrics_fresh() -> dict:
         "vram_used_mb": 0.0,
         "vram_percent": 0.0,
         "gpu_temp_c": None,  # None = unavailable (e.g. AMD has no readable temp counter), never 0
-        "cpu_load": 0.0,
+        "cpu_load": cpu_percent,
         "gpu_load": 0.0,
     }
 
-    # 1. CPU and System RAM (these are cheap)
+    # 1. System RAM (cheap; CPU was already sampled by the caller)
     try:
-        metrics["cpu_percent"] = psutil.cpu_percent(interval=None)
-        metrics["cpu_load"] = metrics["cpu_percent"]
         vm = psutil.virtual_memory()
         metrics["ram_total_gb"] = round(vm.total / (1024 ** 3), 2)
         metrics["ram_used_gb"] = round(vm.used / (1024 ** 3), 2)
@@ -322,17 +359,23 @@ def get_system_metrics() -> dict:
     Returns system metrics with a short-lived cache to avoid spawning
     expensive subprocesses (PowerShell, nvidia-smi) on every call.
     CPU and RAM are always fresh (cheap); GPU metrics are cached for TTL seconds.
+
+    CPU is sampled exactly once per call and written to both ``cpu_percent`` and
+    ``cpu_load`` on the cache-hit and fresh paths, so the two can never diverge
+    (``cpu_load`` used to lag by the full cache TTL on hits).
     """
     global _telemetry_cache
     now = time.time()
+    cpu_percent = _sample_cpu_percent()
     with _telemetry_cache_lock:
         cached = _telemetry_cache.get("last_result")
         cached_at = _telemetry_cache.get("cached_at", 0)
         if cached and (now - cached_at) < _telemetry_cache_ttl:
             # Return a copy to avoid mutating the cached object across callers
             out = dict(cached)
+            out["cpu_percent"] = cpu_percent
+            out["cpu_load"] = cpu_percent
             try:
-                out["cpu_percent"] = _sanitize_float(psutil.cpu_percent(interval=None))
                 vm = psutil.virtual_memory()
                 out["ram_total_gb"] = _sanitize_float(round(vm.total / (1024 ** 3), 2))
                 out["ram_used_gb"] = _sanitize_float(round(vm.used / (1024 ** 3), 2))
@@ -341,6 +384,6 @@ def get_system_metrics() -> dict:
                 logger.debug("Failed to gather fresh CPU/RAM metrics", exc_info=True)
             return out
 
-        fresh = _gather_system_metrics_fresh()
+        fresh = _gather_system_metrics_fresh(cpu_percent=cpu_percent)
         _telemetry_cache = {"last_result": fresh, "cached_at": now}
         return fresh

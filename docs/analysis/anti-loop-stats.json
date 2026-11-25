@@ -1,0 +1,36 @@
+{
+  "abort_tokens_total": 548065,
+  "by_benchmark": {
+    "ARC-Challenge": 1,
+    "Aider Polyglot": 15,
+    "BigCodeBench": 1,
+    "CRUXEval": 79,
+    "GAIA": 1,
+    "IFEval": 3,
+    "IfBench": 4,
+    "LiveBench": 1,
+    "LiveCodeBench": 11,
+    "WinoGrande": 1,
+    "ZebraLogic": 156
+  },
+  "by_model": {
+    "gemma-4-12b-agentic-fable5-composer2.5-v2-3.5x-tau2": 141,
+    "groot-19b-a3b-261023": 2,
+    "lfm2.5-vl-450m": 1,
+    "ornith-1.5-9b": 5,
+    "qwen3.5-0.8b": 1,
+    "qwen3.5-14b-a3b-claude-4.6-opus-reasoning-distilled-reap": 123
+  },
+  "by_phase": {
+    "?": 6,
+    "content": 152,
+    "reasoning": 115
+  },
+  "by_strategy": {
+    "?": 6,
+    "A": 164,
+    "B": 6,
+    "D": 97
+  },
+  "total": 273
+}
