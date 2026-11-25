@@ -72,6 +72,8 @@ from backend.ops.stats import (  # noqa: E402,F401
     compute_effective_stats,
     get_retry_summary,
     get_run_telemetry,
+    compute_anti_loop_aggregate,
+    get_anti_loop,
 )
 from backend.ops.lifecycle import (  # noqa: E402,F401
     _start_benchmark_thread,

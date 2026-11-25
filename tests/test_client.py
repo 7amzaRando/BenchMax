@@ -129,10 +129,10 @@ class TestRepetition:
         buf = (" ".join(parts) + " ") * 1 + " closing unique words: " + " ".join(
             f"unique{i}payload{i}" for i in range(60))
         assert len(buf) >= 400
-        c = _client_with_buffer(buf, phase="reasoning")
-        assert c._check_repetition() is False
-        assert c._check_repetition() is False
-        assert c._check_repetition() is True
+        c = _client_with_buffer(buf, phase="content")  # D is off in reasoning
+        for _ in range(3):
+            assert c._check_repetition("content") is False
+        assert c._check_repetition("content") is True
         assert c._rep_trigger["strategy"] == "D"
 
     def test_strategy_p_period_repeat(self):

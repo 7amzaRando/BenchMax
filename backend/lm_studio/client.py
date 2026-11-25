@@ -283,8 +283,17 @@ class LMStudioClient:
             if len(half) >= 150 and newline_ok and body.count(half) >= 3:
                 strategy = "C"
 
-        # Strategy D: exact 8-word shingle appearing 5+ times
-        if strategy is None and self._shingle_repeat(norm.split()) and newline_ok:
+        # Strategy D: exact 8-word shingle appearing 5+ times.
+        # Disabled in the reasoning phase: the 2026-11-24 retrospective
+        # (docs/analysis/anti-loop-retrospective.md) read every rejection in
+        # runs 124/125 and found model-2 reasoning traces are cut off right
+        # where they start emitting the answer — the "repeating" phrases are
+        # enumeration steps while state advances. Reasoning is structurally
+        # repetitive while content is not (model 1: 96/96 genuine). Strategy
+        # A still covers genuine reasoning loops; D and B-style checks stay
+        # active in the content phase.
+        if strategy is None and phase != "reasoning" and \
+                self._shingle_repeat(norm.split()) and newline_ok:
             strategy = "D"
 
         # Strategy P: ≥3 consecutive near-identical 300–800 char blocks at the tail

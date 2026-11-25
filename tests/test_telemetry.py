@@ -1,5 +1,30 @@
 """Tests for backend/telemetry/monitor.py — sanitize, shape, cache (all mocked, no hardware)."""
+import time
+from contextlib import contextmanager
 from unittest.mock import patch
+
+
+@contextmanager
+def _fake_hardware(cpu_percent):
+    """Patch psutil and the GPU probes so metrics are deterministic on any machine."""
+    from backend.telemetry import monitor
+    with patch.object(monitor, "psutil") as ps, \
+         patch.object(monitor, "GPUTIL_AVAILABLE", False), \
+         patch.object(monitor, "_get_wmi_gpu_static", return_value={}), \
+         patch.object(monitor, "_get_gpu_counters_typeperf", return_value={}):
+        ps.cpu_percent.return_value = cpu_percent
+        ps.virtual_memory.return_value = type("V", (), {
+            "used": 4 * 2**30, "total": 16 * 2**30, "percent": 25.0})()
+        yield ps
+
+
+def _reset_cpu_state():
+    """Clear both the metrics cache and the last-known-good CPU sample."""
+    from backend.telemetry import monitor
+    monitor._telemetry_cache = {}
+    with monitor._cpu_sample_lock:
+        monitor._last_cpu_sample["value"] = 0.0
+        monitor._last_cpu_sample["at"] = 0.0
 
 
 class TestSanitizeFloat:
@@ -61,6 +86,77 @@ class TestCache:
                 b = monitor.get_system_metrics()
         assert a == b
         assert a is not b
+
+
+class TestCpuSampling:
+    """Regression: one CPU sample per call; cpu_percent and cpu_load never diverge."""
+
+    def test_both_cpu_fields_come_from_one_sample_on_cache_hit(self):
+        from backend.telemetry import monitor
+        _reset_cpu_state()
+        with _fake_hardware(20.0):
+            first = monitor.get_system_metrics()
+        with _fake_hardware(55.0):
+            second = monitor.get_system_metrics()
+        assert first["cpu_percent"] == first["cpu_load"] == 20.0
+        # The cache hit must refresh cpu_load too — it used to stay at the
+        # cached 20.0 while cpu_percent moved to 55.0.
+        assert second["cpu_percent"] == second["cpu_load"] == 55.0
+
+    def test_both_cpu_fields_match_when_cache_expires(self):
+        from backend.telemetry import monitor
+        _reset_cpu_state()
+        with _fake_hardware(33.0) as ps:
+            first = monitor.get_system_metrics()
+            # Force the second call down the fresh path while keeping the
+            # sampled value identical to the injected one.
+            with monitor._telemetry_cache_lock:
+                monitor._telemetry_cache["cached_at"] = 0.0
+            second = monitor.get_system_metrics()
+            # Exactly one non-blocking psutil sample per get_system_metrics().
+            assert ps.cpu_percent.call_count == 2
+        assert first["cpu_percent"] == first["cpu_load"] == 33.0
+        assert second["cpu_percent"] == second["cpu_load"] == 33.0
+
+    def test_zero_sample_reuses_recent_good_value(self):
+        from backend.telemetry import monitor
+        _reset_cpu_state()
+        with _fake_hardware(44.0):
+            first = monitor.get_system_metrics()
+        with _fake_hardware(0.0):
+            second = monitor.get_system_metrics()
+        assert first["cpu_percent"] == first["cpu_load"] == 44.0
+        # psutil's near-zero-interval 0.0 must not clobber the last real read.
+        assert second["cpu_percent"] == second["cpu_load"] == 44.0
+
+    def test_zero_sample_reuses_recent_good_value_on_fresh_path(self):
+        from backend.telemetry import monitor
+        _reset_cpu_state()
+        with _fake_hardware(44.0):
+            monitor.get_system_metrics()
+        with _fake_hardware(0.0):
+            with monitor._telemetry_cache_lock:
+                monitor._telemetry_cache["cached_at"] = 0.0
+            second = monitor.get_system_metrics()
+        assert second["cpu_percent"] == second["cpu_load"] == 44.0
+
+    def test_zero_sample_with_no_recent_good_value_stays_zero(self):
+        from backend.telemetry import monitor
+        _reset_cpu_state()
+        with _fake_hardware(0.0):
+            m = monitor.get_system_metrics()
+        # Nothing to reuse — do not fabricate a value.
+        assert m["cpu_percent"] == m["cpu_load"] == 0.0
+
+    def test_stale_good_value_is_not_reused(self):
+        from backend.telemetry import monitor
+        _reset_cpu_state()
+        with monitor._cpu_sample_lock:
+            monitor._last_cpu_sample["value"] = 45.0
+            monitor._last_cpu_sample["at"] = time.monotonic() - 60.0
+        with _fake_hardware(0.0):
+            m = monitor.get_system_metrics()
+        assert m["cpu_percent"] == m["cpu_load"] == 0.0
 
 
 class TestWmiStaticCache:

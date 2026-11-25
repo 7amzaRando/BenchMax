@@ -777,6 +777,11 @@ def cmd_retry_failed(args):
             body["api_key"] = args.api_key
         if args.only_skipped:
             body["only_skipped"] = True
+        types: list[str] = list(getattr(args, "failure_type", None) or [])
+        if getattr(args, "failure_types", ""):
+            types += [t.strip() for t in args.failure_types.split(",") if t.strip()]
+        if types:
+            body["failure_types"] = types
         d = _post(c, f"/api/run/{args.run_id}/retry-failed", body)
         print(f"Run #{d.get('run_id', '?')} started - retrying {d.get('retried', '?')} failed samples in place.")
         if args.wait and d.get("run_id"):
@@ -905,7 +910,7 @@ commands (52):
   resume-queue                  Show runs queued to start (FIFO)
   cancel-resume --run-id N      Cancel a queued run so it never starts
   queue-move --run-id N --direction up|down  Move a queued run in the queue
-  retry-failed --run-id N       Re-run only the failed samples of a finished run
+  retry-failed --run-id N [--failure-type T]  Re-run only the failed samples of a finished run
   comparison --run-ids 1,2,3    Compare runs
   export / export-batch / export-history / export-selected  Export results
   batch-status --batch-id ID    Check batch status
@@ -1073,6 +1078,11 @@ examples:
     rf.add_argument("--api-key", default="", help="Provider API key for the child run (never persisted)")
     rf.add_argument("--only-skipped", action="store_true",
                     help="Retry only Docker-unavailable skipped samples (not genuine failures)")
+    rf.add_argument("--failure-type", action="append", default=[], metavar="TYPE",
+                    help="Retry only this failure class (repeatable). One of: repetition, skipped, "
+                         "no_answer, extraction, execution, wrong_answer, other")
+    rf.add_argument("--failure-types", default="", metavar="TYPE,TYPE",
+                    help="Comma-separated failure classes to retry (same values as --failure-type)")
     rf.add_argument("--wait", action="store_true", help="Block until the retry run finishes")
 
     res = sub.add_parser("results", parents=[common], help="Show run results")

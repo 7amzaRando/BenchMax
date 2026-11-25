@@ -185,6 +185,210 @@ class TestRetryLifecycle:
             assert not any(json.loads(r.scoring_details or "{}").get("retry_in_place") for r in rows)
 
 
+    def test_cancel_per_type_retry_restores_params_snapshot(self):
+        from backend.ops.lifecycle import retry_failed_samples, cancel_queued_resume
+        params = {"temperature": 0.2, "quick_test": False, "api_url": "http://x/v1"}
+        rid = _make_run(status="COMPLETED", params=params, current_index=0, total_samples=0)
+        _add_result(rid, "t/rep", False, error_message="Repetition detected — model output is looping (sample skipped)",
+                    scoring_details=json.dumps({"repetition": {"phase": "reasoning"}}))
+        _add_result(rid, "t/ok", True)
+        _add_result(rid, "t/wrong", False)
+        with get_db() as db:
+            run = db.query(Run).filter(Run.id == rid).first()
+            run.total_samples = 3
+            run.current_index = 3
+            db.commit()
+            snapshot = run.parameters
+        with patch("backend.ops.lifecycle._start_benchmark_thread", return_value=None):
+            retry_failed_samples(rid, failure_types=["repetition"])
+        with get_db() as db:
+            p = db.query(Run).filter(Run.id == rid).first().get_parameters()
+            assert p["retry_failure_types"] == ["repetition"]
+        cancel_queued_resume(rid)
+        with get_db() as db:
+            run = db.query(Run).filter(Run.id == rid).first()
+            assert run.status == "COMPLETED"
+            assert run.parameters == snapshot           # retry_failure_types gone
+            assert run.current_index == 3
+            assert run.total_samples == 3
+            assert "retry_failure_types" not in run.get_parameters()
+
+
+class TestFailureClassifier:
+    """backend/ops/failures.py::classify_failure — one bucket per failed row."""
+
+    def test_each_bucket(self):
+        from backend.ops.failures import classify_failure
+        rep = "Repetition detected — model output is looping (sample skipped)"
+        assert classify_failure(None, rep) == "repetition"
+        assert classify_failure(json.dumps({"repetition": {"triggered_by": "A"}}), "") == "repetition"
+        assert classify_failure(json.dumps({"skipped": True}), "") == "skipped"
+        assert classify_failure(None, "Execution error: Docker daemon is not running.") == "skipped"
+        assert classify_failure(None, "Execution error: Docker image not available — build with ...") == "skipped"
+        assert classify_failure(None, "No answer — model output was cut off mid-thinking") == "no_answer"
+        assert classify_failure(None, "Empty response") == "no_answer"
+        assert classify_failure(None, "No valid code extracted") == "extraction"
+        assert classify_failure(None, "No valid Python code extracted") == "extraction"
+        assert classify_failure(None, "Code preparation failed: empty or invalid response") == "extraction"
+        assert classify_failure(None, "Could not parse the JSON grid") == "extraction"
+        assert classify_failure(None, "Execution timed out") == "execution"
+        assert classify_failure(None, "Timeout (120s)") == "execution"
+        assert classify_failure(None, "AssertionError: False is not true") == "execution"
+        assert classify_failure(None, None) == "wrong_answer"
+        assert classify_failure(None, "") == "wrong_answer"
+        assert classify_failure(None, "   ") == "wrong_answer"
+        assert classify_failure("{}", "") == "wrong_answer"
+        # Unknown legacy string / malformed JSON -> other.
+        assert classify_failure(None, "Expected B, got A") == "other"
+        assert classify_failure("not json", "some legacy failure") == "other"
+
+    def test_accepts_parsed_dict(self):
+        from backend.ops.failures import classify_failure
+        assert classify_failure({"skipped": True, "skip_reason": "docker_unavailable"}, None) == "skipped"
+        assert classify_failure({"repetition": {"phase": "answer"}}, None) == "repetition"
+
+    def test_precedence(self):
+        from backend.ops.failures import classify_failure
+        # repetition beats everything, even a skipped marker + Docker error.
+        assert classify_failure(
+            json.dumps({"skipped": True}),
+            "Repetition detected — Docker daemon is not running",
+        ) == "repetition"
+        # skipped beats no_answer/extraction/execution markers.
+        assert classify_failure(
+            json.dumps({"skipped": True}),
+            "No answer — No valid code extracted",
+        ) == "skipped"
+        assert classify_failure(None, "Docker execution failed: timed out") == "skipped"
+        # no_answer beats extraction.
+        assert classify_failure(None, "No answer — No valid code extracted") == "no_answer"
+        # extraction beats execution.
+        assert classify_failure(None, "Could not parse: timed out") == "extraction"
+        # an empty error is wrong_answer, never execution/other.
+        assert classify_failure(None, None) == "wrong_answer"
+
+
+class TestRetryByFailureType:
+    """retry_failed_samples(failure_types=...) selection + validation."""
+
+    _SEED = [
+        ("t/rep1", "Repetition detected — model output is looping (sample skipped)", {"repetition": {"phase": "reasoning"}}),
+        ("t/rep2", "Repetition detected — model output is looping (sample skipped)", {"repetition": {"phase": "answer"}}),
+        ("t/skip", "Execution error: Docker daemon is not running.", {"skipped": True}),
+        ("t/noans", "No answer — model output was cut off mid-thinking", None),
+        ("t/extract", "No valid code extracted", None),
+        ("t/exec", "Execution timed out", None),
+        ("t/other", "Expected B, got A", None),
+    ]
+
+    def _seed_mixed(self):
+        rid = _make_run(status="COMPLETED", current_index=8, total_samples=8)
+        for task_id, err, details in self._SEED:
+            _add_result(rid, task_id, False, error_message=err,
+                        scoring_details=json.dumps(details) if details else None)
+        _add_result(rid, "t/wrong", False)          # graded wrong: no error message
+        _add_result(rid, "t/ok", True)              # passed — never selected
+        return rid
+
+    @staticmethod
+    def _retry(rid, **kwargs):
+        from backend.ops.lifecycle import retry_failed_samples
+        with patch("backend.ops.lifecycle._start_benchmark_thread", return_value=MagicMock()):
+            return retry_failed_samples(rid, **kwargs)
+
+    @staticmethod
+    def _task_ids(rid):
+        with get_db() as db:
+            return db.query(Run).filter(Run.id == rid).first().get_parameters().get("retry_task_ids")
+
+    def _reset(self, rid):
+        with get_db() as db:
+            db.query(Run).filter(Run.id == rid).update({"status": "COMPLETED"})
+            db.commit()
+
+    def test_repetition_only_selects_repetition_rows(self):
+        rid = self._seed_mixed()
+        out = self._retry(rid, failure_types=["repetition"])
+        assert out["retried"] == 2
+        assert self._task_ids(rid) == ["t/rep1", "t/rep2"]
+        with get_db() as db:
+            params = db.query(Run).filter(Run.id == rid).first().get_parameters()
+            assert params["retry_failure_types"] == ["repetition"]
+        # Cross-check against a direct SQLite query over the same run's rows.
+        with get_db() as db:
+            rep_ids = {
+                r.task_id for r in db.query(Result).filter(Result.run_id == rid).all()
+                if (r.error_message or "").startswith("Repetition detected")
+            }
+        assert set(self._task_ids(rid)) == rep_ids
+        assert out["retried"] == len(rep_ids)
+
+    def test_skipped_equals_only_skipped(self):
+        rid = self._seed_mixed()
+        self._retry(rid, only_skipped=True)
+        by_flag = self._task_ids(rid)
+        self._reset(rid)
+        self._retry(rid, failure_types=["skipped"])
+        by_type = self._task_ids(rid)
+        assert by_flag == by_type == ["t/skip"]
+
+    def test_multiple_types_union_in_first_seen_order(self):
+        rid = self._seed_mixed()
+        out = self._retry(rid, failure_types=["no_answer", "extraction"])
+        assert out["retried"] == 2
+        assert self._task_ids(rid) == ["t/noans", "t/extract"]
+
+    def test_no_filter_retries_all_failed(self):
+        rid = self._seed_mixed()
+        out = self._retry(rid)
+        assert out["retried"] == 8
+        p = self._task_ids(rid)
+        assert "t/ok" not in p
+        assert "t/wrong" in p
+        with get_db() as db:
+            params = db.query(Run).filter(Run.id == rid).first().get_parameters()
+            assert "retry_failure_types" not in params
+
+    def test_empty_list_retries_all_failed(self):
+        rid = self._seed_mixed()
+        out = self._retry(rid, failure_types=[])
+        assert out["retried"] == 8
+
+    def test_unknown_type_raises_without_mutation(self):
+        from backend.ops.errors import RunStateError
+        rid = self._seed_mixed()
+        with get_db() as db:
+            before = db.query(Run).filter(Run.id == rid).first()
+            snapshot = before.parameters
+            status, index, total = before.status, before.current_index, before.total_samples
+        with pytest.raises(RunStateError) as exc:
+            self._retry(rid, failure_types=["repitition"])
+        msg = str(exc.value)
+        assert "repitition" in msg
+        for valid in ("repetition", "skipped", "wrong_answer", "other"):
+            assert valid in msg
+        with get_db() as db:
+            run = db.query(Run).filter(Run.id == rid).first()
+            assert run.status == status
+            assert run.parameters == snapshot
+            assert run.current_index == index
+            assert run.total_samples == total
+            assert "retry_task_ids" not in run.get_parameters()
+
+    def test_empty_selection_raises_without_mutation(self):
+        from backend.ops.errors import RunStateError
+        rid = _make_run(status="COMPLETED")
+        _add_result(rid, "t/wrong", False)          # wrong_answer only
+        with get_db() as db:
+            snapshot = db.query(Run).filter(Run.id == rid).first().parameters
+        with pytest.raises(RunStateError, match="repetition"):
+            self._retry(rid, failure_types=["repetition"])
+        with get_db() as db:
+            run = db.query(Run).filter(Run.id == rid).first()
+            assert run.status == "COMPLETED"
+            assert run.parameters == snapshot
+
+
 class TestOpenRunFilter:
     def _bench(self, dataset):
         from backend.benchmarks.base import BaseBenchmark
@@ -565,6 +769,85 @@ class TestRetryAPI:
         human = [b for b in resp.json()["benchmarks"] if b["name"] == "HumanEval"]
         assert human and human[0]["runtime_generated"] is False
 
+    async def test_201_failure_types_repetition(self, client, monkeypatch):
+        rid = _make_run(status="COMPLETED", current_index=4, total_samples=4)
+        rep_err = "Repetition detected — model output is looping (sample skipped)"
+        _add_result(rid, "t/rep1", False, error_message=rep_err,
+                    scoring_details=json.dumps({"repetition": {"phase": "reasoning"}}))
+        _add_result(rid, "t/rep2", False, error_message=rep_err,
+                    scoring_details=json.dumps({"repetition": {"phase": "answer"}}))
+        _add_result(rid, "t/wrong", False)
+        _add_result(rid, "t/ok", True)
+        monkeypatch.setattr("backend.ops.lifecycle._start_benchmark_thread", MagicMock())
+        resp = await client.post(f"/api/run/{rid}/retry-failed", json={"failure_types": ["repetition"]})
+        assert resp.status_code == 201
+        data = resp.json()
+        assert data["retried"] == 2
+        # Verify against the same run's rows directly.
+        with get_db() as db:
+            rows = db.query(Result).filter(Result.run_id == rid, Result.correct.is_(False)).all()
+            expected = {r.task_id for r in rows
+                        if (r.error_message or "").startswith("Repetition detected")}
+            run = db.query(Run).filter(Run.id == rid).first()
+            params = run.get_parameters()
+            assert set(params["retry_task_ids"]) == expected == {"t/rep1", "t/rep2"}
+            assert params["retry_failure_types"] == ["repetition"]
+        assert data["retried"] == len(expected)
+
+    async def test_409_unknown_failure_type_no_mutation(self, client):
+        rid = _seed_parent(["t/f"])
+        with get_db() as db:
+            snapshot = db.query(Run).filter(Run.id == rid).first().parameters
+        resp = await client.post(f"/api/run/{rid}/retry-failed", json={"failure_types": ["nope"]})
+        assert resp.status_code == 409
+        detail = resp.json()["detail"]
+        assert "nope" in detail and "repetition" in detail
+        with get_db() as db:
+            run = db.query(Run).filter(Run.id == rid).first()
+            assert run.status == "COMPLETED"
+            assert run.parameters == snapshot
+
+    async def test_409_empty_selection_names_type(self, client):
+        rid = _make_run(status="COMPLETED")
+        _add_result(rid, "t/wrong", False)
+        resp = await client.post(f"/api/run/{rid}/retry-failed", json={"failure_types": ["repetition"]})
+        assert resp.status_code == 409
+        assert "repetition" in resp.json()["detail"]
+
+    async def test_failure_breakdown_sums_to_unfiltered_retry_count(self, client, monkeypatch):
+        rid = _make_run(status="COMPLETED", current_index=8, total_samples=8)
+        rep_err = "Repetition detected — model output is looping (sample skipped)"
+        for task_id, err, details in [
+            ("t/rep1", rep_err, {"repetition": {"phase": "reasoning"}}),
+            ("t/rep2", rep_err, {"repetition": {"phase": "answer"}}),
+            ("t/skip", "Execution error: Docker daemon is not running.", {"skipped": True}),
+            ("t/noans", "No answer — model output was cut off mid-thinking", None),
+            ("t/extract", "No valid code extracted", None),
+            ("t/exec", "Execution timed out", None),
+            ("t/other", "Expected B, got A", None),
+        ]:
+            _add_result(rid, task_id, False, error_message=err,
+                        scoring_details=json.dumps(details) if details else None)
+        _add_result(rid, "t/wrong", False)
+        _add_result(rid, "t/ok", True)
+
+        details = (await client.get(f"/api/runs/{rid}")).json()
+        breakdown = details["failure_breakdown"]
+        assert set(breakdown) == {
+            "repetition", "skipped", "no_answer", "extraction",
+            "execution", "wrong_answer", "other",
+        }
+        assert breakdown == {
+            "repetition": 2, "skipped": 1, "no_answer": 1, "extraction": 1,
+            "execution": 1, "wrong_answer": 1, "other": 1,
+        }
+        assert details["failure_total"] == sum(breakdown.values()) == 8
+
+        monkeypatch.setattr("backend.ops.lifecycle._start_benchmark_thread", MagicMock())
+        resp = await client.post(f"/api/run/{rid}/retry-failed")
+        assert resp.status_code == 201
+        assert resp.json()["retried"] == details["failure_total"]
+
     async def test_status_and_details_expose_retry_keys(self, client, monkeypatch):
         parent = _seed_parent(["t/f"], ok_ids=["t/ok"])
         monkeypatch.setattr("backend.ops.lifecycle._start_benchmark_thread", MagicMock())
@@ -608,6 +891,32 @@ class TestClientWiring:
         assert args.wait is False
         args2 = build_parser().parse_args(["retry-failed", "--run-id", "7", "--wait"])
         assert args2.wait is True
+
+    def test_cli_parser_accepts_failure_types(self):
+        from cli import build_parser
+        args = build_parser().parse_args([
+            "retry-failed", "--run-id", "7",
+            "--failure-type", "repetition", "--failure-type", "skipped",
+        ])
+        assert args.failure_type == ["repetition", "skipped"]
+        args2 = build_parser().parse_args([
+            "retry-failed", "--run-id", "7", "--failure-types", "repetition,skipped",
+        ])
+        assert args2.failure_types == "repetition,skipped"
+        # legacy flag still parses
+        args3 = build_parser().parse_args(["retry-failed", "--run-id", "7", "--only-skipped"])
+        assert args3.only_skipped is True
+
+    def test_mcp_retry_accepts_failure_types(self):
+        from unittest.mock import patch
+        import mcp_server
+        with patch("mcp_server._api", return_value={"run_id": 1}) as api_call:
+            mcp_server.retry_failed_samples(run_id=1, failure_types=["repetition"])
+        body = api_call.call_args.kwargs["body"]
+        assert body["failure_types"] == ["repetition"]
+        with patch("mcp_server._api", return_value={"run_id": 1}) as api_call:
+            mcp_server.retry_failed_samples(run_id=1)
+        assert "failure_types" not in api_call.call_args.kwargs["body"]
 
     def test_mcp_expected_tools_includes_retry(self):
         from tests.test_mcp import EXPECTED_TOOLS

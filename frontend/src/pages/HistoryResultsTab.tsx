@@ -19,6 +19,18 @@ import { REDUCED_MOTION } from '@/lib/motion'
 const PAGE_SIZE = 25
 const DELETE_GRACE_MS = 8000
 
+// Order/labels for the retry-by-failure-type menu. Keys must match
+// backend.ops.failures.FAILURE_TYPES; zero-count buckets render disabled.
+const RETRY_FAILURE_LABELS: { key: api.FailureType; label: string }[] = [
+  { key: 'repetition', label: 'Repetition detected' },
+  { key: 'skipped', label: 'Docker skipped' },
+  { key: 'wrong_answer', label: 'Wrong answer' },
+  { key: 'no_answer', label: 'No answer' },
+  { key: 'extraction', label: 'Extraction failed' },
+  { key: 'execution', label: 'Execution failed' },
+  { key: 'other', label: 'Other' },
+]
+
 interface PendingDelete {
   runs: api.HistoryEntry[] | null
   kind: 'single' | 'bulk' | 'clear'
@@ -58,6 +70,7 @@ export default function HistoryResultsTab({ onRerun }: { onRerun?: (model: strin
   const [deleteTarget, setDeleteTarget] = useState<number | null>(null)
   const [deleteTargets, setDeleteTargets] = useState<number[] | null>(null)
   const [resumeQueue, setResumeQueue] = useState<api.ResumeQueueEntry[]>([])
+  const [retryMenuOpen, setRetryMenuOpen] = useState(false)
   const [hiddenIds, setHiddenIds] = useState<Set<number>>(new Set())
   const [pendingDelete, setPendingDelete] = useState<PendingDelete | null>(null)
   const [pendingSeconds, setPendingSeconds] = useState(0)
@@ -260,10 +273,15 @@ export default function HistoryResultsTab({ onRerun }: { onRerun?: (model: strin
       loadResumeQueue()
     }
   }
-  async function handleRetryFailed(runId: number, failedCount: number) {
+  async function handleRetryFailed(runId: number, failedCount: number, failureType?: api.FailureType) {
+    setRetryMenuOpen(false)
     try {
-      const res = await api.retryFailedSamples(runId)
-      toast({ title: `Retrying ${res.retried ?? failedCount} samples in run #${res.run_id}`, description: res.message, variant: 'success' })
+      const res = await api.retryFailedSamples(runId, failureType ? { failure_types: [failureType] } : {})
+      const count = res.retried ?? failedCount
+      toast({
+        title: `Retrying ${count}${failureType ? ` ${failureType}` : ''} samples in run #${res.run_id}`,
+        description: res.message, variant: 'success',
+      })
       loadRuns()
       dispatch({ type: 'INCREMENT_HISTORY_REFRESH' })
     } catch (e: any) {
@@ -347,6 +365,7 @@ export default function HistoryResultsTab({ onRerun }: { onRerun?: (model: strin
 
   async function loadDetails(runId: number, loadAll = false) {
     loadDetailsRunIdRef.current = runId
+    setRetryMenuOpen(false)
     setSelectedRunId(runId); setDiffHtml(''); setRunDetails(null); setLoadError(null); setDepthResults([]); setSampleCategoryFilter('__all')
     try {
       const data = await api.loadRunDetails(runId, loadAll ? undefined : 200)
@@ -415,6 +434,8 @@ export default function HistoryResultsTab({ onRerun }: { onRerun?: (model: strin
   // Retry-failed action state for the details header.
   const selectedRun = useMemo(() => visibleRuns.find(r => r['Run ID'] === selectedRunId) || null, [visibleRuns, selectedRunId])
   const failedCount = runDetails?.failed_tasks?.length ?? 0
+  const failureBreakdown = runDetails?.failure_breakdown
+  const failureTotal = runDetails?.failure_total ?? failedCount
   const RETRY_TERMINAL = ['COMPLETED', 'ERROR', 'FAILED', 'HALTED']
   const retryBenchName = runDetails?.benchmark_name || selectedRun?.Benchmark || ''
   const retryRuntimeGenerated = !!retryBenchName && !!benchMetaMap[retryBenchName]?.runtime_generated
@@ -562,6 +583,7 @@ export default function HistoryResultsTab({ onRerun }: { onRerun?: (model: strin
                     <div className="min-w-0 flex-1">
                       <div className="flex items-center gap-2 min-w-0">
                         <span className="font-mono text-[11px] font-medium shrink-0 whitespace-nowrap">#{r['Run ID']}{(r['Retry Count'] ?? 0) > 0 ? <span className="text-muted-foreground" title={`Retried ${r['Retry Count']}x in place`}> ↻{r['Retry Count']}</span> : (r['Retry Of'] ? <span className="text-muted-foreground" title={`Retry of run ${r['Retry Of']}`}> ↻</span> : null)}</span>
+                        {(r['Anti-loop Rejected'] ?? 0) > 0 && <span className="text-muted-foreground shrink-0" title="Anti-loop rejected samples. Tokens/time saved are upper bounds (assumes the model would have run to max_tokens).">↻ {r['Anti-loop Rejected']} · {(r['Anti-loop Tokens Saved'] ?? 0) >= 1000 ? `${Math.round((r['Anti-loop Tokens Saved'] ?? 0) / 1000)}K` : (r['Anti-loop Tokens Saved'] ?? 0)} tok · {(r['Anti-loop Time Saved S'] ?? 0) >= 3600 ? `${((r['Anti-loop Time Saved S'] ?? 0) / 3600).toFixed(1)}h` : (r['Anti-loop Time Saved S'] ?? 0) >= 60 ? `${Math.round((r['Anti-loop Time Saved S'] ?? 0) / 60)}m` : `${r['Anti-loop Time Saved S'] ?? 0}s`} saved</span>}
                         <span className="truncate text-xs font-semibold" title={r.Model}>{r.Model}</span>
                         <CopyButton value={r.Model} className="shrink-0 opacity-70 hover:opacity-100" />
                         <span className="ml-auto shrink-0"><Badge variant={statusBadge as never} className="text-[10px]">{r.Status}</Badge></span>
@@ -631,15 +653,58 @@ export default function HistoryResultsTab({ onRerun }: { onRerun?: (model: strin
                 {runDetails.benchmark_name && <Badge variant="soft">{runDetails.benchmark_name}</Badge>}
                 {!!runDetails.retry_of && <Badge variant="outline" className="text-xs" title={`This run re-ran only the failed samples of run ${runDetails.retry_of}`}>↻ Retry of run {runDetails.retry_of}</Badge>}
                 {(runDetails.retry_count ?? 0) > 0 && <Badge variant="soft" className="font-mono text-xs" title="Accuracy after re-scoring this run's failed samples (in place or via a retry chain) — latest result per question wins">↻ {runDetails.retry_count} {runDetails.retry_count===1?'retry':'retries'} · effective accuracy {runDetails.effective_correct}/{runDetails.effective_total} ({runDetails.effective_accuracy}%)</Badge>}
+                {(runDetails.anti_loop?.rejected ?? 0) > 0 && <Badge variant="soft" className="font-mono text-xs" title="Anti-loop rejected samples. Tokens/time saved are upper bounds (assumes the model would have run to max_tokens).">↻ {runDetails.anti_loop?.rejected} · {((runDetails.anti_loop?.tokens_saved ?? 0) >= 1000 ? `${Math.round((runDetails.anti_loop?.tokens_saved ?? 0) / 1000)}K` : (runDetails.anti_loop?.tokens_saved ?? 0))} tok · {((runDetails.anti_loop?.time_saved_s ?? 0) >= 3600 ? `${((runDetails.anti_loop?.time_saved_s ?? 0) / 3600).toFixed(1)}h` : (runDetails.anti_loop?.time_saved_s ?? 0) >= 60 ? `${Math.round((runDetails.anti_loop?.time_saved_s ?? 0) / 60)}m` : `${runDetails.anti_loop?.time_saved_s ?? 0}s`)} saved</Badge>}
                 {canRetry && (
-                  <Button
-                    variant="outline" size="xs"
-                    disabled={retryRuntimeGenerated}
-                    title={retryRuntimeGenerated ? `${retryBenchName} generates its samples at runtime — failed samples cannot be retried; re-run instead` : `Re-run the ${failedCount} failed samples as a new child run`}
-                    onClick={() => selectedRunId !== null && handleRetryFailed(selectedRunId, failedCount)}
-                  >
-                    Retry failed ({failedCount})
-                  </Button>
+                  <span className="relative inline-flex items-stretch">
+                    <Button
+                      variant="outline" size="xs" className="rounded-r-none"
+                      disabled={retryRuntimeGenerated}
+                      title={retryRuntimeGenerated ? `${retryBenchName} generates its samples at runtime — failed samples cannot be retried; re-run instead` : `Re-run the ${failedCount} failed samples in place`}
+                      onClick={() => selectedRunId !== null && handleRetryFailed(selectedRunId, failedCount)}
+                    >
+                      Retry failed ({failedCount})
+                    </Button>
+                    <Button
+                      variant="outline" size="xs" className="rounded-l-none border-l-0 px-1.5"
+                      aria-label="Retry failed by failure type"
+                      aria-haspopup="menu"
+                      aria-expanded={retryMenuOpen}
+                      disabled={retryRuntimeGenerated}
+                      title={retryRuntimeGenerated ? `${retryBenchName} generates its samples at runtime — failed samples cannot be retried; re-run instead` : 'Retry only one failure class (repetition, skipped, …)'}
+                      onClick={() => setRetryMenuOpen(v => !v)}
+                    >
+                      ▾
+                    </Button>
+                    {retryMenuOpen && (
+                      <div
+                        role="menu"
+                        aria-label="Retry failure types"
+                        className="absolute right-0 top-full z-30 mt-1 min-w-[13rem] rounded-lg border border-border bg-card p-1 text-xs shadow-lg"
+                      >
+                        <button
+                          type="button" role="menuitem"
+                          className="flex w-full items-center justify-between gap-3 rounded-md px-2 py-1.5 text-left hover:bg-muted/60"
+                          onClick={() => selectedRunId !== null && handleRetryFailed(selectedRunId, failedCount)}
+                        >
+                          <span>All failed</span>
+                          <span className="font-mono text-muted-foreground">{failureTotal}</span>
+                        </button>
+                        {RETRY_FAILURE_LABELS.map(({ key, label }) => {
+                          const count = failureBreakdown?.[key] ?? 0
+                          return (
+                            <button
+                              key={key} type="button" role="menuitem" disabled={count === 0}
+                              className="flex w-full items-center justify-between gap-3 rounded-md px-2 py-1.5 text-left hover:bg-muted/60 disabled:cursor-not-allowed disabled:opacity-40"
+                              onClick={() => selectedRunId !== null && handleRetryFailed(selectedRunId, failedCount, key)}
+                            >
+                              <span>{label}</span>
+                              <span className="font-mono text-muted-foreground">{count}</span>
+                            </button>
+                          )
+                        })}
+                      </div>
+                    )}
+                  </span>
                 )}
                 <Button variant="outline" size="xs" className="ml-auto" onClick={() => selectedRunId !== null && copyCard(selectedRunId)}>Copy trusted card</Button>
               </CardTitle>

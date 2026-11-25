@@ -900,7 +900,8 @@ _RETRY_CHAIN_MAX = 10  # matches stats.py's chain walk depth
 
 
 def retry_failed_samples(run_id: int, api_url: str = "", api_key: str = "",
-                         only_skipped: bool = False) -> dict:
+                         only_skipped: bool = False,
+                         failure_types: list[str] | None = None) -> dict:
     """Re-score the failed samples of ``run_id`` inside the same run.
 
     The run is reset to PENDING and its failed Result rows are purged when
@@ -910,13 +911,20 @@ def retry_failed_samples(run_id: int, api_url: str = "", api_key: str = "",
 
     The stored parameters are kept (never replaced by current UI defaults);
     the request adds one-shot ``retry_task_ids``/``retry_in_place``/
-    ``original_total_samples`` keys (removed at finalization so a plain
-    resume later re-runs the full dataset) plus cumulative ``retry_count``
-    and ``last_retry_at``.
+    ``retry_failure_types``/``original_total_samples`` keys (removed at
+    finalization so a plain resume later re-runs the full dataset) plus
+    cumulative ``retry_count`` and ``last_retry_at``.
 
-    Set ``only_skipped=True`` to retry solely the Docker-unavailable skipped
-    samples (``scoring_details.skipped``) — the re-runnable subset for code
-    benchmarks whose grading tool was unreachable.
+    Args:
+        failure_types: Optional subset of :data:`backend.ops.failures.FAILURE_TYPES`
+            to retry (e.g. ``["repetition"]``). ``None``/empty retries every
+            failed sample (the original behaviour).
+        only_skipped: Legacy flag — equivalent to ``failure_types=["skipped"]``.
+            When both are given, the selections are merged.
+
+    A selection that matches no failed row raises :class:`RunStateError` (409)
+    naming the requested types; an unknown type name raises the same error
+    before any run mutation.
 
     Returns ``{"run_id", "parent_run_id" (always None — kept for API
     back-compat), "retried", "message"}``.
@@ -926,26 +934,13 @@ def retry_failed_samples(run_id: int, api_url: str = "", api_key: str = "",
     from backend.ops.errors import RunNotFoundError, RunStateError
     from backend.config import is_runtime_generated
     from backend.ops.datasets import resolve_api_url
+    from backend.ops.failures import classify_failure, normalize_failure_types
 
-    def _row_skip(sd: str | None) -> bool:
-        try:
-            return bool(json.loads(sd or "{}").get("skipped"))
-        except Exception:
-            return False
-
-    def _row_docker_affected(sd: str | None, err: str | None) -> bool:
-        """A row that was never graded because Docker was unreachable.
-
-        Post-fix rows are marked ``scoring_details.skipped``; the rows written
-        by the old code path instead carry a "Docker daemon is not running" /
-        "image not available" error message. Both count as Docker-affected.
-        """
-        if _row_skip(sd):
-            return True
-        if not err:
-            return False
-        return "Docker daemon is not running" in err or "Docker image not available" in err \
-            or "Docker execution failed" in err or "Docker Aider execution failed" in err
+    # Validate before touching the run: a typo must never mutate state.
+    try:
+        requested_types = normalize_failure_types(failure_types, only_skipped)
+    except ValueError as exc:
+        raise RunStateError(str(exc)) from exc
 
     with get_db() as db:
         run = db.query(Run).filter(Run.id == run_id).first()
@@ -964,23 +959,22 @@ def retry_failed_samples(run_id: int, api_url: str = "", api_key: str = "",
         failed_rows = db.query(Result.task_id, Result.scoring_details, Result.error_message).filter(
             Result.run_id == run_id, Result.correct.is_(False),
         ).all()
-        if only_skipped:
-            failed = [
-                task_id for (task_id, sd, err) in failed_rows
-                if task_id and task_id not in RETRY_AGGREGATE_TASK_IDS and _row_docker_affected(sd, err)
-            ]
-        else:
-            failed = [
-                task_id for (task_id, _sd, _err) in failed_rows
-                if task_id and task_id not in RETRY_AGGREGATE_TASK_IDS
-            ]
+        failed = [
+            task_id for (task_id, sd, err) in failed_rows
+            if task_id and task_id not in RETRY_AGGREGATE_TASK_IDS
+            and (not requested_types or classify_failure(sd, err) in requested_types)
+        ]
         # De-duplicate while preserving first-seen order.
         failed = list(dict.fromkeys(failed))
         if not failed:
-            if only_skipped:
+            if requested_types == ["skipped"]:
                 raise RunStateError(
                     f"Run {run_id} has no Docker-unavailable samples to retry. "
                     f"Use --only-skipped only on runs that contain ungraded Docker samples.")
+            if requested_types:
+                raise RunStateError(
+                    f"Run {run_id} has no failed samples of type(s): "
+                    f"{', '.join(requested_types)}.")
             raise RunStateError(f"Run {run_id} has no failed samples to retry.")
 
         # Keep the run's own stored settings — a retry must reproduce the
@@ -998,6 +992,11 @@ def retry_failed_samples(run_id: int, api_url: str = "", api_key: str = "",
 
         params["retry_task_ids"] = failed
         params["retry_in_place"] = True
+        if requested_types:
+            params["retry_failure_types"] = requested_types
+        else:
+            # A plain all-failed retry must not inherit a stale filter marker.
+            params.pop("retry_failure_types", None)
         params["original_total_samples"] = original_total
         params["original_current_index"] = original_current_index
         params["retry_count"] = int(params.get("retry_count") or 0) + 1
@@ -1019,7 +1018,7 @@ def retry_failed_samples(run_id: int, api_url: str = "", api_key: str = "",
     logger.info(
         "Retry: run %d in place (%d samples, benchmark=%s%s).",
         run_id, len(failed), benchmark_name,
-        ", only_skipped" if only_skipped else "",
+        f", types={','.join(requested_types)}" if requested_types else "",
     )
 
     # Like resumes and fresh runs, a retry never starts while anything is

@@ -170,6 +170,9 @@ def load_history(offset: int = 0, limit: int = 0) -> tuple[pd.DataFrame, int]:
                 "Batch": r.batch_id or "",
                 "Retry Of": params_dict.get("retry_of"),
                 "Retry Count": params_dict.get("retry_count") or 0,
+                "Anti-loop Rejected": (params_dict.get("anti_loop") or {}).get("rejected", 0) if isinstance(params_dict.get("anti_loop"), dict) else 0,
+                "Anti-loop Tokens Saved": (params_dict.get("anti_loop") or {}).get("tokens_saved", 0) if isinstance(params_dict.get("anti_loop"), dict) else 0,
+                "Anti-loop Time Saved S": (params_dict.get("anti_loop") or {}).get("time_saved_s", 0) if isinstance(params_dict.get("anti_loop"), dict) else 0,
                 "Notes": r.notes or "",
                 "Created": r.created_at.strftime("%Y-%m-%d %H:%M") if r.created_at else "",
             })

@@ -793,17 +793,46 @@ def compute_effective_stats(run_id: int, db) -> dict:
     return result
 
 
+def get_failure_breakdown(run_id: int, db) -> dict:
+    """Classify the run's own failed rows into retry-able failure buckets.
+
+    Counts exactly what ``retry_failed_samples(run_id)`` would retry: rows
+    with ``correct=False``, aggregate pseudo task_ids excluded, and duplicate
+    task_ids collapsed (the retry filter de-dupes the same way). All buckets
+    are always present (zero when empty) so the UI can render a stable list.
+    """
+    from backend.ops.failures import FAILURE_TYPES, classify_failure
+    from backend.ops.lifecycle import RETRY_AGGREGATE_TASK_IDS  # lazy: avoids import cycle
+
+    breakdown = {bucket: 0 for bucket in FAILURE_TYPES}
+    rows = db.query(Result.task_id, Result.scoring_details, Result.error_message).filter(
+        Result.run_id == run_id, Result.correct.is_(False),
+    ).all()
+    seen: set[str] = set()
+    for task_id, scoring_details, error_message in rows:
+        if not task_id or task_id in RETRY_AGGREGATE_TASK_IDS or task_id in seen:
+            continue
+        seen.add(task_id)
+        breakdown[classify_failure(scoring_details, error_message)] += 1
+    return {"failure_breakdown": breakdown, "failure_total": len(seen)}
+
+
 def get_retry_summary(run_id: int) -> dict:
     """Effective-accuracy chain stats for one run (service layer, never raises).
 
     Used by the run-details endpoint so a retried run can show
-    "effective accuracy after N retries" without mutating stored rows.
+    "effective accuracy after N retries" without mutating stored rows, plus
+    ``failure_breakdown``/``failure_total`` for the retry-by-type control.
     """
     try:
         with get_db() as db:
-            return compute_effective_stats(run_id, db)
+            result = compute_effective_stats(run_id, db)
+            result.update(get_failure_breakdown(run_id, db))
+            return result
     except Exception:
         logger.debug("get_retry_summary failed for run %s", run_id, exc_info=True)
+        from backend.ops.failures import FAILURE_TYPES  # lazy: avoids import cycle
+
         return {
             "effective_correct": 0,
             "effective_total": 0,
@@ -811,7 +840,92 @@ def get_retry_summary(run_id: int) -> dict:
             "retry_chain": [],
             "retry_of": None,
             "retry_count": 0,
+            "failure_breakdown": {bucket: 0 for bucket in FAILURE_TYPES},
+            "failure_total": 0,
         }
+
+
+def compute_anti_loop_aggregate(run_id: int, db, run=None) -> dict:
+    """Compute the anti-loop aggregate for a run from its Result rows.
+
+    ``rejected`` = number of distinct task_ids whose failed row has an
+    ``error_message`` containing "Repetition". ``tokens_saved`` = sum of
+    ``max(0, max_tokens - generated_tokens)`` over those rows. ``time_saved_s``
+    = ``tokens_saved / observed TPS`` (run average), or 0 when TPS is 0.
+    """
+    if run is None:
+        try:
+            run = db.query(Run).filter(Run.id == run_id).first()
+        except Exception:
+            run = None
+    max_tokens = 2048
+    if run is not None:
+        try:
+            params = run.get_parameters() or {}
+        except Exception:
+            params = {}
+        for key in ("max_completion_tokens", "max_tokens"):
+            v = params.get(key)
+            if v not in (None, ""):
+                try:
+                    max_tokens = int(v)
+                    break
+                except (TypeError, ValueError):
+                    continue
+    try:
+        rows = db.query(
+            Result.task_id, Result.error_message, Result.thinking_tokens,
+            Result.response_tokens, Result.tps,
+        ).filter(Result.run_id == run_id).all()
+    except Exception:
+        logger.debug("compute_anti_loop_aggregate rows failed for run %s", run_id, exc_info=True)
+        rows = []
+    seen = set()
+    rejected = 0
+    tokens_saved = 0
+    tps_vals = []
+    for task_id, err, think, resp, tps in rows:
+        if tps and float(tps) > 0:
+            tps_vals.append(float(tps))
+        if not err or "Repetition" not in str(err):
+            continue
+        if not task_id or task_id in seen:
+            continue
+        seen.add(task_id)
+        rejected += 1
+        generated = int(think or 0) + int(resp or 0)
+        saved = max(0, int(max_tokens) - generated)
+        tokens_saved += saved
+    avg_tps = (sum(tps_vals) / len(tps_vals)) if tps_vals else 0.0
+    time_saved_s = (tokens_saved / avg_tps) if avg_tps > 0 else 0.0
+    return {
+        "rejected": rejected,
+        "tokens_saved": tokens_saved,
+        "time_saved_s": round(time_saved_s, 1),
+    }
+
+
+def get_anti_loop(run_id: int) -> dict:
+    """Service-level anti-loop aggregate (never raises). Persisted value wins;
+    falls back to computing from rows for runs that predate the feature."""
+    try:
+        with get_db() as db:
+            run = db.query(Run).filter(Run.id == run_id).first()
+            if run is not None:
+                params = run.get_parameters() or {}
+                cached = params.get("anti_loop")
+                if isinstance(cached, dict) and all(
+                    k in cached for k in ("rejected", "tokens_saved", "time_saved_s")
+                ):
+                    return {
+                        "rejected": int(cached.get("rejected", 0) or 0),
+                        "tokens_saved": int(cached.get("tokens_saved", 0) or 0),
+                        "time_saved_s": float(cached.get("time_saved_s", 0) or 0),
+                    }
+            return compute_anti_loop_aggregate(run_id, db, run)
+    except Exception:
+        logger.debug("get_anti_loop failed for run %s", run_id, exc_info=True)
+        return {"rejected": 0, "tokens_saved": 0, "time_saved_s": 0.0}
 
 
 def _run_has_retry_links(run_id: int, run, db) -> bool:
@@ -1008,6 +1122,7 @@ def build_poll_payload(result: dict):
         "live_turn": result.get("live_turn"),
         "active_runs": result.get("active_runs", []),
         "resume_queue": result.get("resume_queue", []),
+        "anti_loop": result.get("anti_loop", {"rejected": 0, "tokens_saved": 0, "time_saved_s": 0.0}),
     }
 
 
@@ -1043,6 +1158,7 @@ def poll(active_run_id: int | None = None) -> dict:
     batch_current_name = ""
     active_run_override = None
     active_runs: list[dict] = []
+    anti_loop = {"rejected": 0, "tokens_saved": 0, "time_saved_s": 0.0}
 
     with _batch_lock:
         bid = _state._active_batch_id
@@ -1064,6 +1180,10 @@ def poll(active_run_id: int | None = None) -> dict:
                 token_stats = rp["token_stats"]
                 run_eta_str = rp.get("eta", "")
                 run_eta_seconds = rp.get("eta_seconds")
+                try:
+                    anti_loop = compute_anti_loop_aggregate(active_run_id, db, run)
+                except Exception:
+                    logger.debug("anti_loop aggregate failed", exc_info=True)
 
         if bid:
             batch_id_val = bid
@@ -1133,6 +1253,10 @@ def poll(active_run_id: int | None = None) -> dict:
                         run_eta_str = rp.get("eta", "")
                         run_eta_seconds = rp.get("eta_seconds")
                         active_run_override = running.id
+                        try:
+                            anti_loop = compute_anti_loop_aggregate(running.id, db, running)
+                        except Exception:
+                            logger.debug("anti_loop aggregate failed", exc_info=True)
                     else:
                         active_run_override = None
                 else:
@@ -1193,6 +1317,7 @@ def poll(active_run_id: int | None = None) -> dict:
         "live_turn": live_turn,
         "active_runs": active_runs,
         "resume_queue": resume_queue,
+        "anti_loop": anti_loop,
     }
 
 

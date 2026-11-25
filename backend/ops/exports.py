@@ -19,6 +19,7 @@ from backend.ops.stats import (
     _add_scoring_columns,
     _compute_result_stats,
     _compute_run_stats_sql,
+    get_anti_loop,
 )
 from backend.ops.reads import load_cross_comparison, load_history, load_leaderboard
 
@@ -340,6 +341,9 @@ def export_run_markdown(run_id_str: str) -> tuple[str | None, str]:
             f"| System Prompt | {_md_cell(cfg['system_prompt']) if cfg['system_prompt'] else '—'} |",
             f"| Quick Test | {_md_cell(cfg['quick_test'])} |",
             f"| Repetition Detection Off | {_md_cell(cfg['repetition_detection_off'])} |",
+            f"| Anti-loop Rejected | {get_anti_loop(run.id)['rejected']} |",
+            f"| Anti-loop Tokens Saved | {get_anti_loop(run.id)['tokens_saved']} |",
+            f"| Anti-loop Time Saved (s) | {get_anti_loop(run.id)['time_saved_s']} |",
             f"| Context Length | {_md_cell(cfg['context_length']) if cfg['context_length'] != '' else '—'} |",
             f"| API URL | `{_md_code(cfg['api_url'] or '—')}` |",
             f"| Batch | `{_md_code(cfg['batch_id'] or '—')}` |",

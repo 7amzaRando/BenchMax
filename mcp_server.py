@@ -90,16 +90,21 @@ def control_run(run_id: int, action: str) -> dict:
 
 @mcp.tool()
 def retry_failed_samples(run_id: int, api_url: str = "", api_key: str = "",
-                         only_skipped: bool = False) -> dict:
+                         only_skipped: bool = False,
+                         failure_types: list[str] | None = None) -> dict:
     """Re-run only the failed samples of a finished run, in place.
     The same run is re-opened for just the failed samples and re-scored — no
     child run is created; history/leaderboard/stats reflect the retry
     automatically. Returns run_id - poll get_status.
     Pass api_url/api_key for cloud-backed parents (keys are never persisted).
     only_skipped=True retries solely the Docker-unavailable skipped samples,
-    not genuine failures."""
-    return _api("POST", f"/api/run/{run_id}/retry-failed",
-                body={"api_url": api_url, "api_key": api_key, "only_skipped": only_skipped})
+    not genuine failures. failure_types narrows the retry to one or more
+    classes: repetition, skipped, no_answer, extraction, execution,
+    wrong_answer, other (omit for all failed)."""
+    body = {"api_url": api_url, "api_key": api_key, "only_skipped": only_skipped}
+    if failure_types:
+        body["failure_types"] = failure_types
+    return _api("POST", f"/api/run/{run_id}/retry-failed", body=body)
 
 
 @mcp.tool()

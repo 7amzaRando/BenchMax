@@ -36,6 +36,7 @@ from backend.operations import (  # noqa: E402
     get_run_telemetry,
     build_poll_payload,
     retry_failed_samples, get_retry_summary,
+    get_anti_loop,
     get_version_info,
     get_mcp_info,
     install_mcp_configs,
@@ -125,6 +126,9 @@ class RetryFailedRequest(BaseModel):
     api_url: str = ""
     api_key: str = ""
     only_skipped: bool = False  # retry only Docker-unavailable skipped samples
+    # Retry only these failure classes (valid values: backend.ops.failures.FAILURE_TYPES,
+    # e.g. ["repetition"]). None/[] = every failed sample (back-compat).
+    failure_types: list[str] | None = None
 
 class MoveResumeQueueRequest(BaseModel):
     direction: str  # "up" (sooner) or "down" (later)
@@ -503,12 +507,20 @@ def api_retry_failed_samples(run_id: int, req: Optional[RetryFailedRequest] = No
     The run itself is re-opened for just the failed task_ids and re-scored —
     no child run is created; history, leaderboard and stats all reflect the
     retry automatically (in-place retries carry cumulative ``retry_count`` in
-    parameters; legacy child runs still merge via the retry chain). 404
-    missing run, 409 wrong state (active run / no failures /
-    runtime-generated benchmark).
+    parameters; legacy child runs still merge via the retry chain).
+
+    ``failure_types`` narrows the retry to one or more failure classes
+    (``repetition``, ``skipped``, ``no_answer``, ``extraction``,
+    ``execution``, ``wrong_answer``, ``other``); omitting it retries every
+    failed sample. ``only_skipped`` is the legacy shorthand for
+    ``failure_types=["skipped"]``. 404 missing run, 409 wrong state (active
+    run / no failures / unknown failure type / runtime-generated benchmark).
     """
     req = req or RetryFailedRequest()
-    return retry_failed_samples(run_id, api_url=req.api_url, api_key=req.api_key, only_skipped=req.only_skipped)
+    return retry_failed_samples(
+        run_id, api_url=req.api_url, api_key=req.api_key,
+        only_skipped=req.only_skipped, failure_types=req.failure_types,
+    )
 
 
 @router.get("/run/{run_id}/status")
@@ -570,6 +582,7 @@ def api_load_run_details(
         "category_chart": _df_to_dict(cat_chart),
         # Effective-accuracy chain (retry_of/retry_count None/0 when un-retried)
         **retry,
+        "anti_loop": get_anti_loop(run_id),
     }
 
 

@@ -109,6 +109,11 @@ def _reset_extended_globals():
         _base._live_started.clear()
     with _monitor._telemetry_cache_lock:
         _monitor._telemetry_cache.clear()
+    # Last-known-good CPU sample feeds psutil's 0.0-artifact reuse; a leaked
+    # value would leak a real reading into the next test's mocked sample.
+    with _monitor._cpu_sample_lock:
+        _monitor._last_cpu_sample["value"] = 0.0
+        _monitor._last_cpu_sample["at"] = 0.0
     _monitor._wmi_static_cache = None
     # Stop any live sampler threads before clearing the registry so their
     # exit paths don't resurrect entries.

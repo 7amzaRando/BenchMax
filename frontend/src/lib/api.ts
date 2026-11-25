@@ -236,9 +236,34 @@ export function haltRun(runId: number) {
   return fetchJson<{ status: string }>(`/run/${runId}/halt`, { method: 'POST' });
 }
 
-export function retryFailedSamples(runId: number) {
+export type FailureType =
+  | 'repetition'
+  | 'skipped'
+  | 'no_answer'
+  | 'extraction'
+  | 'execution'
+  | 'wrong_answer'
+  | 'other';
+
+export interface RetryFailedOptions {
+  api_url?: string;
+  api_key?: string;
+  only_skipped?: boolean;
+  failure_types?: FailureType[];
+}
+
+export function retryFailedSamples(runId: number, opts: RetryFailedOptions = {}) {
+  // Back-compat: a bare retry (no filter) posts no body at all, exactly as
+  // before the failure-type feature existed.
+  const body: Record<string, unknown> = {};
+  if (opts.api_url) body.api_url = opts.api_url;
+  if (opts.api_key) body.api_key = opts.api_key;
+  if (opts.only_skipped) body.only_skipped = true;
+  if (opts.failure_types && opts.failure_types.length) body.failure_types = opts.failure_types;
+  const init: RequestInit = { method: 'POST' };
+  if (Object.keys(body).length) init.body = JSON.stringify(body);
   return fetchJson<{ run_id: number; parent_run_id: number | null; retried: number; message: string }>(
-    `/run/${runId}/retry-failed`, { method: 'POST' });
+    `/run/${runId}/retry-failed`, init);
 }
 
 export interface RunStatus {
@@ -366,6 +391,9 @@ export interface HistoryEntry {
   Batch?: string;
   'Retry Of'?: number | null;
   'Retry Count'?: number;
+  'Anti-loop Rejected'?: number;
+  'Anti-loop Tokens Saved'?: number;
+  'Anti-loop Time Saved S'?: number;
   Notes?: string;
   Created: string;
 }
@@ -399,6 +427,11 @@ export interface RunDetails {
   retry_chain?: number[];
   retry_of?: number | null;
   retry_count?: number;
+  // Retry-by-failure-type: every bucket is present (0 when empty);
+  // failure_total is the sum (what "All failed" would retry).
+  failure_breakdown?: Partial<Record<FailureType, number>>;
+  failure_total?: number;
+  anti_loop?: { rejected: number; tokens_saved: number; time_saved_s: number };
 }
 
 export function loadRunDetails(runId: number, sampleLimit?: number) {
