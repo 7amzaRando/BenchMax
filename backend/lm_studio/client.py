@@ -152,6 +152,15 @@ class LMStudioClient:
         # a loop; the 4 genuine reasoning-A rejections in the local history were
         # degenerate character runs ("0000…", "∃∃∃…") that repeat many times.
         self._rep_a_reasoning_min = 2
+        # Strategy B (adjacent 200-char similarity >= 0.95) in the reasoning
+        # phase. Disabled 2026-11-27: all 8 reasoning-phase B rejections were
+        # step-by-step enumeration/case analysis ("Iteration i=3 ... i=4 ...",
+        # "Try Arnold at position 3 ... position 4 ..."), where adjacent blocks
+        # are 0.95+ similar because the template repeats while the values advance.
+        # A covers verbatim reasoning loops (needs 3 occurrences); C catches
+        # 150-char fragments repeated 3+ times. B is reasoning-only by design,
+        # so disabling it here means it never runs.
+        self._rep_adjacent_reasoning = False
         self._tool_call_acc: Dict[int, Dict[str, Any]] = {}  # Native tool calls, keyed by index
 
         # Model management state: instance_id captured from last load_model() call
@@ -295,7 +304,8 @@ class LMStudioClient:
                 strategy = "A"
 
         # Strategy B: adjacent block similarity — reasoning phase only
-        if strategy is None and phase == "reasoning" and len(norm) >= self._rep_check_len * 2:
+        if strategy is None and phase == "reasoning" and self._rep_adjacent_reasoning \
+                and len(norm) >= self._rep_check_len * 2:
             preceding = norm[-self._rep_check_len * 2:-self._rep_check_len]
             if len(preceding) == len(tail) and newline_ok:
                 ratio = SequenceMatcher(None, tail, preceding, autojunk=False).ratio()

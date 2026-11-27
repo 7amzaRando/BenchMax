@@ -73,17 +73,26 @@ class TestRepetition:
 
     def test_strategy_b_adjacent_similarity_reasoning_phase(self):
         # Near-identical adjacent 200-char blocks (2 chars drifted): A can't
-        # fire (tail not an exact substring), only B can.
+        # fire (tail not an exact substring), only B can. Strategy B is now
+        # disabled in the reasoning phase (enumeration false positives), so the
+        # current code must not flag it; the pre-fix behaviour is preserved
+        # behind _rep_adjacent_reasoning for replay.
         block = " ".join(f"token{i}word{i % 7}" for i in range(45))[:200]
         drifted = block[:50] + "ZZ" + block[52:]
         assert drifted != block
         filler = " ".join(f"filler{i}word{i}" for i in range(60))
-        c = _client_with_buffer(filler + " " + block + drifted, phase="reasoning")
-        assert c._check_repetition() is False   # 1st
+        buf = filler + " " + block + drifted
+        c = _client_with_buffer(buf, phase="reasoning")
+        assert c._check_repetition() is False   # 1st (disabled)
         assert c._check_repetition() is False   # 2nd
-        assert c._check_repetition() is True    # 3rd (reasoning threshold = 3)
-        assert c._rep_trigger["strategy"] == "B"
-        assert c._rep_trigger["phase"] == "reasoning"
+        assert c._check_repetition() is False   # 3rd
+        c2 = _client_with_buffer(buf, phase="reasoning")
+        c2._rep_adjacent_reasoning = True
+        assert c2._check_repetition() is False   # 1st
+        assert c2._check_repetition() is False   # 2nd
+        assert c2._check_repetition() is True    # 3rd (reasoning threshold = 3)
+        assert c2._rep_trigger["strategy"] == "B"
+        assert c2._rep_trigger["phase"] == "reasoning"
 
     def test_strategy_b_disabled_in_content_phase(self):
         # Same near-identical adjacent blocks must NOT flag in content phase
@@ -220,7 +229,40 @@ class TestRepetitionCadence:
         assert coarse - fine <= 600, (fine, coarse)
 
 
-class TestToolCallRepetition:
+class TestReasoningBDisabled:
+    def _load_b_row(self):
+        import sqlite3
+        from pathlib import Path
+        db = Path(__file__).resolve().parents[1] / "records" / "benchmax.db"
+        if not db.exists():
+            pytest.skip("records/benchmax.db not present")
+        con = sqlite3.connect(f"file:{db.as_posix()}?mode=ro", uri=True)
+        got = con.execute(
+            "select raw_response from results where id = 37361"
+        ).fetchone()
+        con.close()
+        if not got:
+            pytest.skip("B fixture row 37361 not present")
+        from backend.lm_studio.client import LMStudioClient
+        c = LMStudioClient(base_url="http://127.0.0.1:1234/v1")
+        thinking, _ = c._parse_reasoning_and_answer(got[0])
+        return thinking or got[0]
+
+    def test_enumeration_not_flagged(self):
+        """Step-by-step enumeration must not be read as a loop in reasoning."""
+        text = self._load_b_row()
+        c = LMStudioClient(base_url="http://127.0.0.1:1234/v1")
+        c._rep_buffers["reasoning"] = text[-c._rep_max_len:]
+        c._rep_a_reasoning_min = 10  # disable A for this test
+        assert not any(c._check_repetition("reasoning") for _ in range(6))
+
+    def test_pre_fix_replay_still_flags(self):
+        text = self._load_b_row()
+        c = LMStudioClient(base_url="http://127.0.0.1:1234/v1")
+        c._rep_buffers["reasoning"] = text[-c._rep_max_len:]
+        c._rep_adjacent_reasoning = True
+        c._rep_a_reasoning_min = 10
+        assert any(c._check_repetition("reasoning") for _ in range(6))
     def test_looping_tool_arguments_detected(self):
         """Streamed tool-call arguments go through the detector in their own
         buffer, so a repeating tool call is caught and cannot contaminate the
