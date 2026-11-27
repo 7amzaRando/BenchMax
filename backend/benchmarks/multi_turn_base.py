@@ -344,6 +344,7 @@ class MultiTurnBenchmark(BaseBenchmark):
         empty_error: Optional[str] = None
         empty_stop_reason: str = ""
         stopped_done = False
+        repetition_hit = False
         total_elapsed = 0.0
         last_tps = 0.0
         last_ttft = 0.0
@@ -412,6 +413,33 @@ class MultiTurnBenchmark(BaseBenchmark):
                 total_elapsed += gen.get("elapsed_time", 0.0)
                 last_tps = gen.get("tps", 0.0)
                 last_ttft = gen.get("ttft", 0.0)
+
+            # The loop detector cut this generation off. Stop the conversation
+            # here: every turn calls _reset_rep_state(), so if we continued the
+            # next turn would clear the flag and this sample would be scored as
+            # a normal partial answer (base.run_evaluation only sees the flag
+            # left by the final generation call).
+            if gen and gen.get("stop_reason") == "repetition":
+                repetition_hit = True
+                logger.warning(
+                    "Repetition detected at turn %d — ending conversation.", turn_idx)
+                if response:
+                    conversation.append({"role": "assistant", "content": response})
+                turn_details.append({
+                    "turn": turn_idx,
+                    "role": "assistant",
+                    "content": response[:4000],
+                    "tps": gen.get("tps", 0.0),
+                    "ttft": gen.get("ttft", 0.0),
+                    "thinking_tokens": gen.get("thinking_tokens", 0),
+                    "response_tokens": gen.get("response_tokens", 0),
+                    "prompt_tokens": gen.get("prompt_tokens", 0),
+                    "elapsed_time": gen.get("elapsed_time", 0.0),
+                    "stop_reason": "repetition",
+                    "repetition": True,
+                    "tool_calls": tool_calls,
+                })
+                break
 
             # Early stop: if response is empty and no tool calls, model is done.
             # Do NOT append the empty message — it breaks the Jinja chat template
@@ -504,7 +532,7 @@ class MultiTurnBenchmark(BaseBenchmark):
         # now" instruction — either after the tool-turn cap is reached, or
         # when the model ended inside reasoning with no content and no calls.
         # The closing turn is scored like any other; it can never call tools.
-        if sample.get("final_answer_nudge") and not stopped_done:
+        if sample.get("final_answer_nudge") and not stopped_done and not repetition_hit:
             if empty_error:
                 nudge = (
                     "You ran out of room to think. Do not reason further. "

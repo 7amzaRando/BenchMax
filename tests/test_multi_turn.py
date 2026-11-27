@@ -359,3 +359,26 @@ class TestEvaluateSampleLoop:
         assert "tool" in roles
         assistant_turns = [t for t in sd["turns"] if t.get("role") == "assistant"]
         assert assistant_turns[0]["tool_calls"]
+
+    def test_repetition_stops_conversation(self):
+        """A repetition abort mid-conversation ends the sample instead of being
+        reset by the next turn (base only sees the final generation's flag)."""
+        script = [
+            {"response": "working", "tool_calls": None, "done": False, "gen": _gen()},
+            {"response": "stuck " * 50, "tool_calls": None, "done": False,
+             "gen": {**_gen(), "stop_reason": "repetition"}},
+            {"response": "FINAL ANSWER: 42", "tool_calls": None, "done": True,
+             "gen": _gen()},
+        ]
+        bench = FakeMultiTurn.make(
+            script, score_result={"correct": False, "score": 0.0, "details": {}},
+        )(MagicMock(), MagicMock())
+        out = self._run(bench, {"final_answer_nudge": True, "max_turns": 5})
+        import json
+        sd = out["scoring_details"] if isinstance(out["scoring_details"], dict) \
+            else json.loads(out["scoring_details"])
+        rep = [t for t in sd["turns"] if t.get("repetition")]
+        assert len(rep) == 1 and rep[0]["stop_reason"] == "repetition"
+        # The third scripted turn must never run, and the closing nudge is skipped.
+        assert bench.calls == [script[2]]
+        assert not [t for t in sd["turns"] if t.get("closing")]

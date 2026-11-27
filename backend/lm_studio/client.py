@@ -117,10 +117,11 @@ class LMStudioClient:
         self._client: Optional[httpx.AsyncClient] = None
         self._client_loop = None  # Event loop the pooled client is bound to
 
-        # Repetition detection state. Two independent buffers (reasoning vs
-        # answer/content) so a repetitive thinking block can't abort a normal
-        # answer and answer noise can't corrupt reasoning-phase detection.
-        self._rep_buffers = {"reasoning": "", "content": ""}
+        # Repetition detection state. Three independent buffers (reasoning /
+        # answer-content / tool-call text) so a repetitive thinking block can't
+        # abort a normal answer, answer noise can't corrupt reasoning detection,
+        # and looping tool-call arguments are caught in their own stream.
+        self._rep_buffers = {"reasoning": "", "content": "", "tool": ""}
         self._rep_max_len = 1000     # Max chars to retain per buffer for loop analysis
         self._rep_check_len = 200    # Length of tail gram to check for repeats (200 chars ≈ 50 tokens)
         self._rep_min_buf = 400      # Minimum total buffer length before we start checking
@@ -128,13 +129,29 @@ class LMStudioClient:
         self._repetition_detected = False
         self._rep_trigger: Optional[Dict[str, Any]] = None  # {strategy, phase, consecutive} once confirmed
         self._rep_disabled = False   # Set by operations.py when user disables detection
-        self._rep_consecutive = {"reasoning": 0, "content": 0}  # Consecutive flags per phase (cooldown)
+        self._rep_consecutive = {"reasoning": 0, "content": 0, "tool": 0}  # Consecutive flags per phase (cooldown)
         self._rep_required_reasoning = 3  # Thinking-phase confirm threshold
         self._rep_required_content = 4    # Answer/code phase needs one extra confirmation (precision)
         self._rep_grace_content = 150     # Chars of answer skipped before content-phase checks begin
         self._rep_content_seen = 0        # Total content chars ingested (drives the grace window)
-        self._rep_chunk_counts = {"reasoning": 0, "content": 0}
-        self._rep_check_interval = 15     # Check repetition every N chunks (per phase)
+        self._rep_chars_since_check = {"reasoning": 0, "content": 0, "tool": 0}
+        # Check every N characters ingested per phase, not every N stream
+        # chunks: SSE chunk size varies wildly between providers, so a
+        # chunk-based cadence made detection latency depend on the server.
+        # Incoming text is sliced to this size, so 1-char and 1,000-char
+        # deltas produce identical checks. 20 chars ≈ 5 tokens keeps the
+        # 3/4-check confirmation windows at 60/80 chars of persistence.
+        self._rep_check_chars = 20
+        # Strategy D in the reasoning phase. Disabled 2026-11-25: reasoning
+        # traces repeat enumeration phrasing while their state advances (all 77
+        # reasoning-phase D rejections had zero answer tokens). Kept as an
+        # attribute so regression tests can replay the pre-fix behaviour.
+        self._rep_shingle_reasoning = False
+        # Strategy A occurrences required in the reasoning phase. A single
+        # restatement of a formula/plan/worked example is normal reasoning, not
+        # a loop; the 4 genuine reasoning-A rejections in the local history were
+        # degenerate character runs ("0000…", "∃∃∃…") that repeat many times.
+        self._rep_a_reasoning_min = 2
         self._tool_call_acc: Dict[int, Dict[str, Any]] = {}  # Native tool calls, keyed by index
 
         # Model management state: instance_id captured from last load_model() call
@@ -231,7 +248,9 @@ class LMStudioClient:
     def _check_repetition(self, phase: str = "reasoning") -> bool:
         """
         Detects model looping by checking for repeated long substrings in one
-        phase buffer ("reasoning" or "content"). Uses complementary strategies:
+        phase buffer ("reasoning", "content", or "tool"). "tool" uses the
+        content thresholds and, like content, allows Strategy D. Uses
+        complementary strategies:
 
         Strategy A (tail-in-body): whitespace-normalized tail 200 chars appears earlier.
         Strategy B (adjacent similarity, reasoning phase only): last 200 chars are
@@ -265,9 +284,15 @@ class LMStudioClient:
 
         strategy = None
 
-        # Strategy A: whitespace-normalized 200-char tail appears in body
-        if newline_ok and tail and tail in body:
-            strategy = "A"
+        # Strategy A: whitespace-normalized 200-char tail appears in body.
+        # Reasoning legitimately restates a formula, plan, or worked example
+        # once, so it needs a third occurrence; content keeps two. Of the 50
+        # reasoning-A rejections in the local history, 46 were single
+        # restatements and the 4 real ones were degenerate character runs.
+        if newline_ok and tail:
+            needed = self._rep_a_reasoning_min if phase == "reasoning" else 1
+            if body.count(tail) >= needed:
+                strategy = "A"
 
         # Strategy B: adjacent block similarity — reasoning phase only
         if strategy is None and phase == "reasoning" and len(norm) >= self._rep_check_len * 2:
@@ -284,16 +309,17 @@ class LMStudioClient:
                 strategy = "C"
 
         # Strategy D: exact 8-word shingle appearing 5+ times.
-        # Disabled in the reasoning phase: the 2026-11-24 retrospective
-        # (docs/analysis/anti-loop-retrospective.md) read every rejection in
-        # runs 124/125 and found model-2 reasoning traces are cut off right
-        # where they start emitting the answer — the "repeating" phrases are
-        # enumeration steps while state advances. Reasoning is structurally
-        # repetitive while content is not (model 1: 96/96 genuine). Strategy
-        # A still covers genuine reasoning loops; D and B-style checks stay
-        # active in the content phase.
-        if strategy is None and phase != "reasoning" and \
-                self._shingle_repeat(norm.split()) and newline_ok:
+        # Disabled in the reasoning phase by default: the 2026-11-24
+        # retrospective (docs/analysis/anti-loop-retrospective.md) read every
+        # rejection in runs 124/125 and found model-2 reasoning traces are cut
+        # off right where they start emitting the answer — the "repeating"
+        # phrases are enumeration steps while state advances. Reasoning is
+        # structurally repetitive while content is not (model 1: 96/96
+        # genuine). Strategy A still covers genuine reasoning loops; D and
+        # B-style checks stay active in the content phase.
+        # _rep_shingle_reasoning lets tests replay the pre-fix behaviour.
+        if strategy is None and (phase != "reasoning" or self._rep_shingle_reasoning) \
+                and self._shingle_repeat(norm.split()) and newline_ok:
             strategy = "D"
 
         # Strategy P: ≥3 consecutive near-identical 300–800 char blocks at the tail
@@ -439,9 +465,9 @@ class LMStudioClient:
 
     def _reset_rep_state(self) -> None:
         """Clear repetition-detection state for a new generation call."""
-        self._rep_buffers = {"reasoning": "", "content": ""}
-        self._rep_consecutive = {"reasoning": 0, "content": 0}
-        self._rep_chunk_counts = {"reasoning": 0, "content": 0}
+        self._rep_buffers = {"reasoning": "", "content": "", "tool": ""}
+        self._rep_consecutive = {"reasoning": 0, "content": 0, "tool": 0}
+        self._rep_chars_since_check = {"reasoning": 0, "content": 0, "tool": 0}
         self._rep_content_seen = 0
         self._repetition_detected = False
         self._rep_trigger = None
@@ -539,6 +565,12 @@ class LMStudioClient:
                     slot["function"]["name"] += fn["name"]
                 if fn.get("arguments"):
                     slot["function"]["arguments"] += fn["arguments"]
+                # Tool-call argument streams can loop too (repeated JSON
+                # objects/keys). Own buffer so they can't contaminate the
+                # answer-phase check.
+                fn_text = (fn.get("name") or "") + (fn.get("arguments") or "")
+                if fn_text:
+                    self._ingest_rep_text(fn_text, "tool")
         rc = delta.get("reasoning_content")
         if rc is not None:
             if rc != "":
@@ -554,33 +586,48 @@ class LMStudioClient:
         return got_content, self._repetition_detected
 
     def _ingest_rep_text(self, text: str, phase: str) -> None:
-        """Feed streamed text through repetition detection (rate-limited).
+        """Feed streamed text through repetition detection in fixed slices.
 
-        Reasoning and content are tracked in separate buffers with their own
-        consecutive-event cooldowns. Content-phase checks are suppressed during
-        a short grace window after the answer starts (models legitimately
-        re-state the question there).
+        Detection must not depend on the provider's SSE chunk size: one
+        5,000-char delta and 5,000 one-char deltas have to produce the same
+        checks. Slicing to ``_rep_check_chars`` also keeps the confirmation
+        counter meaningful for coarse-chunk servers, where a 200-char delta
+        used to yield a single check and could never reach the 4-check
+        content threshold.
+
+        Reasoning, content, and tool-call text are tracked in separate buffers
+        with their own consecutive-event cooldowns. Content-phase checks are
+        suppressed during a short grace window after the answer starts (models
+        legitimately re-state the question there).
         """
-        if self._rep_disabled:
+        if self._rep_disabled or not text:
             return
-        buf = self._rep_buffers[phase] + text
-        if len(buf) > self._rep_max_len:
-            buf = buf[-self._rep_max_len:]
-        self._rep_buffers[phase] = buf
-        if phase == "content":
-            self._rep_content_seen += len(text)
-        self._rep_chunk_counts[phase] += 1
-        if self._rep_chunk_counts[phase] % self._rep_check_interval != 0:
-            return
-        if phase == "content" and self._rep_content_seen < self._rep_grace_content:
-            return
-        if self._check_repetition(phase):
-            trigger = self._rep_trigger or {}
-            logger.warning(
-                "Repetition detected in %s phase (strategy %s, %d consecutive) — model may be looping.",
-                trigger.get("phase", phase), trigger.get("strategy", "?"), trigger.get("consecutive", 0),
-            )
-            self._repetition_detected = True
+        step = self._rep_check_chars
+        pending = text
+        while pending:
+            room = max(1, step - self._rep_chars_since_check[phase])
+            piece = pending[:room]
+            pending = pending[room:]
+            buf = self._rep_buffers[phase] + piece
+            if len(buf) > self._rep_max_len:
+                buf = buf[-self._rep_max_len:]
+            self._rep_buffers[phase] = buf
+            self._rep_chars_since_check[phase] += len(piece)
+            if phase == "content":
+                self._rep_content_seen += len(piece)
+            if self._rep_chars_since_check[phase] < step:
+                continue
+            self._rep_chars_since_check[phase] = 0
+            if phase == "content" and self._rep_content_seen < self._rep_grace_content:
+                continue
+            if self._check_repetition(phase):
+                trigger = self._rep_trigger or {}
+                logger.warning(
+                    "Repetition detected in %s phase (strategy %s, %d consecutive) — model may be looping.",
+                    trigger.get("phase", phase), trigger.get("strategy", "?"), trigger.get("consecutive", 0),
+                )
+                self._repetition_detected = True
+                return
 
     async def _stream_chat(
         self, url: str, payload: Dict[str, Any], prompt_tokens_est: int, model_name: str,

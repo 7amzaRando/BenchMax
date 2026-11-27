@@ -276,6 +276,12 @@ class AiderPolyglotBenchmark(BaseBenchmark):
             model_name=model_name,
         )
 
+        # If the retry attempt is the one that looped, the stored response must
+        # be the retry's text — otherwise the saved row shows attempt 1 while
+        # the repetition flag came from attempt 2 (diff/debug views lie).
+        if getattr(self.client, "_repetition_detected", False):
+            raw_response = gen2["raw_response"]
+
         # Same answer-only extraction as attempt 1 (never the reasoning stream).
         answer2, _no_answer2 = answer_text(gen2)
         edited_code2 = self._extract_edited_code(answer2)

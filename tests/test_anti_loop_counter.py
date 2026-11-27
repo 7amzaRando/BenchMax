@@ -95,6 +95,28 @@ class TestAntiLoopAggregate:
         assert out["tokens_saved"] > 0
         assert out["time_saved_s"] > 0
 
+    def test_time_saved_prices_tokens_at_normal_throughput(self):
+        """Aborted streams are short; their TPS must not price the saving."""
+        rid = _make_run(status="COMPLETED", params={"max_completion_tokens": 1000})
+        _add_result(rid, "t/normal", True, tps=4.0, response_tokens=50)
+        for task_id, err, think, resp, _tps in REPS:
+            _add_result(rid, task_id, False, error_message=err,
+                        thinking_tokens=think, response_tokens=resp, tps=100.0)
+        out = _agg(rid)
+        assert out["time_saved_s"] == round(out["tokens_saved"] / 4.0, 1)
+
+    def test_latest_repetition_row_wins_for_same_task(self):
+        """An in-place retry that loops again replaces the earlier attempt."""
+        rid = _make_run(status="COMPLETED", params={"max_completion_tokens": 1000})
+        err = "Repetition detected — model output is looping (sample skipped)"
+        _add_result(rid, "t/rep", False, error_message=err,
+                    thinking_tokens=0, response_tokens=900, tps=2.0)
+        _add_result(rid, "t/rep", False, error_message=err,
+                    thinking_tokens=0, response_tokens=400, tps=2.0)
+        out = _agg(rid)
+        assert out["rejected"] == 1
+        assert out["tokens_saved"] == 600   # priced from the later row (1000-400)
+
     def test_run_without_rejections_is_zero(self):
         rid = _make_run(status="COMPLETED")
         _add_result(rid, "t/wrong", False)
