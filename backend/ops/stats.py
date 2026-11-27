@@ -849,9 +849,14 @@ def compute_anti_loop_aggregate(run_id: int, db, run=None) -> dict:
     """Compute the anti-loop aggregate for a run from its Result rows.
 
     ``rejected`` = number of distinct task_ids whose failed row has an
-    ``error_message`` containing "Repetition". ``tokens_saved`` = sum of
-    ``max(0, max_tokens - generated_tokens)`` over those rows. ``time_saved_s``
-    = ``tokens_saved / observed TPS`` (run average), or 0 when TPS is 0.
+    ``error_message`` containing "Repetition". ``tokens_saved`` is an upper
+    bound: ``sum(max(0, max_tokens - generated_tokens))`` assumes each aborted
+    sample would otherwise have run to the run's token cap. ``time_saved_s``
+    prices that bound at the run's *normal* throughput (rows that were not
+    aborted) — aborted streams are short and their TPS is not representative.
+
+    When a task has several repetition rows (an in-place retry that looped
+    again), the most recent row wins so the figure is deterministic.
     """
     if run is None:
         try:
@@ -876,26 +881,30 @@ def compute_anti_loop_aggregate(run_id: int, db, run=None) -> dict:
         rows = db.query(
             Result.task_id, Result.error_message, Result.thinking_tokens,
             Result.response_tokens, Result.tps,
-        ).filter(Result.run_id == run_id).all()
+        ).filter(Result.run_id == run_id).order_by(Result.id.asc()).all()
     except Exception:
         logger.debug("compute_anti_loop_aggregate rows failed for run %s", run_id, exc_info=True)
         rows = []
-    seen = set()
-    rejected = 0
-    tokens_saved = 0
-    tps_vals = []
+    latest_repetition = {}   # task_id -> generated tokens (latest row wins)
+    normal_tps = []
+    all_tps = []
     for task_id, err, think, resp, tps in rows:
-        if tps and float(tps) > 0:
-            tps_vals.append(float(tps))
-        if not err or "Repetition" not in str(err):
-            continue
-        if not task_id or task_id in seen:
-            continue
-        seen.add(task_id)
-        rejected += 1
+        tps_val = float(tps) if tps and float(tps) > 0 else 0.0
+        if tps_val:
+            all_tps.append(tps_val)
         generated = int(think or 0) + int(resp or 0)
-        saved = max(0, int(max_tokens) - generated)
-        tokens_saved += saved
+        if err and "Repetition" in str(err) and task_id:
+            latest_repetition[task_id] = generated
+        elif tps_val:
+            normal_tps.append(tps_val)
+    rejected = len(latest_repetition)
+    tokens_saved = sum(
+        max(0, int(max_tokens) - generated)
+        for generated in latest_repetition.values()
+    )
+    # Normal rows price the saved tokens; fall back to all rows when a run has
+    # no successful sample with a recorded TPS.
+    tps_vals = normal_tps or all_tps
     avg_tps = (sum(tps_vals) / len(tps_vals)) if tps_vals else 0.0
     time_saved_s = (tokens_saved / avg_tps) if avg_tps > 0 else 0.0
     return {

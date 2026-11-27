@@ -168,7 +168,7 @@ class TestRepetition:
 
     def test_content_grace_window_suppresses_check(self):
         c = LMStudioClient(base_url="http://127.0.0.1:1234/v1")
-        c._rep_check_interval = 1
+        c._rep_check_chars = 1
         c._rep_grace_content = 10000  # grace never elapses during this test
         frag = "LOOP-FRAGMENT-" * 14
         frag = frag[:200]
@@ -193,6 +193,50 @@ class TestRepetition:
         assert c._rep_consecutive["content"] >= 4
         assert c._rep_buffers["reasoning"] == ""
         assert c._rep_consecutive["reasoning"] == 0
+
+
+class TestRepetitionCadence:
+    def test_check_cadence_is_character_based(self):
+        """The same stream must be checked as often in coarse chunks as in
+        fine ones — a chunk-based cadence made detection depend on the server."""
+        loop = "The quick brown fox jumps over the lazy dog. " * 40
+
+        def chars_until_abort(size):
+            c = LMStudioClient(base_url="http://127.0.0.1:1234/v1")
+            c._rep_grace_content = 0
+            fed = 0
+            for i in range(0, len(loop), size):
+                chunk = loop[i:i + size]
+                _got, aborted = c._accumulate_delta_text({"content": chunk}, [], [])
+                fed += len(chunk)
+                if aborted:
+                    return fed
+            return None
+
+        fine, coarse = chars_until_abort(1), chars_until_abort(200)
+        assert fine is not None and coarse is not None
+        # Under the old chunk-based cadence the 200-char-chunk stream was only
+        # checked every 3,000 chars and aborted near the end of the text.
+        assert coarse - fine <= 600, (fine, coarse)
+
+
+class TestToolCallRepetition:
+    def test_looping_tool_arguments_detected(self):
+        """Streamed tool-call arguments go through the detector in their own
+        buffer, so a repeating tool call is caught and cannot contaminate the
+        answer-phase check."""
+        c = LMStudioClient(base_url="http://127.0.0.1:1234/v1")
+        c._rep_check_chars = 1
+        chunk = '{"city": "Paris", "date": "2026-11-26", "passengers": 2}, '
+        delta = {"tool_calls": [{"index": 0, "function": {"arguments": chunk}}]}
+        aborted = False
+        for _ in range(15):
+            _got, aborted = c._accumulate_delta_text(delta, [], [])
+            if aborted:
+                break
+        assert aborted
+        assert c._rep_trigger["phase"] == "tool"
+        assert c._rep_buffers["content"] == ""
 
 
 class TestReasoningParsing:
@@ -452,7 +496,7 @@ class TestGenerateCompletion:
         lines = [_content_chunk(frag) for _ in range(8)] + ["data: [DONE]"]
         c, _ = self._client(lines)
         c._rep_disabled = True
-        c._rep_check_interval = 1
+        c._rep_check_chars = 1
         out = _run(c.generate_completion("q", model_name="m"))
         assert c._repetition_detected is False
         assert out["answer_content"] == frag * 8
@@ -461,7 +505,7 @@ class TestGenerateCompletion:
         frag = "W" * 200
         lines = [_content_chunk(frag) for _ in range(10)] + ["data: [DONE]"]
         c, _fake = self._client(lines)
-        c._rep_check_interval = 1
+        c._rep_check_chars = 1
         _run(c.generate_completion("q", model_name="m"))
         assert c._repetition_detected is True
 

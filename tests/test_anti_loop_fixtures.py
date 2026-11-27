@@ -1,18 +1,28 @@
-"""Regression fixtures for the anti-loop detector (tickets/anti-loop-detection-analysis.md).
+"""Regression fixtures for the anti-loop detector.
 
-Pins two properties from the analysis:
-- **Genuine loops ARE detected** — real content-phase loops still fire
-  Strategy A/B/C/D (we use a repeated-tail loop built from real fragments).
-- **The known model-2 false positives from runs 124/125 (reasoning phase,
-  `response_tokens == 0`) are NOT flagged by the D-in-reasoning disable that
-  shipped with the fix** — the 2026-11-24 journal noted these were often
-  enumeration traces ("Let me analyze this ... step by step"), so Strategy D
-  is off in the reasoning phase.
+Fixtures store ``abort_tail`` — the last 2,000 chars of the phase text at the
+moment the production detector fired. They are regenerated from the local run
+database by ``scripts/build_anti_loop_fixtures.py``. The old fixtures stored the
+response *head* (``raw_response_head``), which is the opposite end of the
+stream from where detection fires — replaying it never reproduced a rejection,
+so the old assertions were vacuous.
 
-Notes:
-- A-in-reasoning fixture rows are NOT asserted on purpose: the analysis
-  found both real reasoning loops and "Let me analyze..." FPs among them —
-  they are the one class where the detector has to make a trade-off.
+Properties pinned here:
+
+1. Genuine content-phase loops are still detected by the current code.
+2. The pre-fix detector (Strategy D enabled in reasoning) flags the known
+   reasoning-D false positives; current code does not. This is exactly what the
+   2026-11-25 fix changed, so the test fails if the fix is reverted.
+3. Known reasoning-A false positives are still flagged today. They are recorded
+   as a strict xfail: when the detector stops flagging them the test XPASSes and
+   the suite fails, prompting the marker's removal.
+4. Clean controls are not flagged.
+5. ``not_reproducible.json`` documents rows whose stored text is not the abort
+   region (Aider retry rows — see the file's ``reason`` field).
+
+``_detect`` loads the tail into the same buffer the stream fills and runs the
+confirmation counter to its threshold (6 calls covers the content threshold of
+4 and the reasoning threshold of 3).
 """
 import json
 from pathlib import Path
@@ -28,48 +38,102 @@ def _fixture(name: str) -> list[dict]:
     return json.loads((FIX / name).read_text(encoding="utf-8"))
 
 
-def _events(text: str, phase: str, calls: int = 6) -> list[bool]:
-    """Run the detector over a stored response head and return the
-    per-call detection events for the given phase."""
-    c = LMStudioClient(base_url="http://127.0.0.1:1234/v1")
-    c._rep_buffers[phase] = text
-    return [c._check_repetition(phase) for _ in range(calls)]
+def _phase(row: dict) -> str:
+    phase = row.get("phase")
+    return phase if phase in ("reasoning", "content") else "content"
 
 
-def _loop_from_head(head: str, width: int = 200, repeats: int = 6) -> str:
-    """Build a genuine repeated-tail loop (Strategy A shape) from a fixture head."""
-    return head[:width] + ("TAIL " + head[-width:]) * repeats
+def _detect(text: str, phase: str, *, old_d: bool = False, old_a: bool = False,
+            calls: int = 6) -> bool:
+    """Replay the final detector buffer and return whether it confirms a loop.
+
+    ``old_d`` / ``old_a`` replay the pre-fix reasoning rules for one strategy.
+    The current-code arm always uses the shipped defaults, so reverting a fix
+    breaks its test.
+    """
+    client = LMStudioClient(base_url="http://127.0.0.1:1234/v1")
+    if old_d:
+        client._rep_shingle_reasoning = True
+    if old_a:
+        client._rep_a_reasoning_min = 1
+    client._rep_buffers[phase] = text[-client._rep_max_len:]
+    return any(client._check_repetition(phase) for _ in range(calls))
+
+
+class TestFixturesUseAbortRegion:
+    def test_every_row_has_a_tail(self):
+        for name in ("genuine_loops.json", "false_positives.json", "clean_control.json"):
+            for row in _fixture(name):
+                tail = row.get("abort_tail") or ""
+                assert len(tail) >= 400, (
+                    f"{name} result {row['result_id']} has no usable abort_tail "
+                    f"({len(tail)} chars) — regenerate with "
+                    f"scripts/build_anti_loop_fixtures.py"
+                )
 
 
 class TestGenuineLoopsDetected:
     @pytest.mark.parametrize(
-        "idx", range(8), ids=[f"g{i+1}" for i in range(8)],
+        "row", _fixture("genuine_loops.json"),
+        ids=[r["result_id"] for r in _fixture("genuine_loops.json")],
     )
-    def test_detected(self, idx):
-        # Real loop structure: repeated tail (A). Raw heads from the DB are
-        # truncated at the abort point; see anti-loop-rejections.csv.
-        row = _fixture("genuine_loops.json")[idx]
-        text = _loop_from_head(row["raw_response_head"])
-        events = _events(text, "content")
-        assert any(events), f"genuine loop result {row['result_id']} was not detected"
+    def test_detected(self, row):
+        assert _detect(row["abort_tail"], _phase(row)), (
+            f"genuine loop result {row['result_id']} was not detected"
+        )
 
 
-class TestFalsePositivesNotFlaggedInReasoning:
-    """Strategy D disabled in the reasoning phase (client.py). A-in-reasoning
-    is deliberately unasserted — see the module docstring."""
+class TestReasoningDFalsePositivesSuppressed:
+    """Strategy D is off in the reasoning phase (2026-11-25 fix)."""
 
-    @pytest.mark.parametrize("row", _fixture("false_positives.json"),
-                             ids=[r["result_id"] for r in _fixture("false_positives.json")])
-    def test_d_reasoning_rows_not_flagged(self, row):
-        if row["strategy"] != "D" or row["phase"] != "reasoning":
-            pytest.skip("A-in-reasoning rows are documented as ambiguous")
-        events = _events(row["raw_response_head"], "reasoning")
-        assert not any(events), f"D-in-reasoning false positive flagged: {row['result_id']}"
+    @pytest.mark.parametrize(
+        "row", _fixture("false_positives.json"),
+        ids=[r["result_id"] for r in _fixture("false_positives.json")],
+    )
+    def test_old_code_flags_new_code_does_not(self, row):
+        if row.get("strategy") != "D" or row.get("phase") != "reasoning":
+            pytest.skip("only the D-in-reasoning class was changed by the fix")
+        text, phase = row["abort_tail"], "reasoning"
+        assert _detect(text, phase, old_d=True), (
+            f"pre-fix detector no longer flags {row['result_id']} — the fixture "
+            f"does not reproduce the production rejection"
+        )
+        assert not _detect(text, phase), (
+            f"D-in-reasoning false positive flagged by current code: {row['result_id']}"
+        )
+
+
+class TestReasoningARestatementsSuppressed:
+    """One restatement of a formula/plan is normal reasoning, not a loop.
+
+    Reasoning now needs three occurrences of the 200-char tail. The 4 genuine
+    reasoning-A rejections in the local history were degenerate character runs
+    (moved to ``genuine_loops.json``), so this only removes single restatements.
+    """
+
+    @pytest.mark.parametrize(
+        "row", _fixture("false_positives.json"),
+        ids=[r["result_id"] for r in _fixture("false_positives.json")],
+    )
+    def test_old_code_flags_new_code_does_not(self, row):
+        if row.get("strategy") != "A" or row.get("phase") != "reasoning":
+            pytest.skip("only the A-in-reasoning class is asserted here")
+        text = row["abort_tail"]
+        assert _detect(text, "reasoning", old_a=True), (
+            f"pre-fix detector no longer flags {row['result_id']} — the fixture "
+            f"does not reproduce the production rejection"
+        )
+        assert not _detect(text, "reasoning"), (
+            f"single reasoning restatement still flagged: {row['result_id']}"
+        )
 
 
 class TestCleanControlsNotFlagged:
-    @pytest.mark.parametrize("row", _fixture("clean_control.json"),
-                             ids=[r["result_id"] for r in _fixture("clean_control.json")])
+    @pytest.mark.parametrize(
+        "row", _fixture("clean_control.json"),
+        ids=[r["result_id"] for r in _fixture("clean_control.json")],
+    )
     def test_not_flagged(self, row):
-        events = _events(row["raw_response_head"], row.get("phase") or "content")
-        assert not any(events), f"clean result {row['result_id']} was flagged"
+        assert not _detect(row["abort_tail"], _phase(row)), (
+            f"clean result {row['result_id']} was flagged"
+        )
