@@ -193,6 +193,7 @@ def _scan_datasets() -> pd.DataFrame:
             "Samples": sample_count if found else "—",
             "Category": meta.get("category", "—"),
             "Docker": "🐳" if meta.get("docker") else ("◐" if meta.get("docker_partial") else ""),
+            "Vision": "👁" if meta.get("vision") else "",
             "Short": meta.get("short", ""),
         })
     result = pd.DataFrame(rows)

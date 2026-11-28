@@ -123,6 +123,7 @@ export interface DatasetEntry {
   Samples: string;
   Category?: string;
   Docker?: string;
+  Vision?: string;
   Short?: string;
   'Full Dataset'?: string;
   Status?: string;
@@ -705,6 +706,7 @@ export interface BenchmarkOption {
   docker?: boolean
   docker_partial?: boolean
   runtime_generated?: boolean
+  vision?: boolean
 }
 
 let _benchmarksCache: { data: { benchmarks: BenchmarkOption[] }; ts: number } | null = null

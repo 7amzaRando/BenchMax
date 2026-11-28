@@ -1,17 +1,22 @@
-import { render, screen, waitFor } from '@testing-library/react'
+import { render, screen } from '@testing-library/react'
 import { describe, it, expect, vi, beforeEach } from 'vitest'
-import { RunTelemetryCharts } from '@/components/RunTelemetryCharts'
+import { RunTelemetryCharts, formatElapsed } from '@/components/RunTelemetryCharts'
 import { getRunTelemetry } from '@/lib/api'
+
+const { xAxisProps, tooltipProps } = vi.hoisted(() => ({
+  xAxisProps: [] as any[],
+  tooltipProps: [] as any[],
+}))
 
 // Recharts needs measured layout (ResizeObserver + SVG) that jsdom cannot
 // provide — stub the chart primitives and capture the mapped data payload.
 vi.mock('recharts', () => ({
   LineChart: ({ data, children }: any) => <div data-testid="linechart">{JSON.stringify(data)}{children}</div>,
   Line: () => null,
-  XAxis: () => null,
+  XAxis: (props: any) => { xAxisProps.push(props); return null },
   YAxis: () => null,
   CartesianGrid: () => null,
-  Tooltip: () => null,
+  Tooltip: (props: any) => { tooltipProps.push(props); return null },
   ResponsiveContainer: ({ children }: any) => <div>{children}</div>,
   ReferenceLine: () => null,
 }))
@@ -46,7 +51,11 @@ const populated = {
 } as any
 
 describe('RunTelemetryCharts', () => {
-  beforeEach(() => { vi.clearAllMocks() })
+  beforeEach(() => {
+    vi.clearAllMocks()
+    xAxisProps.length = 0
+    tooltipProps.length = 0
+  })
 
   it('shows the empty state for runs with no telemetry', async () => {
     ;(getRunTelemetry as any).mockResolvedValue({
@@ -72,5 +81,66 @@ describe('RunTelemetryCharts', () => {
     ;(getRunTelemetry as any).mockRejectedValue(new Error('nope'))
     render(<RunTelemetryCharts runId={9} />)
     expect(await screen.findByText('Hardware telemetry unavailable for this run.')).toBeInTheDocument()
+  })
+
+  it('titles the middle chart GPU load and keeps the temperature chip', async () => {
+    ;(getRunTelemetry as any).mockResolvedValue(populated)
+    render(<RunTelemetryCharts runId={7} />)
+    expect(await screen.findByText('GPU load')).toBeInTheDocument()
+    expect(screen.getByRole('img', { name: 'GPU load over the run' })).toBeInTheDocument()
+    expect(screen.queryByText('GPU load / temperature')).not.toBeInTheDocument()
+    expect(screen.getByText('Peak GPU')).toBeInTheDocument()
+  })
+
+  it('uses the elapsed formatter for every chart axis, tooltip and the summary', async () => {
+    ;(getRunTelemetry as any).mockResolvedValue(populated)
+    render(<RunTelemetryCharts runId={7} />)
+    await screen.findAllByTestId('linechart')
+    expect(xAxisProps).toHaveLength(3)
+    expect(tooltipProps).toHaveLength(3)
+    xAxisProps.forEach(props => {
+      expect(props.dataKey).toBe('t')
+      expect(props.tickFormatter).toBe(formatElapsed)
+      expect(props.tickFormatter(1560)).toBe('26.0m')
+    })
+    tooltipProps.forEach(props => {
+      expect(props.labelFormatter).toBe(formatElapsed)
+      expect(props.labelFormatter(1560)).toBe('26.0m')
+    })
+    expect(screen.getByText(/312 samples over 26\.0m/)).toBeInTheDocument()
+  })
+})
+
+describe('formatElapsed', () => {
+  it('shows seconds below one minute', () => {
+    expect(formatElapsed(0)).toBe('0s')
+    expect(formatElapsed(42)).toBe('42s')
+    expect(formatElapsed(59.9)).toBe('59s')
+  })
+
+  it('shows minutes below one hour', () => {
+    expect(formatElapsed(60)).toBe('1.0m')
+    expect(formatElapsed(330)).toBe('5.5m')
+    expect(formatElapsed(3599)).toBe('60.0m')
+  })
+
+  it('shows hours below one day', () => {
+    expect(formatElapsed(3600)).toBe('1.0h')
+    expect(formatElapsed(8280)).toBe('2.3h')
+    expect(formatElapsed(86399)).toBe('24.0h')
+  })
+
+  it('shows days at and above one day', () => {
+    expect(formatElapsed(86400)).toBe('1.0d')
+    expect(formatElapsed(104400)).toBe('1.2d')
+  })
+
+  it('handles invalid input safely', () => {
+    expect(formatElapsed(NaN)).toBe('—')
+    expect(formatElapsed(Infinity)).toBe('—')
+    expect(formatElapsed(-Infinity)).toBe('—')
+    expect(formatElapsed(-5)).toBe('—')
+    expect(formatElapsed(null as any)).toBe('—')
+    expect(formatElapsed(undefined as any)).toBe('—')
   })
 })

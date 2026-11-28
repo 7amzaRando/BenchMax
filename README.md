@@ -114,7 +114,7 @@ Full list with sample counts, scoring methods, and license notes: **[docs/BENCHM
 | Tab | What it does |
 |---|---|
 | **Connection** | Provider presets, endpoint config, model list, Docker status, dataset installer |
-| **Run Benchmark** | Single, batch, or multi-model runs with live progress, ETA, accuracy, TPS, TTFT, and token stats |
+| **Run Benchmark** | One composer: pick models and benchmarks; one model × one benchmark runs directly, more benchmarks become a batch, more models become a load → run → unload queue. Live progress, ETA, accuracy, TPS, TTFT, token stats |
 | **Hardware** | Real-time CPU / RAM / GPU / VRAM gauges, pausable |
 | **History & Results** | Run list + detail pane, answer diffs, per-run telemetry, charts, exports, retries |
 | **Leaderboard** | Local rankings plus optional online sync |

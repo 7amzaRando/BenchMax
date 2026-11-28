@@ -12,6 +12,21 @@ function sanitizeStatusMd(s: string): string {
   return s.replace(/\*/g, '').replace(/\s+/g, ' ').trim()
 }
 
+const ACTIVE_RUN_STATUSES = /^(RUNNING|PAUSED|PENDING|QUEUED)$/
+const TERMINAL_RUN_STATUSES = /^(COMPLETED|FAILED|HALTED)$/
+
+/**
+ * Prefer poll's structured `run_progress.status`. Older payloads only carried
+ * the human-readable `status_md` ("HumanEval — RUNNING (3/10)"), so fall back
+ * to a word match there rather than parsing counts out of the text.
+ */
+function runProgressStatus(rp: PollResponse['run_progress'] | undefined): string {
+  if (!rp) return ''
+  if (typeof rp.status === 'string' && rp.status) return rp.status.toUpperCase()
+  const m = /(RUNNING|PAUSED|PENDING|QUEUED|COMPLETED|FAILED|HALTED)/.exec(rp.status_md || '')
+  return m ? m[1] : ''
+}
+
 /**
  * Fire an in-app toast (always) plus a desktop Notification (when permission
  * was granted). Safe to call in any environment — individual channels degrade
@@ -72,45 +87,65 @@ export function useRunPolling() {
           gpu: data.telemetry.gpu_available ? (data.telemetry.gpu_load || 0) : 0,
         }] })
       }
-      if (data.active_run_override != null && typeof data.active_run_override === 'number') {
-        dispatch({ type: 'SET_ACTIVE_RUN_ID', payload: data.active_run_override })
+      const trackedRunId = activeRunIdRef.current
+      const trackedBatchId = activeBatchIdRef.current
+      const ext = data.active_runs ?? []
+      const rp = data.run_progress
+      const rpStatus = runProgressStatus(rp)
+      const isTerminal = TERMINAL_RUN_STATUSES.test(rpStatus)
+      const overrideId = typeof data.active_run_override === 'number' ? data.active_run_override : null
+      // `active_run_override` means run_progress describes a *different* run
+      // (batch hand-off). Treating that run's terminal status as ours would
+      // clear an id the user explicitly selected from History.
+      const progressIsOurs = overrideId == null || overrideId === trackedRunId
+      // Queued/PENDING resumes are invisible in active_runs (backend lists only
+      // RUNNING/PAUSED) — the poll payload's resume_queue is the only snapshot.
+      const queuedIds = new Set((data.resume_queue ?? []).map(q => q.run_id))
+      const trackedActive = trackedRunId != null && ext.some(
+        r => r.run_id === trackedRunId && /^(RUNNING|PAUSED)$/.test(r.status))
+      const trackedPending = trackedRunId != null && (
+        queuedIds.has(trackedRunId)
+        || trackedActive
+        || (progressIsOurs && /^(PENDING|QUEUED)$/.test(rpStatus))
+      )
+
+      // Server-side batch hand-off: switch only to a still-active run, and
+      // never away from one the user selected that is still PENDING/queued.
+      if (overrideId != null && overrideId !== trackedRunId && !trackedPending && !isTerminal) {
+        dispatch({ type: 'SET_ACTIVE_RUN_ID', payload: overrideId })
       }
-      // Adopt externally-started runs (CLI/MCP/other browsers): when this
-      // client is idle but the server reports RUNNING/PAUSED runs, track the
-      // newest one so the Run tab shows live progress. Only adopts from idle
-      // to avoid stealing a run the user just started (last-writer-wins guard
-      // lives in the refs, updated every render).
-      const idleRun = activeRunIdRef.current
-      const idleBatch = activeBatchIdRef.current
-      const ext = (data as PollResponse).active_runs
-      if (!idleRun && !idleBatch && ext && ext.length > 0) {
-        const pick = ext.find(r => r.status === 'RUNNING') || ext[0]
+      // Adopt externally-started runs (CLI/MCP/other browsers) only while this
+      // client is idle: an explicit id (Run-tab start / History resume) must
+      // never be stolen by the first RUNNING entry in active_runs.
+      if (!trackedRunId && !trackedBatchId && ext.length > 0) {
+        const pick = ext.find(r => queuedIds.has(r.run_id))
+          || ext.find(r => r.status === 'RUNNING')
+          || ext[0]
         if (pick && typeof pick.run_id === 'number') {
           dispatch({ type: 'SET_ACTIVE_RUN_ID', payload: pick.run_id })
           if (pick.batch_id) dispatch({ type: 'SET_ACTIVE_BATCH_ID', payload: pick.batch_id })
         }
       }
-      const rp = data.run_progress
       const bp = data.batch_progress
-      const activeByProgress = !!rp?.status_md && /RUNNING|PAUSED/.test(rp.status_md)
+      const activeByProgress = !!rp?.status_md && ACTIVE_RUN_STATUSES.test(rpStatus)
       const activeByBatch = !!bp?.batch_id && (bp.total ?? 0) > 0 && (bp.completed ?? 0) < (bp.total ?? 0)
-      const activeByRuns = Array.isArray((data as PollResponse).active_runs) && (data as PollResponse).active_runs!.length > 0
-      if (!activeByProgress && !activeByBatch && !activeByRuns) {
+      const activeByRuns = ext.length > 0
+      if (!activeByProgress && !activeByBatch && !activeByRuns && !trackedPending && progressIsOurs) {
         // Server is idle — drop stale ids so the sidebar RUN pill and the quick
         // status strip don't linger after a run/batch finishes (poll returns an
-        // empty status_md for finished runs, so the COMPLETED regex alone never fires).
+        // empty status_md for finished runs, so the COMPLETED check alone never fires).
+        // A queued/PENDING resume is not stale: keep it targeted while it waits.
         dispatch({ type: 'SET_ACTIVE_RUN_ID', payload: null })
         dispatch({ type: 'SET_ACTIVE_BATCH_ID', payload: null })
       }
-      const curBatchId = activeBatchIdRef.current
-      if (data.run_progress?.status_md && /COMPLETED|FAILED|HALTED/.test(data.run_progress.status_md)) {
-        if (!curBatchId) {
-          dispatch({ type: 'SET_ACTIVE_RUN_ID', payload: null })
-          dispatch({ type: 'INCREMENT_HISTORY_REFRESH' })
-        }
+      // Terminal status belongs to our run only when no override redirected
+      // the payload to a different one; otherwise leave the user's id alone.
+      if (isTerminal && progressIsOurs && !trackedBatchId
+          && (trackedRunId == null || !queuedIds.has(trackedRunId))) {
+        dispatch({ type: 'SET_ACTIVE_RUN_ID', payload: null })
+        dispatch({ type: 'INCREMENT_HISTORY_REFRESH' })
       }
-      if (curBatchId && data.batch_progress) {
-        const bp = data.batch_progress
+      if (trackedBatchId && bp) {
         if (bp.completed != null && bp.total != null && bp.total > 0 && bp.completed >= bp.total) {
           dispatch({ type: 'SET_ACTIVE_RUN_ID', payload: null })
           dispatch({ type: 'SET_ACTIVE_BATCH_ID', payload: null })
@@ -118,48 +153,46 @@ export function useRunPolling() {
         }
       }
       // — Notify exactly once per terminal run / completed batch (guarded by ref Sets) —
-      if (data.run_progress?.status_md) {
-        const m = /COMPLETED|FAILED|HALTED/.exec(data.run_progress.status_md)
-        if (m) {
-          const terminal = m[0].toLowerCase()
-          const rp = data.run_progress
-          const runId = activeRunIdRef.current
-          const body = (sanitizeStatusMd(rp.status_md) || rp.accuracy || 'Run finished').slice(0, 160)
-          const key = runId != null
-            ? `run:${runId}:${terminal}`
-            : `run:${curBatchId ?? 'single'}:${terminal}:${rp.active_task || rp.accuracy || ''}`
-          if (!notifiedRunsRef.current.has(key)) {
-            notifiedRunsRef.current.add(key)
-            if (runId != null) {
-              // Also record the id-less fallback key: the idle-clear above drops
-              // activeRunId, so a repeat of the same terminal poll would otherwise
-              // re-notify under the fallback key.
-              notifiedRunsRef.current.add(`run:${curBatchId ?? 'single'}:${terminal}:${rp.active_task || rp.accuracy || ''}`)
-            }
-            if (notifyOnRunCompleteRef.current) {
-              const label = runId != null ? `Run #${runId}` : 'Run'
-              const title = terminal === 'completed'
-                ? `BenchMax — ${label} finished`
-                : terminal === 'failed'
-                  ? `BenchMax — ${label} failed`
-                  : `BenchMax — ${label} halted`
-              const variant: 'success' | 'error' | 'warning' = terminal === 'completed' ? 'success' : terminal === 'failed' ? 'error' : 'warning'
-              fireRunNotification({ title, body, variant, tag: `benchmax-run-${runId ?? 'unknown'}` }, toastRef.current)
-            }
+      if (isTerminal && rp) {
+        const terminal = rpStatus.toLowerCase()
+        // When the server redirected progress to another run, that run is the
+        // one that finished — not whichever id the user happens to track.
+        const terminalRunId = overrideId ?? trackedRunId
+        const body = (sanitizeStatusMd(rp.status_md) || rp.accuracy || 'Run finished').slice(0, 160)
+        const key = terminalRunId != null
+          ? `run:${terminalRunId}:${terminal}`
+          : `run:${trackedBatchId ?? 'single'}:${terminal}:${rp.active_task || rp.accuracy || ''}`
+        if (!notifiedRunsRef.current.has(key)) {
+          notifiedRunsRef.current.add(key)
+          if (terminalRunId != null) {
+            // Also record the id-less fallback key: the idle-clear above drops
+            // activeRunId, so a repeat of the same terminal poll would otherwise
+            // re-notify under the fallback key.
+            notifiedRunsRef.current.add(`run:${trackedBatchId ?? 'single'}:${terminal}:${rp.active_task || rp.accuracy || ''}`)
+          }
+          if (notifyOnRunCompleteRef.current) {
+            const label = terminalRunId != null ? `Run #${terminalRunId}` : 'Run'
+            const title = terminal === 'completed'
+              ? `BenchMax — ${label} finished`
+              : terminal === 'failed'
+                ? `BenchMax — ${label} failed`
+                : `BenchMax — ${label} halted`
+            const variant: 'success' | 'error' | 'warning' = terminal === 'completed' ? 'success' : terminal === 'failed' ? 'error' : 'warning'
+            fireRunNotification({ title, body, variant, tag: `benchmax-run-${terminalRunId ?? 'unknown'}` }, toastRef.current)
           }
         }
       }
-      if (curBatchId && data.batch_progress) {
+      if (trackedBatchId && data.batch_progress) {
         const bprog = data.batch_progress
         if (bprog.completed != null && bprog.total != null && bprog.total > 0 && bprog.completed >= bprog.total) {
-          if (!notifiedBatchesRef.current.has(curBatchId)) {
-            notifiedBatchesRef.current.add(curBatchId)
+          if (!notifiedBatchesRef.current.has(trackedBatchId)) {
+            notifiedBatchesRef.current.add(trackedBatchId)
             if (notifyOnRunCompleteRef.current) {
               fireRunNotification({
                 title: 'BenchMax — Batch finished',
                 body: `${bprog.completed}/${bprog.total} benchmarks`,
                 variant: 'success',
-                tag: `benchmax-batch-${curBatchId}`,
+                tag: `benchmax-batch-${trackedBatchId}`,
               }, toastRef.current)
             }
           }

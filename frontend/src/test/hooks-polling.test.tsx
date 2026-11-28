@@ -193,6 +193,51 @@ describe('useRunPolling', () => {
     expect(screen.getByTestId('activeRunId').textContent).toBe('7')
   })
 
+  it('does not replace an explicitly selected run with a different RUNNING run', () => {
+    withProvider(<RunPollingHarness />)
+    fireEvent.click(screen.getByText('set-run-7'))
+    const es = MockEventSource.instances[0]
+    act(() => {
+      es.emit(makePoll({
+        active_runs: [
+          { run_id: 42, model_name: 'm', benchmark_name: 'b', status: 'RUNNING', batch_id: null, current_index: 1, total_samples: 10 },
+        ],
+      }))
+    })
+    expect(screen.getByTestId('activeRunId').textContent).toBe('7')
+  })
+
+  it('keeps a queued selected run when the server reports idle progress', () => {
+    withProvider(<RunPollingHarness />)
+    fireEvent.click(screen.getByText('set-run-7'))
+    const es = MockEventSource.instances[0]
+    act(() => {
+      es.emit(makePoll({
+        active_runs: [],
+        resume_queue: [
+          { run_id: 7, model_name: 'm', benchmark_name: 'b', batch_id: '', position: 1 },
+        ],
+      }))
+    })
+    expect(screen.getByTestId('activeRunId').textContent).toBe('7')
+  })
+
+  it('does not terminal-clear a queued selected run', () => {
+    withProvider(<RunPollingHarness />)
+    fireEvent.click(screen.getByText('set-run-7'))
+    const es = MockEventSource.instances[0]
+    act(() => {
+      es.emit(makePoll({
+        run_progress: { ...makePoll().run_progress, status_md: 'COMPLETED — 10/10' },
+        active_runs: [],
+        resume_queue: [
+          { run_id: 7, model_name: 'm', benchmark_name: 'b', batch_id: '', position: 1 },
+        ],
+      }))
+    })
+    expect(screen.getByTestId('activeRunId').textContent).toBe('7')
+  })
+
   it('clears the active run and bumps historyRefreshKey when the server goes idle after a terminal status', () => {
     withProvider(<RunPollingHarness />)
     fireEvent.click(screen.getByText('set-run-7'))
@@ -205,6 +250,51 @@ describe('useRunPolling', () => {
     })
     expect(screen.getByTestId('activeRunId').textContent).toBe('null')
     expect(Number(screen.getByTestId('refresh').textContent)).toBeGreaterThanOrEqual(1)
+  })
+
+  it('history resume keeps its explicit id over the first RUNNING run while queued', () => {
+    withProvider(<RunPollingHarness />)
+    // Mirrors HistoryResultsTab's SET_ACTIVE_RUN_ID after a successful resume.
+    fireEvent.click(screen.getByText('set-run-7'))
+    const es = MockEventSource.instances[0]
+    const queuedRun = { run_id: 7, model_name: 'm', benchmark_name: 'b', batch_id: '', position: 1 }
+    const pending = { ...makePoll().run_progress, status: 'PENDING', status_md: 'HumanEval — PENDING (0/164)' }
+    act(() => {
+      es.emit(makePoll({
+        active_runs: [
+          { run_id: 42, model_name: 'm', benchmark_name: 'b', status: 'RUNNING', batch_id: null, current_index: 3, total_samples: 10 },
+        ],
+        resume_queue: [queuedRun],
+        run_progress: pending,
+      }))
+    })
+    expect(screen.getByTestId('activeRunId').textContent).toBe('7')
+    // A SSE stream may still be bound to the old run while the queued one
+    // waits: a gap with no active runs must not drop the explicit selection.
+    act(() => {
+      es.emit(makePoll({ active_runs: [], resume_queue: [queuedRun], run_progress: pending }))
+    })
+    expect(screen.getByTestId('activeRunId').textContent).toBe('7')
+  })
+
+  it('does not clear the selected run on a terminal poll belonging to another run', () => {
+    withProvider(<RunPollingHarness />)
+    fireEvent.click(screen.getByText('set-run-7'))
+    const es = MockEventSource.instances[0]
+    const otherRunTerminal = makePoll({
+      // The server redirected run_progress to run #99 (batch hand-off), so its
+      // COMPLETED status says nothing about the user-selected run #7.
+      active_run_override: 99,
+      run_progress: { ...makePoll().run_progress, status: 'COMPLETED', status_md: 'AIME — COMPLETED (5/5)', accuracy: '80%' },
+      active_runs: [],
+    })
+    act(() => { es.emit(otherRunTerminal) })
+    expect(screen.getByTestId('activeRunId').textContent).toBe('7')
+    const finished = toastMock.mock.calls.filter(c => String(c[0]?.title).includes('finished'))
+    expect(finished).toHaveLength(1)
+    expect(finished[0][0].title).toContain('Run #99')
+    act(() => { es.emit(otherRunTerminal) })
+    expect(toastMock.mock.calls.filter(c => String(c[0]?.title).includes('finished'))).toHaveLength(1)
   })
 })
 

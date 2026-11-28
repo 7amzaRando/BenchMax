@@ -888,6 +888,7 @@ def api_benchmarks():
             "docker": bool(meta.get("docker")),
             "docker_partial": bool(meta.get("docker_partial", False)),
             "runtime_generated": bool(meta.get("runtime_generated", False)),
+            "vision": bool(meta.get("vision", False)),
             "samples": meta.get("samples", 0),
             "short": meta.get("short", ""),
         })
@@ -903,6 +904,7 @@ def api_benchmarks():
             "docker": False,
             "docker_partial": False,
             "runtime_generated": False,
+            "vision": bool(meta.get("vision", False)),
             "samples": meta["samples"],
             "short": meta.get("description") or "User-authored benchmark",
             "custom": True,
