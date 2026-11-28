@@ -233,7 +233,7 @@ export default function ConnectionTab() {
 
           <Card>
             <CardHeader>
-              <CardTitle>Docker sandbox<Hint text={<>Required for 6 code benchmarks: HumanEval, BigCodeBench ×2, LiveCodeBench, Aider Polyglot, SciCode — plus LiveBench coding questions (skipped without it). Image is <code className="font-mono">benchmax-sandbox</code>. Build runs in the background — the image state above refreshes automatically. 6 languages inside: Python 3.11, Node 22, GCC, Java 17, Go 1.22, Rust 1.75 — isolated with <code className="font-mono">--cap-drop ALL --network none</code> (Aider Polyglot runs offline by default; only the 3 Rust samples that need crates.io get network, host pinned to loopback).</>} /></CardTitle>
+              <CardTitle>Docker sandbox<Hint text={<>Required for 6 code benchmarks: HumanEval, HumanEval+, BigCodeBench ×2, LiveCodeBench, Aider Polyglot — plus LiveBench coding questions (skipped without it). Image is <code className="font-mono">benchmax-sandbox</code>. Build runs in the background — the image state above refreshes automatically. 6 languages inside: Python 3.11, Node 22, GCC, Java 17, Go 1.22, Rust 1.75 — isolated with <code className="font-mono">--cap-drop ALL --network none</code> (Aider Polyglot runs offline by default; only the 3 Rust samples that need crates.io get network, host pinned to loopback).</>} /></CardTitle>
               <CardDescription>Needed for the code benchmarks.</CardDescription>
             </CardHeader>
             <CardContent className="space-y-3">
@@ -262,7 +262,7 @@ export default function ConnectionTab() {
         <CardHeader>
           <div className="flex flex-wrap items-start justify-between gap-3">
             <div>
-              <CardTitle>Datasets<Hint text="Scan to see install status for all 35 benchmarks. NIAHS and RULER share the corpus file; SciCode needs ~1 GB of test data (dataset + H5). Filter and install per-benchmark or all at once." /></CardTitle>
+              <CardTitle>Datasets<Hint text="Scan to see install status for all 35 benchmarks. NIAHS and RULER share the corpus file. Filter and install per-benchmark or all at once." /></CardTitle>
               <CardDescription>Scan to see install status, then install per-benchmark or all at once.</CardDescription>
             </div>
             <div className="flex gap-2">

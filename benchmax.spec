@@ -13,6 +13,7 @@ def _data(src, dst):
 datas = [
     # Mini datasets (always bundled)
     _data("data/humaneval_mini.json", "data"),
+    _data("data/humaneval_plus_mini.json", "data"),
     _data("data/mmlu_pro_mini.json", "data"),
     _data("data/ifeval_mini.json", "data"),
     _data("data/aime_mini.json", "data"),
@@ -46,7 +47,6 @@ datas = [
     _data("data/ifbench_mini.json", "data"),
     _data("data/cruxeval_mini.json", "data"),
     _data("data/xstest_mini.json", "data"),
-    _data("data/scicode_mini.json", "data"),
     # Tau3-Airline runtime files (shared by full + mini runs — not fetched on demand in the .exe)
     _data("data/taubench_airline_db.json", "data"),
     _data("data/taubench_airline_policy.md", "data"),
@@ -114,6 +114,7 @@ a = Analysis(
         'backend.database',
         'backend.benchmarks.base',
         'backend.benchmarks.humaneval',
+        'backend.benchmarks.humaneval_plus',
         'backend.benchmarks.mmlu_pro',
         'backend.benchmarks.ifeval',
         'backend.benchmarks.aime',
@@ -150,7 +151,6 @@ a = Analysis(
         'backend.benchmarks.xstest',
         'backend.benchmarks.ruler',
         'backend.benchmarks.ruler_tasks',
-        'backend.benchmarks.scicode',
         'backend.benchmarks.multi_turn_base',
         # Custom benchmark builder (user-authored JSON benchmarks in records/)
         'backend.benchmarks.custom',

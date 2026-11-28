@@ -84,13 +84,25 @@ def _validate_and_prepare_code(extracted_code: str, entry_point: str, prompt: st
 
 
 class HumanEvalBenchmark(BaseBenchmark):
+    # Subclasses (HumanEval+) tune these instead of duplicating the extraction
+    # and grading pipeline; the base keeps its original scoring behavior.
+    DATASET_FILE = "humaneval_full.json"
+    CATEGORY = "HumanEval"
+    EVAL_TIMEOUT = 10.0
+    USE_CODE_SIZE_TIMEOUT = True
 
     def __init__(self, db: Session, client: LMStudioClient, quick_test: bool = False):
         super().__init__(db, client, quick_test)
 
     def load_dataset(self) -> List[Dict[str, Any]]:
-        path = self._resolve_dataset("humaneval_full.json", fetch_hint="Run 'scripts/fetch_humaneval.py' to download it.")
+        path = self._resolve_dataset(self.DATASET_FILE, fetch_hint="Run 'scripts/fetch_humaneval.py' to download it.")
         return self._load_json_cached(path)
+
+    def _timeout_for(self, code_size: int) -> float:
+        """Cap by code size for classic HumanEval; expanded suites need a flat budget."""
+        if self.USE_CODE_SIZE_TIMEOUT:
+            return min(self.EVAL_TIMEOUT, max(5.0, 3.0 + (code_size / 500)))
+        return self.EVAL_TIMEOUT
 
     async def evaluate_sample(self, sample: Dict[str, Any], params: Dict[str, Any], model_name: str) -> Dict[str, Any]:
         prompt = sample.get("prompt", "")
@@ -111,11 +123,10 @@ class HumanEvalBenchmark(BaseBenchmark):
         if not is_valid:
             return self._result(prompt, generation, extracted_code=extracted_code,
                                 error_message=NO_ANSWER_ERROR if no_answer else "Code preparation failed: empty or invalid response",
-                                scoring_details={"category": "HumanEval"})
+                                scoring_details={"category": self.CATEGORY})
 
         try:
-            code_size = len(runnable_code)
-            timeout = min(10.0, max(5.0, 3.0 + (code_size / 500)))
+            timeout = self._timeout_for(len(runnable_code))
             result = check_correctness_humaneval(
                 entry_point=entry_point,
                 prompt=prompt,
@@ -131,19 +142,19 @@ class HumanEvalBenchmark(BaseBenchmark):
             # Docker unreachable mid-run (or never up): the sample was never
             # graded — record it as skipped (excluded from correctness/token
             # averages, re-runnable via retry-failed), not as a wrong answer.
-            logger.warning("HumanEval %s: Docker unavailable mid-run (%s) — skipping", _task_id, e)
+            logger.warning("%s %s: Docker unavailable mid-run (%s) — skipping", self.CATEGORY, _task_id, e)
             return self._result(prompt, generation, extracted_code=extracted_code,
                                 error_message=f"Skipped: {e}",
-                                scoring_details={"category": "HumanEval", "skipped": True,
+                                scoring_details={"category": self.CATEGORY, "skipped": True,
                                                  "skip_reason": "docker_unavailable"})
         except Exception as e:
             return self._result(prompt, generation, extracted_code=extracted_code,
                                 error_message=f"Execution error: {str(e)[:500]}",
-                                scoring_details={"category": "HumanEval"})
+                                scoring_details={"category": self.CATEGORY})
 
         return self._result(prompt, generation, extracted_code=extracted_code,
                             correct=correct, error_message=error_msg,
-                            scoring_details={"category": "HumanEval"})
+                            scoring_details={"category": self.CATEGORY})
 
     def generate_diff(self, sample: dict, result_data: dict) -> str:
         import difflib

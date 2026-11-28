@@ -17,7 +17,10 @@ def _all_names():
 
 class TestRegistration:
     def test_at_least_35_registered(self):
-        assert len(_all_names()) >= 35
+        names = _all_names()
+        assert len(names) >= 35
+        assert "HumanEval+" in names
+        assert "Tau2-Telecom" not in names  # removed: cannot be leaderboard-comparable locally
 
     def test_unknown_raises(self):
         from backend.operations import _instantiate_benchmark

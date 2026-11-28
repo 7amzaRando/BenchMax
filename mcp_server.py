@@ -37,7 +37,7 @@ def _api(method: str, path: str, body: dict | None = None, params: dict | None =
 
 @mcp.tool()
 def list_benchmarks() -> dict:
-    """List all 35 built-in BenchMax benchmarks (plus any user-authored custom ones)."""
+    """List all 36 built-in BenchMax benchmarks (plus any user-authored custom ones)."""
     return _api("GET", "/api/benchmarks")
 
 

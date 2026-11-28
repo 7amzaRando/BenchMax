@@ -1,6 +1,6 @@
 # BenchMax
 
-**Local-first LLM benchmarking — 35 benchmarks, 42,488 samples, one dashboard.**
+**Local-first LLM benchmarking — 35 benchmarks, 42,572 samples, one dashboard.**
 
 Works with LM Studio, Ollama, OpenAI, and any OpenAI-compatible endpoint.
 
@@ -26,7 +26,6 @@ BenchMax has been quiet since v2.0.3. **Project Phoenix** is the comeback releas
 | **CRUXEval** | 1,600 code-execution reasoning tasks (output prediction + input generation) |
 | **XSTest** | 450 over-refusal prompts, scored with a documented binary refusal heuristic |
 | **RULER** | 11 synthetic long-context task types at the context length you choose |
-| **SciCode** | 80 multi-step scientific coding problems, graded against numeric H5 targets |
 | **Retry failed** | Re-score only the failed samples — back into the same run, not a duplicate |
 | **Per-run telemetry** | CPU / RAM / GPU / VRAM sampled every 5 seconds and charted per run |
 | **Custom benchmarks** | Author JSON benchmarks in the UI and score them with the built-in graders |
@@ -38,7 +37,7 @@ BenchMax has been quiet since v2.0.3. **Project Phoenix** is the comeback releas
 
 ## Why BenchMax
 
-- **A full eval suite, not a demo.** 35 benchmarks and 42,488 samples across code, math, reasoning, knowledge, instruction following, tool calling, safety, vision, long context, and agentic tasks.
+- **A full eval suite, not a demo.** 35 benchmarks and 42,572 samples across code, math, reasoning, knowledge, instruction following, tool calling, safety, vision, long context, and agentic tasks.
 - **Everything stays local.** Runs, answers, diffs, token counts, and hardware telemetry live in SQLite. No cloud account, no API key for the app itself.
 - **Speed is measured, not guessed.** Time-to-first-token, tokens/sec, thinking vs answer tokens, and per-run hardware charts are captured for every sample.
 - **Built for comparing models.** Batch queues, multi-model load/unload queues, pause/resume from the exact sample, retries, head-to-head charts, and exports.
@@ -78,31 +77,31 @@ Open **http://localhost:8000**, connect to your provider (LM Studio, Ollama, Ope
 
 Prefer a standalone app? `.\build.bat` produces `dist\BenchMax.exe` (no Python needed). Every version tag (`vX.Y.Z`) also builds one on GitHub Actions and attaches it to the release.
 
-**Docker is optional.** Six code benchmarks — HumanEval, BigCodeBench (both subsets), LiveCodeBench, Aider Polyglot, and SciCode — run in the `benchmax-sandbox` container. The other 29 run with zero setup. Build the image once from **Connection → Build Docker Image** (Docker Desktop required). LiveBench's coding slice and CRUXEval's input tasks use Docker when it is available and skip cleanly when it is not.
+**Docker is optional.** Six code benchmarks — HumanEval, HumanEval+, BigCodeBench (both subsets), LiveCodeBench, and Aider Polyglot — run in the `benchmax-sandbox` container. The other 29 run with zero setup. Build the image once from **Connection → Build Docker Image** (Docker Desktop required). LiveBench's coding slice and CRUXEval's input tasks use Docker when it is available and skip cleanly when it is not.
 
 ---
 
 ## The Benchmark Suite
 
-35 benchmarks · 42,488 samples · 10 categories.
+35 benchmarks · 42,572 samples · 10 categories.
 
 | Category | Benchmarks | Samples |
 |---|---:|---:|
 | Knowledge | 4 | 15,242 |
 | Reasoning | 5 | 12,499 |
 | Tool-Use | 4 | 5,011 |
-| Coding | 8 | 3,632 |
+| Coding | 8 | 3,716 |
 | Composite | 4 | 1,886 |
 | Long-Context | 3 | 1,567 |
 | Vision | 1 | 1,200 |
 | Instruction | 2 | 841 |
 | Safety | 2 | 600 |
 | Speed | 2 | 10 |
-| **Total** | **35** | **42,488** |
+| **Total** | **35** | **42,572** |
 
-Highlights include MMLU-Pro (12,032 questions), HellaSWAG (10,042), BFCL (4,696 function calls), Long Context Memory (1,542), CRUXEval (1,600), LiveBench (1,436), ARC-Challenge (1,172), BigCodeBench (1,140 + 148 hard), ZebraLogic (1,000), TruthfulQA (817), IFEval (541), XSTest (450), IFBench (300), Aider Polyglot (225), LiveCodeBench (175), GAIA (165), HumanEval (164), Tau3-Airline (50), and SciCode (80 problems / 341 steps).
+Highlights include MMLU-Pro (12,032 questions), HellaSWAG (10,042), BFCL (4,696 function calls), Long Context Memory (1,542), CRUXEval (1,600), LiveBench (1,436), ARC-Challenge (1,172), BigCodeBench (1,140 + 148 hard), ZebraLogic (1,000), TruthfulQA (817), IFEval (541), XSTest (450), IFBench (300), Aider Polyglot (225), LiveCodeBench (175), GAIA (165), HumanEval (164), Tau3-Airline (50).
 
-Quick Test mode loads a small mini dataset for every benchmark, so you can validate a model or a pipeline in minutes. Four full datasets are downloaded on demand rather than bundled — MMMU-Pro images, LiveCodeBench, SciCode's numeric targets, and Long Context Memory — and install from **Connection → Datasets**.
+Quick Test mode loads a small mini dataset for every benchmark, so you can validate a model or a pipeline in minutes. Three full datasets are downloaded on demand rather than bundled — MMMU-Pro images, LiveCodeBench and Long Context Memory — and install from **Connection → Datasets**.
 
 Samples that cannot be graded — Docker unavailable, no upstream test suite, or a runtime-generated skip — are recorded as **skipped** and excluded from accuracy, token averages, and the leaderboard. Only graded samples count.
 

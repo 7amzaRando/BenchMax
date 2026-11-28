@@ -13,6 +13,7 @@ This provides defense-in-depth on top of the outer Docker subprocess timeout.
 """
 
 import ast
+import base64
 import builtins
 import contextlib
 import faulthandler
@@ -21,6 +22,7 @@ import importlib
 import io
 import json
 import os
+import pickle
 import re
 import signal
 import subprocess
@@ -117,7 +119,7 @@ _HUMANEVAL_SAFE_MODULES = frozenset({
     "array", "bisect", "builtins", "calendar", "collections", "colorsys",
     "copy", "datetime", "decimal", "enum", "fractions", "functools",
     "hashlib", "heapq", "hmac", "html", "io", "inspect", "itertools",
-    "json", "math", "operator", "os", "pathlib", "platform", "random",
+    "json", "math", "numpy", "operator", "os", "pathlib", "platform", "random",
     "re", "socket", "statistics", "string", "struct", "sys", "textwrap",
     "time", "typing", "unicodedata", "uuid", "xml",
 })
@@ -260,6 +262,46 @@ def _execute_humaneval(config):
         return ["timed out"]
     except BaseException as e:
         return [f"failed: {e}"]
+
+
+# ── HumanEval+ executor (official EvalPlus v0.1.10 protocol) ────────
+
+def _execute_humaneval_plus(config):
+    """Grade one sample with the vendored official EvalPlus scorer.
+
+    Unlike ``_execute_humaneval`` there is no ``check()``/test-suite exec:
+    expected outputs were recomputed on the host from ``canonical_solution``
+    and are unpickled here to preserve exact types (tuples vs lists matter to
+    the official comparator). The reliability guard, per-input time limits,
+    oracle and float comparison all live in the vendored scorer's worker
+    process, exactly as in ``evalplus.evaluate.untrusted_check``.
+    """
+    if "/opt/benchmax" not in sys.path:
+        sys.path.insert(0, "/opt/benchmax")
+    from evalplus_official.eval import untrusted_check
+
+    expected = pickle.loads(base64.b64decode(config["expected_b64"]))
+    entry_point = config["entry_point"]
+    code = config["code"]
+    atol = config["atol"]
+    fast_check = bool(config.get("fast_check", True))
+    min_time_limit = float(config.get("min_time_limit", 4.0))
+    gt_factor = float(config.get("gt_time_limit_factor", 4.0))
+
+    result = {}
+    for key, inputs, exp, ref_time in (
+        ("base", config["base_input"], expected["base"], expected["base_time"]),
+        ("plus", config["plus_input"], expected["plus"], expected["plus_time"]),
+    ):
+        status, details = untrusted_check(
+            "humaneval", code, inputs, entry_point,
+            expected=exp, atol=atol, ref_time=ref_time,
+            fast_check=fast_check,
+            min_time_limit=min_time_limit,
+            gt_time_limit_factor=gt_factor,
+        )
+        result[key] = {"status": status, "details": [bool(x) for x in details]}
+    return [result]
 
 
 # ── BigCodeBench executor ─────────────────────────────────────────
@@ -860,149 +902,6 @@ def _execute_cruxeval(config):
     return ["passed"]
 
 
-# SciCode (scientific coding, multi-step)───────────────────────
-
-def _scicode_rm_comments(code):
-    """Drop matplotlib lines and comment lines (mirror of upstream rm_comments)."""
-    lines = []
-    for line in code.splitlines():
-        if "matplotlib" in line:
-            continue
-        if line.strip().startswith("#"):
-            continue
-        lines.append(line)
-    return "\n".join(lines)
-
-
-def _scicode_step_script(dependencies, code, step_id, test_cases, h5_path):
-    needs_targets = any(re.search(r"\btarget\b", tc) for tc in test_cases)
-    parts = [dependencies or "", "", _scicode_rm_comments(code or "")]
-    if needs_targets:
-        parts += [
-            "",
-            "# SciCode H5 target loader (vendored)",
-            "def _scicode_load_targets(step_id, test_num, h5py_file):",
-            "    import h5py",
-            "    import scipy.sparse",
-            "    def _dl(group):",
-            "        return [group[k][()] for k in group.keys()]",
-            "    def _sp(group):",
-            "        data = group['data'][()]; shape = tuple(group['shape'][()])",
-            "        if 'row' in group and 'col' in group:",
-            "            return scipy.sparse.coo_matrix((data, (group['row'][()], group['col'][()])), shape=shape)",
-            "        if 'blocksize' in group:",
-            "            return scipy.sparse.bsr_matrix((data, group['indices'][()], group['indptr'][()]), shape=shape, blocksize=tuple(group['blocksize'][()]))",
-            "        return scipy.sparse.csr_matrix((data, group['indices'][()], group['indptr'][()]), shape=shape)",
-            "    def _dg(group):",
-            "        for key in group.keys():",
-            "            if key == 'list': return _dl(group[key])",
-            "            if key == 'sparse_matrix': return _sp(group[key])",
-            "            return _di(group)",
-            "    def _di(group):",
-            "        out = {}",
-            "        for key, obj in group.items():",
-            "            if isinstance(obj, h5py.Group):",
-            "                out[key] = _sp(obj['sparse_matrix'])",
-            "            elif isinstance(obj[()], bytes):",
-            "                out[key] = obj[()].decode('utf-8', errors='strict')",
-            "            else:",
-            "                try: out[float(key)] = obj[()]",
-            "                except ValueError: out[key] = obj[()]",
-            "        return out",
-            "    out = []",
-            "    with h5py.File(h5py_file, 'r') as f:",
-            "        for test_id in range(test_num):",
-            "            group = f[f'{step_id}/test{test_id + 1}']",
-            "            keys = list(group.keys())",
-            "            if len(keys) == 1:",
-            "                sub = group[keys[0]]",
-            "                if isinstance(sub, h5py.Dataset):",
-            "                    out.append(sub[()].decode('utf-8', errors='strict') if isinstance(sub[()], bytes) else sub[()])",
-            "                else:",
-            "                    out.append(_dg(sub))",
-            "            else:",
-            "                vars_ = []",
-            "                for key in group.keys():",
-            "                    sub = group[key]",
-            "                    if isinstance(sub, h5py.Dataset):",
-            "                        vars_.append(sub[()].decode('utf-8', errors='strict') if isinstance(sub[()], bytes) else sub[()])",
-            "                    else:",
-            "                        vars_.append(_dg(sub))",
-            "                out.append(tuple(vars_))",
-            "    return out",
-            "",
-            f"targets = _scicode_load_targets({step_id!r}, {len(test_cases)}, {h5_path!r})",
-        ]
-    for i in range(len(test_cases)):
-        if re.search(r"\btarget\b", test_cases[i]):
-            parts.append(f"target = targets[{i}]\n")
-        parts.append(test_cases[i])
-        parts.append("")
-    return "\n".join(parts)
-
-
-def _execute_scicode(config):
-    """Run each sub-step of one SciCode problem in its own subprocess.
-
-    Each step script = problem dependencies + accumulated model code + H5
-    target loader + the step's assertion snippets. Grading continues past a
-    failed step (official SciCode counts step-wise). Steps with no test cases
-    (the three upstream-skipped steps) are reported as skipped, not failed.
-    """
-    problem_id = str(config["problem_id"])
-    steps = config["steps"]
-    h5_path = config.get("h5_path", "/data/scicode_test_data.h5")
-    step_timeout = float(config.get("step_timeout", 60))
-
-    _reliability_guard()
-
-    results = []
-    for step in steps:
-        sid = str(step["step_id"])
-        test_cases = step.get("test_cases") or []
-        if not test_cases:
-            results.append({"step_id": sid, "passed": None, "error": "skipped (no test cases)"})
-            continue
-        script = _scicode_step_script(
-            config.get("dependencies", ""),
-            step["code"],
-            sid,
-            test_cases,
-            h5_path,
-        )
-        script_path = os.path.join("/workspace", f"_scicode_{sid.replace('.', '_')}.py")
-        try:
-            with open(script_path, "w", encoding="utf-8") as f:
-                f.write(script)
-        except Exception as e:
-            results.append({"step_id": sid, "passed": False, "error": f"script write failed: {e}"})
-            continue
-        try:
-            proc = subprocess.run(
-                [sys.executable, script_path],
-                capture_output=True, text=True, timeout=step_timeout,
-            )
-            if proc.returncode == 0:
-                results.append({"step_id": sid, "passed": True, "error": None})
-            else:
-                err = (proc.stderr or proc.stdout or "").strip()
-                # Keep the tail; SciCode tracebacks are long
-                results.append({"step_id": sid, "passed": False,
-                                "error": (err[-800:] if err else f"exit code {proc.returncode}")})
-        except subprocess.TimeoutExpired:
-            results.append({"step_id": sid, "passed": False, "error": f"timed out ({step_timeout}s)"})
-        except Exception as e:
-            results.append({"step_id": sid, "passed": False, "error": f"{type(e).__name__}: {e}"})
-        finally:
-            try:
-                os.remove(script_path)
-            except OSError:
-                pass
-    return [{"problem_id": problem_id, "steps": results}]
-
-
-
-
 def _execute_python(config):
     """Run arbitrary (untrusted) Python for agentic tools and capture output.
 
@@ -1034,11 +933,11 @@ def _execute_python(config):
 
 EXECUTORS = {
     "humaneval": _execute_humaneval,
+    "humaneval_plus": _execute_humaneval_plus,
     "bigcodebench": _execute_bigcodebench,
     "livecodebench": _execute_livecodebench,
     "aider": _execute_aider,
     "cruxeval": _execute_cruxeval,
-    "scicode": _execute_scicode,
     "python": _execute_python,
 }
 

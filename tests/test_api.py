@@ -30,7 +30,7 @@ async def test_benchmarks(client):
     # Floor, not exact count — adding a benchmark must not break this test
     assert len(data["benchmarks"]) >= 35
     names = [b["name"] for b in data["benchmarks"]]
-    for required in ("HumanEval", "MMLU-Pro", "TruthfulQA", "Tau3-Airline", "BenchMax ToolCall"):
+    for required in ("HumanEval", "HumanEval+", "MMLU-Pro", "TruthfulQA", "Tau3-Airline", "BenchMax ToolCall"):
         assert required in names
 
 

@@ -74,6 +74,18 @@ export const benchmarks: Benchmark[] = [
     docker: true,
   },
   {
+    slug: 'humaneval-plus',
+    name: 'HumanEval+',
+    subtitle: 'Expanded-test code generation',
+    category: 'code',
+    samples: 164,
+    description: 'EvalPlus HumanEval+: the same 164 problems with roughly 764 tests each instead of 9.6, graded with the official EvalPlus v0.1.10 grader (greedy temperature 0 runs are leaderboard-comparable).',
+    scoring: 'Code runs against the expanded test suite in the Docker sandbox; all tests must pass',
+    source: 'EvalPlus (HF origin snapshot)',
+    tags: ['code-gen', 'python', 'execution', 'expanded-tests'],
+    docker: true,
+  },
+  {
     slug: 'mmlu-pro',
     name: 'MMLU-Pro',
     subtitle: '12k knowledge questions',
@@ -460,18 +472,6 @@ export const benchmarks: Benchmark[] = [
     docker: false,
   },
   {
-    slug: 'scicode',
-    name: 'SciCode',
-    subtitle: 'Multi-step science coding',
-    category: 'code',
-    samples: 80,
-    description: 'Real scientific computing tasks split into dependent steps. The model writes one function per step, later steps call earlier ones, and a problem only counts when every step passes its unit tests. Needs a ~1 GB test data file.',
-    scoring: 'Step-wise unit tests against numeric targets from the official test data',
-    source: 'SciCode Team (SciCode1/SciCode)',
-    tags: ['code', 'scientific', 'multi-step', 'numpy'],
-    docker: true,
-  },
-  {
     slug: 'benchmax-toolcall',
     name: 'BenchMax ToolCall',
     subtitle: 'Company planning calls',
@@ -501,9 +501,9 @@ export const ALL_CATEGORIES: BenchmarkCategory[] = [
 
 // factual aggregates: use these across the site
 export const TOTAL_BENCHMARKS = benchmarks.length // 35 (backend truth: BENCHMARKS in backend/config.py)
-export const TOTAL_SAMPLES = benchmarks.reduce((s, b) => s + b.samples, 0) // 42,488 exact
-// Rounded for display ("40k" reads better than "42,488")
+export const TOTAL_SAMPLES = benchmarks.reduce((s, b) => s + b.samples, 0) // 42,572 exact
+// Rounded for display ("40k" reads better than "42,572")
 export const TOTAL_SAMPLES_DISPLAY = `${Math.round(TOTAL_SAMPLES / 10000) * 10}k` // "40k"
-export const DOCKER_BENCHMARKS = benchmarks.filter(b => b.docker).length // 6 (backend truth: DOCKER_BENCHMARKS)
+export const DOCKER_BENCHMARKS = benchmarks.filter(b => b.docker).length // 7 (backend truth: DOCKER_BENCHMARKS)
 // Backend truth: LiveBench coding subset and CRUXEval input-generation need Docker (config.py "docker_partial")
 export const DOCKER_PARTIAL = benchmarks.filter(b => b.dockerPartial)

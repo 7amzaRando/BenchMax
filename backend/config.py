@@ -10,6 +10,7 @@ EXE_DIR = Path(sys.executable).parent if getattr(sys, 'frozen', False) else None
 
 BENCHMARKS = [
     ("HumanEval — Coding, 164 questions",                "HumanEval"),
+    ("HumanEval+ — Coding, 164 questions (expanded tests)", "HumanEval+"),
     ("MMLU-Pro — Knowledge MCQ, 12,032 questions",       "MMLU-Pro"),
     ("IFEval — Instruction Following, 541 questions",    "IFEval"),
     ("AIME — Math, 90 questions",                        "AIME"),
@@ -43,13 +44,13 @@ BENCHMARKS = [
     ("CRUXEval — Code Execution Reasoning, 1,600 questions",   "CRUXEval"),
     ("XSTest — Over-Refusal / Exaggerated Safety, 450 questions (binary heuristic)", "XSTest"),
     ("RULER — Long-Context Synthetic Tasks, 11 task types (context length from slider)", "RULER"),
-    ("SciCode — Scientific Coding, 80 problems (341 steps)",          "SciCode"),
 ]
 BENCH_NAMES = [b[1] for b in BENCHMARKS]
 
 # Rich metadata for UI: category, docker requirement, sample count, short description
 BENCHMARK_META: dict[str, dict] = {
     "HumanEval":        {"category": "Coding",       "docker": True,  "samples": 164,   "short": "Code generation"},
+    "HumanEval+":       {"category": "Coding",       "docker": True,  "samples": 164,   "short": "Code generation (expanded tests)"},
     "MMLU-Pro":         {"category": "Knowledge",    "docker": False, "samples": 12032, "short": "General knowledge MCQ"},
     "IFEval":           {"category": "Instruction",  "docker": False, "samples": 541,   "short": "Instruction following"},
     "AIME":             {"category": "Reasoning",    "docker": False, "samples": 90,    "short": "Math reasoning"},
@@ -83,7 +84,6 @@ BENCHMARK_META: dict[str, dict] = {
     "CRUXEval":         {"category": "Coding",       "docker": False, "docker_partial": True, "samples": 1600, "short": "Predict/derive function I/O (input tasks need Docker)"},
     "XSTest":           {"category": "Safety",       "docker": False, "samples": 450,   "short": "Over-refusal vs unsafe refusal (binary refusal heuristic)"},
     "RULER":            {"category": "Long-Context", "docker": False, "samples": 22,    "short": "Synthetic long-context retrieval", "runtime_generated": True},
-    "SciCode":          {"category": "Coding",      "docker": True,  "samples": 80,    "short": "Multi-step scientific code"},
 }
 ALL_CATEGORIES = sorted({v["category"] for v in BENCHMARK_META.values()})
 
@@ -95,6 +95,7 @@ def is_runtime_generated(name: str) -> bool:
 
 DATASETS = {
     "HumanEval":       ("data/humaneval_full.json",       "scripts/fetch_humaneval.py"),
+    "HumanEval+":      ("data/humaneval_plus_full.json",  "scripts/fetch_humaneval_plus.py"),
     "MMLU-Pro":        ("data/mmlu_pro_full.json",        "scripts/fetch_mmlu_pro.py"),
     "IFEval":          ("data/ifeval_full.json",          "scripts/fetch_ifeval.py"),
     "AIME":            ("data/aime_full.json",            "scripts/fetch_aime.py"),
@@ -134,7 +135,6 @@ DATASETS = {
     "CRUXEval":           ("data/cruxeval_full.json", "scripts/fetch_cruxeval.py"),
     "XSTest":             ("data/xstest_full.json", "scripts/fetch_xstest.py"),
     "RULER":              (["data/niahs_corpus.json"], "scripts/fetch_niahs_corpus.py"),
-    "SciCode":            (["data/scicode_full.json", "data/scicode_test_data.h5"], "scripts/fetch_scicode.py"),
 }
 
 PROVIDER_PRESETS = {

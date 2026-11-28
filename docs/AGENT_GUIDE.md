@@ -172,6 +172,7 @@ py cli.py telemetry    # CPU/RAM/GPU stats
 | Name | Category | Questions |
 |------|----------|-----------|
 | `HumanEval` | Coding | 164 |
+| `HumanEval+` | Coding (expanded tests) | 164 |
 | `MMLU-Pro` | Knowledge MCQ | 12,032 |
 | `IFEval` | Instruction Following | 541 |
 | `IfBench` | Instruction Following | 300 |
@@ -187,7 +188,6 @@ py cli.py telemetry    # CPU/RAM/GPU stats
 | `MMMU-Pro` | Multimodal Vision | 1,200 |
 | `LiveBench` | Meta-Benchmark | 1,436 |
 | `LiveCodeBench` | Live Code Gen | 175 |
-| `SciCode` | Scientific Coding | 80 (341 steps; Docker + `scicode_test_data.h5` ~1 GB required for grading) |
 | `BenchMax Personal` | Composite Score | 100 |
 | `BenchMax Lite` | All-Round | 50 |
 | `BenchMax Code` | Coding MCQ | 100 |

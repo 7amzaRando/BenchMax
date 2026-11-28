@@ -202,7 +202,6 @@ def _build_docker_cmd(
     memory: str = "512m",
     container_name: str = "",
     pids_limit: str = "256",
-    extra_volumes: List[str] | None = None,
     extra_hosts: List[str] | None = None,
 ) -> List[str]:
     """Build a docker run command with standard security hardening."""
@@ -220,8 +219,6 @@ def _build_docker_cmd(
         "--read-only", "--tmpfs", "/tmp:rw,nosuid,size=64m",
         "--init",
     ]
-    for vol in (extra_volumes or []):
-        cmd.extend(["-v", vol])
     for host in (extra_hosts or []):
         cmd.extend(["--add-host", host])
     if container_name:
@@ -244,19 +241,16 @@ def run_in_container(
     tmpdir: str,
     timeout: float = 30.0,
     block_network: bool = True,
-    extra_volumes: List[str] | None = None,
     meta_out: Dict[str, Any] | None = None,
 ) -> List[Any]:
     """Run a code execution config inside a Docker container.
 
     Args:
-        config: Dict with 'func' key (humaneval/bigcodebench/livecodebench/aider/cruxeval/scicode)
+        config: Dict with 'func' key (humaneval/bigcodebench/livecodebench/aider/cruxeval)
                 plus function-specific args.
         tmpdir: Host directory to mount at /workspace inside container.
         timeout: Max seconds to wait for container.
         block_network: If True, disables container network access.
-        extra_volumes: Optional list of extra volume mounts ("host:container[:ro]"),
-                       e.g. the SciCode H5 directory mounted read-only at /data.
 
     Returns:
         List of result dicts (same format as multiprocessing.Manager.list()).
@@ -275,7 +269,7 @@ def run_in_container(
 
     name = _container_name_for_tmpdir(tmpdir)
     memory = "1g" if not block_network else "512m"
-    cmd = _build_docker_cmd(tmpdir, block_network, memory, name, extra_volumes=extra_volumes)
+    cmd = _build_docker_cmd(tmpdir, block_network, memory, name)
 
     t0 = time.monotonic()
     meta: Dict[str, Any] = meta_out if meta_out is not None else {}
