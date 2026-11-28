@@ -11,7 +11,7 @@ import * as api from '@/lib/api'
 import { useApp } from '@/lib/context'
 import { Hint } from '@/components/ui/hint'
 
-type BenchMeta = { label: string; name: string; category: string; docker: boolean; docker_partial?: boolean; runtime_generated?: boolean; samples: number; short: string }
+type BenchMeta = { label: string; name: string; category: string; docker: boolean; docker_partial?: boolean; runtime_generated?: boolean; vision?: boolean; samples: number; short: string }
 const CATEGORY_ORDER = ["All","Coding","Reasoning","Knowledge","Instruction","Tool-Use","Long-Context","Vision","Composite","Safety","Speed","Custom"]
 
 // Per-benchmark row emitted by the server in poll()'s batch_progress.summary.
@@ -56,14 +56,13 @@ export default function RunBenchmarkTab() {
   const { toast } = useToast()
   const queueNotifiedRef = useRef(false)
   const [benchmarks, setBenchmarks] = useState<BenchMeta[]>([])
-  const [selectedBenchmark, setSelectedBenchmark] = useState('')
+  const [selectedBenchmarks, setSelectedBenchmarks] = useState<string[]>([])
   // Run defaults come from Settings (initial values only — per-run edits stay local).
   const [quickTest, setQuickTest] = useState(() => settings.runDefaults.quickTest)
   const [temperature, setTemperature] = useState(() => settings.runDefaults.temperature)
   const [useCustomTemp, setUseCustomTemp] = useState(() => settings.runDefaults.useCustomTemp)
   const [maxTokens, setMaxTokens] = useState(() => settings.runDefaults.maxTokens)
   const [systemPrompt, setSystemPrompt] = useState(() => settings.runDefaults.systemPrompt)
-  const [selectedBatchBenches, setSelectedBatchBenches] = useState<string[]>([])
   const [runMsg, setRunMsg] = useState('')
   const [contextWindow, setContextWindow] = useState('N/A')
   const [showAdvanced, setShowAdvanced] = useState(false)
@@ -71,11 +70,14 @@ export default function RunBenchmarkTab() {
   const [contextLength, setContextLength] = useState(() => settings.runDefaults.contextLength)
   const [streamTimeout, setStreamTimeout] = useState(() => settings.runDefaults.streamTimeout ?? 300)
   const [streamRetries, setStreamRetries] = useState(() => settings.runDefaults.streamRetries ?? 1)
-  const [mode, setMode] = useState<'single' | 'batch' | 'model-queue'>('single')
   const [benchSearch, setBenchSearch] = useState('')
   const [categoryFilter, setCategoryFilter] = useState('All')
   const [modelSearch, setModelSearch] = useState('')
-  const [selectedQueueModels, setSelectedQueueModels] = useState<string[]>([])
+  const [selectedModels, setSelectedModels] = useState<string[]>([])
+  // One model + this off = plain run/batch against the already-loaded model.
+  // Multiple models always use the load → run → unload queue; this opt-in lets
+  // a single model use the same lifecycle explicitly.
+  const [loadModels, setLoadModels] = useState(false)
   const [queueState, setQueueState] = useState<Record<string, unknown> | null>(null)
   const [liveOverride, setLiveOverride] = useState<Record<string, unknown> | null>(null)
   const [haltConfirmOpen, setHaltConfirmOpen] = useState(false)
@@ -90,9 +92,11 @@ export default function RunBenchmarkTab() {
   useEffect(() => { mountedRef.current = true; return () => { mountedRef.current = false } }, [])
   useEffect(() => {
     if (pendingRerun) {
-      setSelectedBenchmark(pendingRerun.benchmark)
+      setSelectedBenchmarks([pendingRerun.benchmark])
+      setSelectedModels([pendingRerun.model])
+      setLoadModels(false)
       // Reveal the rerun target: a stale category pill or search text could
-      // otherwise leave the dropdown showing a benchmark that isn't visible.
+      // otherwise leave the benchmark hidden in the list.
       setCategoryFilter('All')
       setBenchSearch('')
       dispatch({ type: 'SET_CONNECTION', payload: { selectedModel: pendingRerun.model } })
@@ -126,7 +130,10 @@ export default function RunBenchmarkTab() {
       const list = (d.benchmarks || []) as BenchMeta[]
       if (!mounted) return
       setBenchmarks(list)
-      setSelectedBenchmark(prev => (prev && list.some(b => b.name === prev) ? prev : list[0]?.name ?? prev))
+      setSelectedBenchmarks(prev => {
+        const valid = prev.filter(n => list.some(b => b.name === n))
+        return valid.length ? valid : (list[0] ? [list[0].name] : [])
+      })
     }).catch(()=>{})
     return () => { mounted = false }
   }, [])
@@ -134,6 +141,18 @@ export default function RunBenchmarkTab() {
   useEffect(() => {
     if (!connection.selectedModel && connection.models.length > 0) dispatch({ type: 'SET_CONNECTION', payload: { selectedModel: connection.models[0] } })
   }, [connection.models, connection.selectedModel, dispatch])
+
+  // Keep the composer's model list in sync with connected models (and with an
+  // explicit selection arriving from Connection/History). Invalid ids are
+  // dropped rather than silently sent to a start endpoint.
+  useEffect(() => {
+    setSelectedModels(prev => {
+      const valid = prev.filter(m => connection.models.includes(m))
+      if (valid.length) return valid
+      if (connection.selectedModel && connection.models.includes(connection.selectedModel)) return [connection.selectedModel]
+      return connection.models[0] ? [connection.models[0]] : []
+    })
+  }, [connection.models, connection.selectedModel])
 
   useEffect(() => {
     const m = connection.metadata?.[connection.selectedModel] as any
@@ -198,8 +217,8 @@ export default function RunBenchmarkTab() {
     return { text: allCovered ? `≈ ${human} left (ETA ${clock})` : `≈ ${human} left (ETA ${clock}, rough)`, rough: !allCovered }
   }, [batchSummary, historyRuns])
 
-  const moveBatchBench = (index: number, dir: -1 | 1) => {
-    setSelectedBatchBenches(prev => {
+  const moveBenchmark = (index: number, dir: -1 | 1) => {
+    setSelectedBenchmarks(prev => {
       const j = index + dir
       if (j < 0 || j >= prev.length) return prev
       const next = [...prev]
@@ -207,8 +226,8 @@ export default function RunBenchmarkTab() {
       return next
     })
   }
-  const moveQueueModel = (index: number, dir: -1 | 1) => {
-    setSelectedQueueModels(prev => {
+  const moveModel = (index: number, dir: -1 | 1) => {
+    setSelectedModels(prev => {
       const j = index + dir
       if (j < 0 || j >= prev.length) return prev
       const next = [...prev]
@@ -216,11 +235,27 @@ export default function RunBenchmarkTab() {
       return next
     })
   }
-  const sortBatchBenchesAZ = () => setSelectedBatchBenches(prev => [...prev].sort((a, b) => a.localeCompare(b)))
-  const sortQueueModelsAZ = () => setSelectedQueueModels(prev => [...prev].sort((a, b) => a.localeCompare(b)))
+  const sortBenchmarksAZ = () => setSelectedBenchmarks(prev => [...prev].sort((a, b) => a.localeCompare(b)))
+  const sortModelsAZ = () => setSelectedModels(prev => [...prev].sort((a, b) => a.localeCompare(b)))
 
+  const toggleModel = (name: string, checked: boolean) => {
+    const next = checked
+      ? (selectedModels.includes(name) ? selectedModels : [...selectedModels, name])
+      : selectedModels.filter(m => m !== name)
+    setSelectedModels(next)
+    if (next.length === 1 && next[0] !== connection.selectedModel) {
+      dispatch({ type: 'SET_CONNECTION', payload: { selectedModel: next[0] } })
+    }
+  }
+  const selectAllModels = () => {
+    setSelectedModels([...connection.models])
+    if (connection.models.length === 1) dispatch({ type: 'SET_CONNECTION', payload: { selectedModel: connection.models[0] } })
+  }
+  const clearModels = () => setSelectedModels([])
+
+  // Queue polling is server-driven now: a queue started elsewhere (CLI/MCP)
+  // must still be visible even if the composer currently holds one model.
   useEffect(() => {
-    if (mode !== 'model-queue') { setQueueState(null); queueNotifiedRef.current = false; return }
     if (activeTab && activeTab !== 'run') return
     const id = setInterval(async () => {
       if (!mountedRef.current) return
@@ -236,7 +271,7 @@ export default function RunBenchmarkTab() {
       } catch { /* transient poll failure — keep polling */ }
     }, 3000)
     return () => clearInterval(id)
-  }, [mode, toast, activeTab])
+  }, [toast, activeTab])
 
   const categories = useMemo(() => {
     const cats = new Set(benchmarks.map(b => b.category))
@@ -253,41 +288,39 @@ export default function RunBenchmarkTab() {
     return list
   }, [benchmarks, benchSearch, categoryFilter])
 
-  // Keep the single-run selection visible: category pills and search only
-  // filter the dropdown list, so without this the select keeps a stale value
-  // (e.g. HumanEval) while showing another category (e.g. Reasoning/AIME)
-  // and Start would run the hidden benchmark. Fall back to the first visible
-  // benchmark whenever the current one is filtered out.
-  useEffect(() => {
-    if (filteredBenches.length === 0) return
-    if (!filteredBenches.some(b => b.name === selectedBenchmark)) {
-      setSelectedBenchmark(filteredBenches[0].name)
-    }
-  }, [filteredBenches, selectedBenchmark])
-
+  // Category pills and search filter the list only — they never change what
+  // is selected. The ordered selection strip below is the single source of
+  // truth for what will actually run.
   const [dockerReady, setDockerReady] = useState<boolean | null>(null)
   useEffect(() => { api.getDockerStatus().then(s => { if (mountedRef.current) setDockerReady(!!s.image_exists) }).catch(() => { if (mountedRef.current) setDockerReady(null) }) }, [])
 
-  const needsDocker = useMemo(() => {
-    const names = mode === 'single' ? [selectedBenchmark] : selectedBatchBenches
-    return names.some(n => benchmarks.find(b => b.name === n)?.docker)
-  }, [mode, selectedBenchmark, selectedBatchBenches, benchmarks])
+  const needsDocker = useMemo(
+    () => selectedBenchmarks.some(n => benchmarks.find(b => b.name === n)?.docker),
+    [selectedBenchmarks, benchmarks],
+  )
 
-
+  const needsVision = useMemo(
+    () => selectedBenchmarks.some(n => benchmarks.find(b => b.name === n)?.vision),
+    [selectedBenchmarks, benchmarks],
+  )
 
   const needsDockerPartial = useMemo(() => {
     if (needsDocker) return false
-    const names = mode === 'single' ? [selectedBenchmark] : selectedBatchBenches
-    return names.some(n => benchmarks.find(b => b.name === n)?.docker_partial)
-  }, [mode, selectedBenchmark, selectedBatchBenches, benchmarks, needsDocker])
+    return selectedBenchmarks.some(n => benchmarks.find(b => b.name === n)?.docker_partial)
+  }, [needsDocker, selectedBenchmarks, benchmarks])
+
+  // One composer, three execution shapes. The user never picks a "mode": the
+  // selection decides which endpoint is called, and the preview below says so.
+  const useQueue = selectedModels.length > 1 || loadModels
+  const execKind: 'queue' | 'batch' | 'single' = useQueue ? 'queue' : selectedBenchmarks.length === 1 ? 'single' : 'batch'
+  const runCount = selectedModels.length * selectedBenchmarks.length
 
   async function handleStart() {
-    if (mode !== 'model-queue' && !connection.selectedModel) { openError('No model selected', 'Connect and select a model first.'); return }
-    const benchNames = mode === 'single' ? [selectedBenchmark] : selectedBatchBenches
-    if (!benchNames.length || (mode === 'single' && !selectedBenchmark)) { openError('No benchmark selected', 'Select at least one benchmark.'); return }
+    if (!selectedModels.length) { openError('No model selected', 'Connect and select at least one model first.'); return }
+    if (!selectedBenchmarks.length) { openError('No benchmark selected', 'Select at least one benchmark.'); return }
 
     try {
-      const { ok, issues, warnings } = await api.checkRunReadiness({ benchmarks: benchNames, quick_test: quickTest })
+      const { ok, issues, warnings } = await api.checkRunReadiness({ benchmarks: selectedBenchmarks, quick_test: quickTest })
       if (warnings?.length) {
         toast({ title: 'Heads up', description: warnings.map(w => w.message).join(' '), variant: 'default' })
       }
@@ -299,16 +332,22 @@ export default function RunBenchmarkTab() {
         return
       }
     } catch {}
+    const common = {
+      api_url: connection.apiUrl, api_key: connection.apiKey,
+      temperature: useCustomTemp ? temperature : undefined,
+      max_tokens: maxTokens, system_prompt: systemPrompt, quick_test: quickTest,
+      disable_repetition_detection: disableRepDetection,
+      context_length: contextLength, stream_timeout: streamTimeout, stream_retries: streamRetries,
+    }
     try {
-      if (mode === 'model-queue') {
-        if (!selectedQueueModels.length || !selectedBatchBenches.length) { setRunMsg('Select at least one model and one benchmark.'); return }
-        const r = await api.startModelQueue({ models: selectedQueueModels, benchmarks: selectedBatchBenches, api_url: connection.apiUrl, api_key: connection.apiKey, temperature: useCustomTemp ? temperature : undefined, max_tokens: maxTokens, system_prompt: systemPrompt, quick_test: quickTest, disable_repetition_detection: disableRepDetection, context_length: contextLength, stream_timeout: streamTimeout, stream_retries: streamRetries })
+      if (execKind === 'queue') {
+        const r = await api.startModelQueue({ models: selectedModels, benchmarks: selectedBenchmarks, ...common })
         dispatch({ type: 'SET_ACTIVE_RUN_ID', payload: null }); dispatch({ type: 'SET_ACTIVE_BATCH_ID', payload: null }); setRunMsg(r.message)
-      } else if (mode === 'batch' && selectedBatchBenches.length >= 2) {
-        const r = await api.startBatch({ model: connection.selectedModel, benchmarks: selectedBatchBenches, api_url: connection.apiUrl, api_key: connection.apiKey, temperature: useCustomTemp ? temperature : undefined, max_tokens: maxTokens, system_prompt: systemPrompt, quick_test: quickTest, disable_repetition_detection: disableRepDetection, context_length: contextLength, stream_timeout: streamTimeout, stream_retries: streamRetries })
+      } else if (execKind === 'batch') {
+        const r = await api.startBatch({ model: selectedModels[0], benchmarks: selectedBenchmarks, ...common })
         if (r.run_id) dispatch({ type:'SET_ACTIVE_RUN_ID', payload:r.run_id}); if (r.batch_id) dispatch({ type:'SET_ACTIVE_BATCH_ID', payload:r.batch_id}); setRunMsg(r.message)
       } else {
-        const r = await api.startRun({ model: connection.selectedModel, benchmark: selectedBenchmark, api_url: connection.apiUrl, api_key: connection.apiKey, temperature: useCustomTemp ? temperature : undefined, max_tokens: maxTokens, system_prompt: systemPrompt, quick_test: quickTest, disable_repetition_detection: disableRepDetection, context_length: contextLength, stream_timeout: streamTimeout, stream_retries: streamRetries })
+        const r = await api.startRun({ model: selectedModels[0], benchmark: selectedBenchmarks[0], ...common })
         dispatch({ type:'SET_ACTIVE_RUN_ID', payload:r.run_id}); dispatch({ type:'SET_ACTIVE_BATCH_ID', payload:null}); setRunMsg(r.message)
       }
     } catch (e:any) { openError('Failed to start', e.message) }
@@ -323,7 +362,14 @@ export default function RunBenchmarkTab() {
   async function handleQueueResume(runId:number){ try{ const r=await api.resumeRun(runId,{}); setRunMsg(r.status)}catch{ setRunMsg('Resume failed')} }
 
   const displayStatus = liveOverride || localRunStatus
-  const selBenchMeta = benchmarks.find(b => b.name === selectedBenchmark)
+  const selBenchMeta = benchmarks.find(b => b.name === selectedBenchmarks[0])
+  const planLabel = !selectedModels.length || !selectedBenchmarks.length
+    ? 'Select models and benchmarks to build a run plan'
+    : execKind === 'queue'
+    ? `Model queue — ${selectedModels.length} model${selectedModels.length === 1 ? '' : 's'} × ${selectedBenchmarks.length} benchmark${selectedBenchmarks.length === 1 ? '' : 's'} (${runCount} runs, loads/unloads each model)`
+    : execKind === 'batch'
+      ? `Batch — 1 model × ${selectedBenchmarks.length} benchmarks (${runCount} runs, sequential)`
+      : `Single run — 1 model × 1 benchmark`
 
   return (
     <div className="max-w-[1680px] w-full">
@@ -336,15 +382,10 @@ export default function RunBenchmarkTab() {
           </div>
           {needsDocker && (dockerReady ? <Badge variant="success">✓ Docker ready</Badge> : <Badge variant="warning">🐳 Docker required</Badge>)}
           {needsDockerPartial && <Badge variant="warning" title="Only some questions need Docker — the rest run without it">◐ Docker · partial</Badge>}
+          {needsVision && <Badge variant="secondary" title="Requires a vision-capable model">👁 Vision</Badge>}
           <span className="hidden sm:inline text-xs font-mono text-muted-foreground border px-2 py-1 rounded-full bg-card">ctx {contextWindow}</span>
         </div>
-        <div className="flex rounded-xl border bg-card p-1 gap-1">
-          {(['single','batch','model-queue'] as const).map(m => (
-            <button key={m} onClick={()=>setMode(m)} className={`px-3.5 py-1.5 text-xs font-semibold rounded-lg transition-colors ${mode===m ? 'bg-primary text-white shadow-sm' : 'text-muted-foreground hover:text-foreground hover:bg-muted'}`}>
-              {m==='single' ? 'Single' : m==='batch' ? 'Batch' : 'Model queue'}
-            </button>
-          ))}
-        </div>
+        <Badge variant="soft" className="text-[11px]">{planLabel}</Badge>
       </div>
 
       {/* workbench: picker on the left, live mission control on the right */}
@@ -352,75 +393,56 @@ export default function RunBenchmarkTab() {
       <div className="space-y-5 min-w-0">
       <Card>
         <CardHeader>
-          <CardTitle className="text-[14px]">
-            {mode==='single' ? 'Run a benchmark' : mode==='batch' ? 'Batch — one model, many benchmarks' : 'Model queue — many models × many benchmarks'}
-            {mode==='batch' && selectedBatchBenches.length>0 && <Badge variant="soft" className="ml-2">{selectedBatchBenches.length} selected</Badge>}
-            {mode==='model-queue' && <Badge variant="soft" className="ml-2">{selectedQueueModels.length} models · {selectedBatchBenches.length} benchmarks</Badge>}
-          </CardTitle>
+          <CardTitle className="text-[14px]">Run plan</CardTitle>
           <CardDescription>
-            {mode==='single' && selBenchMeta ? `${selBenchMeta.category} · ${selBenchMeta.samples.toLocaleString()} samples · ${selBenchMeta.short}` : null}
-            {mode==='batch' ? 'Runs benchmarks sequentially with live ETA and per-benchmark accuracy.' : null}
-            {mode==='model-queue' ? 'Loads each model, runs all selected benchmarks, then unloads — fully automatic.' : null}
+            Pick one or more models and one or more benchmarks. Execution follows the selection:
+            one of each runs directly, many benchmarks run as a batch, many models run as a
+            load → run → unload queue.
+            {selBenchMeta ? ` First benchmark: ${selBenchMeta.category} · ${selBenchMeta.samples.toLocaleString()} samples.` : null}
           </CardDescription>
         </CardHeader>
         <CardContent className="space-y-5">
           <div className="grid grid-cols-1 lg:grid-cols-[360px_1fr] gap-5">
             {/* model */}
             <div className="space-y-3">
-              <div className="text-[11px] font-semibold tracking-widest uppercase text-muted-foreground">{mode==='model-queue' ? 'Models' : 'Model'}</div>
-              {mode==='model-queue' ? (
-                <div className="space-y-2">
-                  <Input placeholder="Filter models…" value={modelSearch} onChange={e=>setModelSearch(e.target.value)} className="h-8 text-xs" />
-                  <div className="max-h-[220px] overflow-auto rounded-lg border divide-y bg-card">
-                    {(modelSearch ? connection.models.filter(m=>m.toLowerCase().includes(modelSearch.toLowerCase())) : connection.models).map(m=>(
-                      <label key={m} className={`flex items-center gap-2 px-3 py-2 text-xs cursor-pointer ${selectedQueueModels.includes(m) ? 'bg-primary/10' : 'hover:bg-muted/50'}`}>
-                        <input type="checkbox" checked={selectedQueueModels.includes(m)} onChange={e=> e.target.checked ? setSelectedQueueModels(p=>[...p,m]) : setSelectedQueueModels(p=>p.filter(x=>x!==m))} className="rounded" />
-                        <span className="truncate font-mono">{m}</span>
-                      </label>
-                    ))}
-                    {!connection.models.length && <div className="text-xs text-muted-foreground p-4 text-center">No models — connect first</div>}
-                  </div>
-                  <div className="flex gap-2">
-                    <Button variant="outline" size="xs" className="flex-1" onClick={()=>setSelectedQueueModels([...connection.models])}>Select all</Button>
-                    <Button variant="outline" size="xs" className="flex-1" onClick={()=>setSelectedQueueModels([])}>Clear</Button>
-                  </div>
+              <div className="flex items-center justify-between">
+                <div className="text-[11px] font-semibold tracking-widest uppercase text-muted-foreground">Models</div>
+                <span className="text-xs text-muted-foreground font-mono">{selectedModels.length} selected</span>
+              </div>
+              <div className="space-y-2">
+                <Input placeholder="Filter models…" value={modelSearch} onChange={e=>setModelSearch(e.target.value)} className="h-8 text-xs" />
+                <div className="max-h-[220px] overflow-auto rounded-lg border divide-y bg-card">
+                  {(modelSearch ? connection.models.filter(m=>m.toLowerCase().includes(modelSearch.toLowerCase())) : connection.models).map(m=>(
+                    <label key={m} className={`flex items-center gap-2 px-3 py-2 text-xs cursor-pointer ${selectedModels.includes(m) ? 'bg-primary/10' : 'hover:bg-muted/50'}`}>
+                      <input type="checkbox" checked={selectedModels.includes(m)} onChange={e=>toggleModel(m, e.target.checked)} className="rounded" />
+                      <span className="truncate font-mono">{m}</span>
+                    </label>
+                  ))}
+                  {!connection.models.length && <div className="text-xs text-muted-foreground p-4 text-center">No models — connect first</div>}
                 </div>
-              ) : (
-                <>
-                  <select className="flex h-9 w-full rounded-lg border bg-card px-3 text-sm" value={connection.selectedModel} onChange={e=>dispatch({ type:'SET_CONNECTION', payload:{ selectedModel:e.target.value }})} disabled={!connection.connected}>
-                    {connection.models.map(m=><option key={m} value={m}>{m}</option>)}
-                    {!connection.models.length && <option value="">No model — connect first</option>}
-                  </select>
-                  <label className="flex items-center gap-2 text-xs text-muted-foreground cursor-pointer">
-                    <input type="checkbox" checked={quickTest} onChange={e=>setQuickTest(e.target.checked)} className="rounded" />
-                    Quick test — 5 samples per benchmark
-                  </label>
-                </>
-              )}
-              {mode==='model-queue' && selectedQueueModels.length > 0 && (
+                <div className="flex gap-2">
+                  <Button variant="outline" size="xs" className="flex-1" onClick={selectAllModels}>Select all</Button>
+                  <Button variant="outline" size="xs" className="flex-1" onClick={clearModels}>Clear</Button>
+                </div>
+              </div>
+              {selectedModels.length > 0 && (
                 <div className="rounded-lg border border-dashed border-border bg-muted/30 px-2.5 py-2 space-y-1.5">
                   <div className="flex items-center justify-between gap-2">
                     <div className="text-[10px] font-semibold uppercase tracking-widest text-muted-foreground">Order of execution <span className="normal-case font-medium">— click ↑↓ to change</span></div>
-                    <button type="button" onClick={sortQueueModelsAZ} className="text-[10px] font-semibold text-primary hover:underline whitespace-nowrap">Sort A–Z</button>
+                    <button type="button" onClick={sortModelsAZ} className="text-[10px] font-semibold text-primary hover:underline whitespace-nowrap">Sort A–Z</button>
                   </div>
                   <div className="flex flex-wrap gap-1.5">
-                    {selectedQueueModels.map((name, i) => (
+                    {selectedModels.map((name, i) => (
                       <span key={name} className="inline-flex items-center gap-1 rounded-full border bg-card pl-1.5 pr-1 py-0.5 text-[10px] font-semibold">
                         <span className="font-mono text-muted-foreground">{i + 1}.</span>
                         <span className="max-w-[190px] truncate" title={name}>{name}</span>
-                        <button type="button" aria-label={`Move ${name} up`} disabled={i === 0} onClick={() => moveQueueModel(i, -1)} className="w-4 h-4 inline-flex items-center justify-center rounded-full text-muted-foreground hover:text-foreground hover:bg-muted disabled:opacity-30 disabled:pointer-events-none">↑</button>
-                        <button type="button" aria-label={`Move ${name} down`} disabled={i === selectedQueueModels.length - 1} onClick={() => moveQueueModel(i, 1)} className="w-4 h-4 inline-flex items-center justify-center rounded-full text-muted-foreground hover:text-foreground hover:bg-muted disabled:opacity-30 disabled:pointer-events-none">↓</button>
-                        <button type="button" aria-label={`Remove ${name}`} onClick={() => setSelectedQueueModels(p => p.filter(x => x !== name))} className="w-4 h-4 inline-flex items-center justify-center rounded-full text-muted-foreground hover:text-red-600 hover:bg-muted">✕</button>
+                        <button type="button" aria-label={`Move ${name} up`} disabled={i === 0} onClick={() => moveModel(i, -1)} className="w-4 h-4 inline-flex items-center justify-center rounded-full text-muted-foreground hover:text-foreground hover:bg-muted disabled:opacity-30 disabled:pointer-events-none">↑</button>
+                        <button type="button" aria-label={`Move ${name} down`} disabled={i === selectedModels.length - 1} onClick={() => moveModel(i, 1)} className="w-4 h-4 inline-flex items-center justify-center rounded-full text-muted-foreground hover:text-foreground hover:bg-muted disabled:opacity-30 disabled:pointer-events-none">↓</button>
+                        <button type="button" aria-label={`Remove ${name}`} onClick={() => toggleModel(name, false)} className="w-4 h-4 inline-flex items-center justify-center rounded-full text-muted-foreground hover:text-red-600 hover:bg-muted">✕</button>
                       </span>
                     ))}
                   </div>
                 </div>
-              )}
-              {mode==='model-queue' && (
-                <label className="flex items-center gap-2 text-xs text-muted-foreground cursor-pointer">
-                  <input type="checkbox" checked={quickTest} onChange={e=>setQuickTest(e.target.checked)} className="rounded" />
-                  Quick test (5 per benchmark)
-                </label>
               )}
             </div>
 
@@ -428,7 +450,7 @@ export default function RunBenchmarkTab() {
             <div className="space-y-3">
               <div className="flex items-center justify-between">
                 <div className="text-[11px] font-semibold tracking-widest uppercase text-muted-foreground">Benchmarks</div>
-                {(mode==='batch'||mode==='model-queue') && <span className="text-xs text-muted-foreground font-mono">{selectedBatchBenches.length} selected</span>}
+                <span className="text-xs text-muted-foreground font-mono">{selectedBenchmarks.length} selected</span>
               </div>
               <div className="flex flex-wrap gap-1.5">
                 {categories.map(cat=>(
@@ -436,65 +458,69 @@ export default function RunBenchmarkTab() {
                 ))}
               </div>
               <Input placeholder="Search benchmarks…" value={benchSearch} onChange={e=>setBenchSearch(e.target.value)} className="h-8 text-xs" />
-              {mode==='single' ? (
-                <div className="space-y-2">
-                  <select aria-label="Benchmark" className="flex h-9 w-full rounded-lg border bg-card px-3 text-sm" value={selectedBenchmark} onChange={e=>setSelectedBenchmark(e.target.value)}>
-                    {filteredBenches.map(b=><option key={b.name} value={b.name}>{b.name} — {b.short} · {b.samples.toLocaleString()} {b.docker ? '🐳':(b.docker_partial ? '◐':'')}</option>)}
-                  </select>
-                  {selBenchMeta && (
-                    <div className="flex flex-wrap items-center gap-2 text-xs px-3 py-2 rounded-lg border bg-muted/40">
-                      <Badge variant="outline" className="text-[11px]">{selBenchMeta.category}</Badge>
-                      <span className="font-mono">{selBenchMeta.samples.toLocaleString()} samples</span>
-                      {selBenchMeta.docker && <Badge variant="warning" className="text-[11px]">Docker</Badge>}
-                      {!selBenchMeta.docker && selBenchMeta.docker_partial && <Badge variant="warning" className="text-[11px]" title="Only some questions need Docker — the rest run without it">Docker · partial</Badge>}
-                      <span className="ml-auto text-muted-foreground truncate hidden sm:inline">{selBenchMeta.short}</span>
-                    </div>
-                  )}
-                </div>
-              ) : (
-                <>
-                {(mode==='batch' || mode==='model-queue') && selectedBatchBenches.length > 0 && (
-                  <div className="rounded-lg border border-dashed border-border bg-muted/30 px-2.5 py-2 space-y-1.5">
-                    <div className="flex items-center justify-between gap-2">
-                      <div className="text-[10px] font-semibold uppercase tracking-widest text-muted-foreground">Order of execution <span className="normal-case font-medium">— click ↑↓ to change</span></div>
-                      <button type="button" onClick={sortBatchBenchesAZ} className="text-[10px] font-semibold text-primary hover:underline whitespace-nowrap">Sort A–Z</button>
-                    </div>
-                    <div className="flex flex-wrap gap-1.5">
-                      {selectedBatchBenches.map((name, i) => (
-                        <span key={name} className="inline-flex items-center gap-1 rounded-full border bg-card pl-1.5 pr-1 py-0.5 text-[10px] font-semibold">
-                          <span className="font-mono text-muted-foreground">{i + 1}.</span>
-                          <span className="max-w-[190px] truncate" title={name}>{name}</span>
-                          <button type="button" aria-label={`Move ${name} up`} disabled={i === 0} onClick={() => moveBatchBench(i, -1)} className="w-4 h-4 inline-flex items-center justify-center rounded-full text-muted-foreground hover:text-foreground hover:bg-muted disabled:opacity-30 disabled:pointer-events-none">↑</button>
-                          <button type="button" aria-label={`Move ${name} down`} disabled={i === selectedBatchBenches.length - 1} onClick={() => moveBatchBench(i, 1)} className="w-4 h-4 inline-flex items-center justify-center rounded-full text-muted-foreground hover:text-foreground hover:bg-muted disabled:opacity-30 disabled:pointer-events-none">↓</button>
-                          <button type="button" aria-label={`Remove ${name}`} onClick={() => setSelectedBatchBenches(p => p.filter(x => x !== name))} className="w-4 h-4 inline-flex items-center justify-center rounded-full text-muted-foreground hover:text-red-600 hover:bg-muted">✕</button>
-                        </span>
-                      ))}
-                    </div>
+              {selectedBenchmarks.length > 0 && (
+                <div className="rounded-lg border border-dashed border-border bg-muted/30 px-2.5 py-2 space-y-1.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="text-[10px] font-semibold uppercase tracking-widest text-muted-foreground">Order of execution <span className="normal-case font-medium">— click ↑↓ to change</span></div>
+                    <button type="button" onClick={sortBenchmarksAZ} className="text-[10px] font-semibold text-primary hover:underline whitespace-nowrap">Sort A–Z</button>
                   </div>
-                )}
-                <div className="max-h-[260px] overflow-auto rounded-lg border divide-y bg-card">
-                  {filteredBenches.map(b=>{
-                    const checked = selectedBatchBenches.includes(b.name)
-                    return (
-                      <label key={b.name} className={`flex items-center gap-3 px-3 py-2 cursor-pointer ${checked? 'bg-primary/10' : 'hover:bg-muted/50'}`}>
-                        <input type="checkbox" checked={checked} onChange={e=> e.target.checked ? setSelectedBatchBenches(p=>[...p,b.name]) : setSelectedBatchBenches(p=>p.filter(x=>x!==b.name))} className="rounded" />
-                        <div className="min-w-0 flex-1">
-                          <div className="flex items-center gap-1.5">
-                            <span className="text-xs font-semibold truncate">{b.name}</span>
-                            <Badge variant="outline" className="text-[10px] hidden sm:inline-flex">{b.category}</Badge>
-                            {b.docker && <span className="text-[11px]">🐳</span>}
-                            {!b.docker && b.docker_partial && <span className="text-[11px]" title="Docker needed for some questions only">◐</span>}
-                          </div>
-                          <div className="text-[11px] text-muted-foreground truncate">{b.short} · {b.samples.toLocaleString()}</div>
-                        </div>
-                      </label>
-                    )
-                  })}
-                  {!filteredBenches.length && <div className="text-xs text-muted-foreground p-4 text-center">No benchmarks match.</div>}
+                  <div className="flex flex-wrap gap-1.5">
+                    {selectedBenchmarks.map((name, i) => (
+                      <span key={name} className="inline-flex items-center gap-1 rounded-full border bg-card pl-1.5 pr-1 py-0.5 text-[10px] font-semibold">
+                        <span className="font-mono text-muted-foreground">{i + 1}.</span>
+                        <span className="max-w-[190px] truncate" title={name}>{name}</span>
+                        <button type="button" aria-label={`Move ${name} up`} disabled={i === 0} onClick={() => moveBenchmark(i, -1)} className="w-4 h-4 inline-flex items-center justify-center rounded-full text-muted-foreground hover:text-foreground hover:bg-muted disabled:opacity-30 disabled:pointer-events-none">↑</button>
+                        <button type="button" aria-label={`Move ${name} down`} disabled={i === selectedBenchmarks.length - 1} onClick={() => moveBenchmark(i, 1)} className="w-4 h-4 inline-flex items-center justify-center rounded-full text-muted-foreground hover:text-foreground hover:bg-muted disabled:opacity-30 disabled:pointer-events-none">↓</button>
+                        <button type="button" aria-label={`Remove ${name}`} onClick={() => setSelectedBenchmarks(p => p.filter(x => x !== name))} className="w-4 h-4 inline-flex items-center justify-center rounded-full text-muted-foreground hover:text-red-600 hover:bg-muted">✕</button>
+                      </span>
+                    ))}
+                  </div>
                 </div>
-                </>
               )}
+              {selBenchMeta && (
+                <div className="flex flex-wrap items-center gap-2 text-xs px-3 py-2 rounded-lg border bg-muted/40">
+                  <Badge variant="outline" className="text-[11px]">{selBenchMeta.category}</Badge>
+                  <span className="font-mono">{selBenchMeta.samples.toLocaleString()} samples</span>
+                  {selBenchMeta.docker && <Badge variant="warning" className="text-[11px]">Docker</Badge>}
+                  {!selBenchMeta.docker && selBenchMeta.docker_partial && <Badge variant="warning" className="text-[11px]" title="Only some questions need Docker — the rest run without it">Docker · partial</Badge>}
+                  {selBenchMeta.vision && <Badge variant="secondary" className="text-[11px]">Vision</Badge>}
+                  <span className="ml-auto text-muted-foreground truncate hidden sm:inline">{selBenchMeta.short}</span>
+                </div>
+              )}
+              <div className="max-h-[260px] overflow-auto rounded-lg border divide-y bg-card">
+                {filteredBenches.map(b=>{
+                  const checked = selectedBenchmarks.includes(b.name)
+                  return (
+                    <label key={b.name} className={`flex items-center gap-3 px-3 py-2 cursor-pointer ${checked? 'bg-primary/10' : 'hover:bg-muted/50'}`}>
+                      <input type="checkbox" checked={checked} onChange={e=> e.target.checked ? setSelectedBenchmarks(p=>[...p,b.name]) : setSelectedBenchmarks(p=>p.filter(x=>x!==b.name))} className="rounded" />
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center gap-1.5">
+                          <span className="text-xs font-semibold truncate">{b.name}</span>
+                          <Badge variant="outline" className="text-[10px] hidden sm:inline-flex">{b.category}</Badge>
+                          {b.docker && <span className="text-[11px]">🐳</span>}
+                          {!b.docker && b.docker_partial && <span className="text-[11px]" title="Docker needed for some questions only">◐</span>}
+                          {b.vision && <span className="text-[11px]" title="Requires a vision-capable model">👁</span>}
+                        </div>
+                        <div className="text-[11px] text-muted-foreground truncate">{b.short} · {b.samples.toLocaleString()}</div>
+                      </div>
+                    </label>
+                  )
+                })}
+                {!filteredBenches.length && <div className="text-xs text-muted-foreground p-4 text-center">No benchmarks match.</div>}
+              </div>
             </div>
+          </div>
+
+          {/* run-wide toggles (shared by all execution shapes) */}
+          <div className="flex flex-wrap items-center gap-x-6 gap-y-2 rounded-lg border bg-muted/30 px-3 py-2">
+            <label className="flex items-center gap-2 text-xs text-muted-foreground cursor-pointer">
+              <input type="checkbox" checked={quickTest} onChange={e=>setQuickTest(e.target.checked)} className="rounded" />
+              Quick test — 5 samples per benchmark
+            </label>
+            <label className="flex items-center gap-2 text-xs text-muted-foreground cursor-pointer" title="Load each selected model, run every benchmark, then unload it. Automatically used when more than one model is selected.">
+              <input type="checkbox" checked={loadModels || selectedModels.length > 1} onChange={e=>setLoadModels(e.target.checked)} disabled={selectedModels.length > 1} className="rounded" />
+              Load models before running <span className="text-[10px] opacity-70">(unload after)</span>
+            </label>
           </div>
 
           {/* advanced */}
@@ -555,30 +581,19 @@ export default function RunBenchmarkTab() {
 
           {/* actions */}
           <div className="flex flex-wrap items-center gap-3 pt-1">
-            {mode!=='model-queue' ? (
-              <>
-                <Button size="lg" onClick={handleStart} disabled={!connection.connected || (mode==='batch' && selectedBatchBenches.length < 2)} className="min-w-[170px]">
-                  {mode==='batch' ? `Start batch (${selectedBatchBenches.length})` : 'Start benchmark'}
-                </Button>
-                {!connection.connected && <span className="text-xs text-amber-700 dark:text-amber-400">Connect a model first (⌘1) to enable Start.</span>}
-                {connection.connected && mode==='batch' && selectedBatchBenches.length < 2 && <span className="text-xs text-amber-700 dark:text-amber-400">Select at least 2 benchmarks</span>}
-              </>
-            ) : (
-              <>
-                <Button size="lg" onClick={handleStart} disabled={!connection.connected || !selectedQueueModels.length || !selectedBatchBenches.length} className="min-w-[210px]">
-                  Start queue ({selectedQueueModels.length}×{selectedBatchBenches.length})
-                </Button>
-                {(!selectedQueueModels.length || !selectedBatchBenches.length) && <span className="text-xs text-muted-foreground">Select models + benchmarks</span>}
-              </>
-            )}
-            {mode!=='model-queue' && activeRunId && (
+            <Button size="lg" onClick={handleStart} disabled={!connection.connected || !selectedModels.length || !selectedBenchmarks.length} className="min-w-[210px]">
+              {execKind === 'queue' ? `Start queue (${selectedModels.length}×${selectedBenchmarks.length})` : execKind === 'batch' ? `Start batch (${selectedBenchmarks.length})` : 'Start benchmark'}
+            </Button>
+            {!connection.connected && <span className="text-xs text-amber-700 dark:text-amber-400">Connect a model first (⌘1) to enable Start.</span>}
+            {connection.connected && (!selectedModels.length || !selectedBenchmarks.length) && <span className="text-xs text-muted-foreground">Select models + benchmarks</span>}
+            {activeRunId && (
               <div className="flex gap-1.5">
-                <Button variant="outline" size="sm" onClick={handlePause} title="Pause" aria-label="Pause run">⏸</Button>
-                <Button variant="outline" size="sm" onClick={handleResume} title="Resume" aria-label="Resume run">▶</Button>
-                <Button variant="destructive" size="sm" onClick={()=>setHaltConfirmOpen(true)} aria-label="Halt run">⏹ Halt</Button>
+                <Button variant="outline" size="sm" onClick={handlePause} title="Pause this run" aria-label="Pause run">⏸</Button>
+                <Button variant="outline" size="sm" onClick={handleResume} title="Resume this run" aria-label="Resume run">▶</Button>
+                <Button variant="destructive" size="sm" onClick={()=>setHaltConfirmOpen(true)} aria-label="Halt run">⏹ Halt run</Button>
               </div>
             )}
-            {mode==='model-queue' && queueState && !['completed','failed','idle','halted'].includes(queueState.status as string) && (
+            {queueState && !['completed','failed','idle','halted'].includes(queueState.status as string) && (
               <div className="flex gap-1.5">
                 {!!queueState.run_id && (
                   <>
@@ -603,7 +618,7 @@ export default function RunBenchmarkTab() {
 
       {/* mission-control column: queue, run progress, batch ETA — sticky on wide screens */}
       <aside className="space-y-5 min-w-0 xl:sticky xl:top-[4.5rem]" aria-label="Run status">
-      {mode==='model-queue' && queueState && ['running','pending','loading','paused','halted','completed','failed'].includes(queueState.status as string) && (
+      {queueState && ['running','pending','loading','paused','halted','completed','failed'].includes(queueState.status as string) && (
         <Card>
           <CardHeader className="pb-3">
             <CardTitle className="text-sm flex items-center gap-2">
@@ -639,7 +654,7 @@ export default function RunBenchmarkTab() {
         </Card>
       )}
 
-      {mode!=='model-queue' && displayStatus && (
+      {displayStatus && (
         <Card>
           <CardHeader className="pb-3">
             <CardTitle className="text-sm flex items-center gap-2">
@@ -677,7 +692,7 @@ export default function RunBenchmarkTab() {
         </Card>
       )}
 
-      {mode!=='model-queue' && activeBatchData && (
+      {activeBatchData && (
         <Card>
           <CardHeader className="pb-3">
             <CardTitle className="text-sm flex items-center gap-2">

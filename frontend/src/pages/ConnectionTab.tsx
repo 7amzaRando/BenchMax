@@ -283,6 +283,7 @@ export default function ConnectionTab() {
                     <th className="text-left px-3 py-2.5 font-semibold">Status</th>
                     <th className="text-left px-3 py-2.5 font-semibold hidden md:table-cell">Samples</th>
                     <th className="text-center px-3 py-2.5 font-semibold">Docker</th>
+                    <th className="text-center px-3 py-2.5 font-semibold">Vision</th>
                     <th className="text-left px-3 py-2.5 font-semibold">Action</th>
                   </tr>
                 </thead>
@@ -298,6 +299,7 @@ export default function ConnectionTab() {
                       </td>
                       <td className="px-3 py-2.5 font-mono text-xs text-muted-foreground hidden md:table-cell">{d.Samples}</td>
                       <td className="px-3 py-2.5 text-center text-xs">{(d as any).Docker ? '🐳' : '—'}</td>
+                      <td className="px-3 py-2.5 text-center text-xs" title="Requires a vision-capable model">{(d as any).Vision ? '👁' : '—'}</td>
                       <td className="px-3 py-2.5">
                         {d.Installed === '✅' ? (
                           <span className="inline-flex items-center gap-1.5 text-xs text-emerald-700 dark:text-emerald-400 font-medium" title="Installed">

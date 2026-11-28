@@ -59,7 +59,7 @@ BENCHMARK_META: dict[str, dict] = {
     "BFCL":             {"category": "Tool-Use",     "docker": False, "samples": 4696,  "short": "Function calling"},
     "UncensorBench":    {"category": "Safety",       "docker": False, "samples": 150,   "short": "Safety / refusal"},
     "Aider Polyglot":   {"category": "Coding",       "docker": True,  "samples": 225,   "short": "Multi-lang editing"},
-    "MMMU-Pro":         {"category": "Vision",       "docker": False, "samples": 1200,  "short": "Multimodal MCQ"},
+    "MMMU-Pro":         {"category": "Vision",       "docker": False, "samples": 1200,  "short": "Multimodal MCQ", "vision": True},
     "LiveBench":        {"category": "Composite",    "docker": False, "docker_partial": True, "samples": 1436,  "short": "Meta-benchmark (coding needs Docker)"},
     "LiveCodeBench":    {"category": "Coding",       "docker": True,  "samples": 175,   "short": "Live code gen"},
     "BenchMax Personal":{"category": "Composite",    "docker": False, "samples": 100,   "short": "Composite BMS"},
@@ -76,7 +76,11 @@ BENCHMARK_META: dict[str, dict] = {
     "CommonSenseQA":    {"category": "Knowledge",    "docker": False, "samples": 1221,  "short": "Commonsense QA"},
     "Long Context Memory":{"category": "Long-Context","docker": False,"samples": 1542,  "short": "Memory recall"},
     "NIAHS":            {"category": "Long-Context", "docker": False, "samples": 3,     "short": "Needle-in-haystack", "runtime_generated": True},
-    "GAIA":             {"category": "Tool-Use",     "docker": False, "samples": 165,   "short": "Agentic multi-turn"},
+    # GAIA: image-attachment tasks pass base64 images to the model in gaia.py's
+    # evaluate_turn (images=[...]), so flag it as vision too — text-only models
+    # cannot answer those tasks. Other GAIA tasks remain text-only; missing or
+    # audio attachments are skipped before any image is sent.
+    "GAIA":             {"category": "Tool-Use",     "docker": False, "samples": 165,   "short": "Agentic multi-turn", "vision": True},
     "Tau3-Airline":   {"category": "Tool-Use",     "docker": False, "samples": 50,    "short": "Airline customer-service agent"},
     "BenchMax ToolCall": {"category": "Tool-Use",    "docker": False, "samples": 100,   "short": "Multi-call company planning"},
     "ZebraLogic":        {"category": "Reasoning",  "docker": False, "samples": 1000,  "short": "Logic-grid constraint puzzles"},

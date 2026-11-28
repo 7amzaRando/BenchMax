@@ -32,6 +32,9 @@ async def test_benchmarks(client):
     names = [b["name"] for b in data["benchmarks"]]
     for required in ("HumanEval", "HumanEval+", "MMLU-Pro", "TruthfulQA", "Tau3-Airline", "BenchMax ToolCall"):
         assert required in names
+    by_name = {b["name"]: b for b in data["benchmarks"]}
+    assert by_name["MMMU-Pro"]["vision"] is True
+    assert by_name["AIME"]["vision"] is False
 
 
 @pytest.mark.asyncio

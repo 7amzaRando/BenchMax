@@ -19,6 +19,15 @@ interface ChartRow {
 const fmtGB = (mb: number | null | undefined) =>
   mb == null ? 'n/a' : `${(mb / 1024).toFixed(1)} GB`
 
+/** Presentation only — the chart data stays numeric seconds (`dataKey="t"`). */
+export function formatElapsed(seconds: number): string {
+  if (seconds == null || !Number.isFinite(seconds) || seconds < 0) return '—'
+  if (seconds < 60) return `${Math.floor(seconds)}s`
+  if (seconds < 3600) return `${(seconds / 60).toFixed(1)}m`
+  if (seconds < 86400) return `${(seconds / 3600).toFixed(1)}h`
+  return `${(seconds / 86400).toFixed(1)}d`
+}
+
 export function RunTelemetryCharts({ runId }: { runId: number }) {
   const [telemetry, setTelemetry] = useState<api.RunTelemetry | null>(null)
   const [error, setError] = useState(false)
@@ -75,7 +84,7 @@ export function RunTelemetryCharts({ runId }: { runId: number }) {
     <div className="space-y-3">
       <div className="flex flex-wrap gap-2">
         <span className="text-[11px] text-muted-foreground self-center">
-          {samples} samples over {summary.duration_s.toFixed(0)}s{summary.gpu_name ? ` · ${summary.gpu_name}` : ''}
+          {samples} samples over {formatElapsed(summary.duration_s)}{summary.gpu_name ? ` · ${summary.gpu_name}` : ''}
         </span>
         {chips.map(([label, value]) => (
           <span key={label} className="inline-flex items-center gap-1 rounded-md border border-border bg-muted/40 px-2 py-1 text-[11px] font-mono text-foreground">
@@ -90,9 +99,9 @@ export function RunTelemetryCharts({ runId }: { runId: number }) {
             <ResponsiveContainer width="100%" height="100%">
               <LineChart data={rows}>
                 <CartesianGrid strokeDasharray="3 3" stroke="var(--chart-grid)" />
-                <XAxis dataKey="t" stroke="var(--chart-axis)" fontSize={10} />
+                <XAxis dataKey="t" stroke="var(--chart-axis)" fontSize={10} tickFormatter={formatElapsed} />
                 <YAxis stroke="var(--chart-axis)" fontSize={10} domain={[0, 100]} />
-                <Tooltip />
+                <Tooltip labelFormatter={formatElapsed} />
                 <Line type="monotone" dataKey="cpu" name="CPU %" stroke="var(--chart-tps)" dot={false} isAnimationActive={false} strokeWidth={1.5} />
                 <Line type="monotone" dataKey="ramPercent" name="RAM %" stroke="var(--chart-ttft)" dot={false} isAnimationActive={false} strokeWidth={1.5} />
               </LineChart>
@@ -100,14 +109,14 @@ export function RunTelemetryCharts({ runId }: { runId: number }) {
           </CardContent>
         </Card>
         <Card>
-          <CardHeader className="pb-2"><CardTitle className="text-sm">GPU load / temperature</CardTitle></CardHeader>
-          <CardContent className="h-40" role="img" aria-label="GPU load and temperature over the run">
+          <CardHeader className="pb-2"><CardTitle className="text-sm">GPU load</CardTitle></CardHeader>
+          <CardContent className="h-40" role="img" aria-label="GPU load over the run">
             <ResponsiveContainer width="100%" height="100%">
               <LineChart data={rows}>
                 <CartesianGrid strokeDasharray="3 3" stroke="var(--chart-grid)" />
-                <XAxis dataKey="t" stroke="var(--chart-axis)" fontSize={10} />
+                <XAxis dataKey="t" stroke="var(--chart-axis)" fontSize={10} tickFormatter={formatElapsed} />
                 <YAxis stroke="var(--chart-axis)" fontSize={10} domain={[0, 100]} />
-                <Tooltip />
+                <Tooltip labelFormatter={formatElapsed} />
                 <Line type="monotone" dataKey="gpuLoad" name="GPU load %" stroke="var(--chart-tps)" dot={false} isAnimationActive={false} strokeWidth={1.5} />
                 <Line type="monotone" dataKey="gpuTempC" name="GPU temp °C" stroke="var(--chart-ttft)" dot={false} isAnimationActive={false} strokeWidth={1.5} connectNulls />
               </LineChart>
@@ -120,9 +129,9 @@ export function RunTelemetryCharts({ runId }: { runId: number }) {
             <ResponsiveContainer width="100%" height="100%">
               <LineChart data={rows}>
                 <CartesianGrid strokeDasharray="3 3" stroke="var(--chart-grid)" />
-                <XAxis dataKey="t" stroke="var(--chart-axis)" fontSize={10} />
+                <XAxis dataKey="t" stroke="var(--chart-axis)" fontSize={10} tickFormatter={formatElapsed} />
                 <YAxis stroke="var(--chart-axis)" fontSize={10} />
-                <Tooltip />
+                <Tooltip labelFormatter={formatElapsed} />
                 {summary.vram_total_mb != null && (
                   <ReferenceLine y={summary.vram_total_mb} stroke="var(--chart-accuracy)" strokeDasharray="4 4" />
                 )}

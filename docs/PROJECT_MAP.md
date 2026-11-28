@@ -477,8 +477,9 @@ C:\Main\BenchMax\
 |---|---|
 | **Run** | One execution of one benchmark on one model. The unit of persistence (`runs` table). |
 | **Sample / task** | One scored item inside a run (`results` row, keyed by `task_id`). |
-| **Batch** | N runs started together for the current model; grouped by `batch_id`. |
-| **Model queue** | M models × N benchmarks, load→run→unload per model, unattended. |
+| **Run plan** | The Run tab's single composer: an ordered list of models × an ordered list of benchmarks. The selection decides the execution shape; there is no mode selector. |
+| **Batch** | N runs started together for one model; grouped by `batch_id`. Derived when one model and multiple benchmarks are selected in the Run plan. |
+| **Model queue** | M models × N benchmarks, load→run→unload per model, unattended. Derived when multiple models are selected (or "Load models before running" is checked) in the Run plan. |
 | **Quick Test** | 5-sample mini datasets for smoke-testing benchmarks. |
 | **BMS** | BenchMax Score — composite 0–100 from the Personal benchmark's 5 dimensions. |
 | **Effective accuracy** | Retry-chain-merged accuracy (latest result per `task_id` wins). Computed, never stored. |

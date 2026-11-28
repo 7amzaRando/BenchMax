@@ -251,7 +251,32 @@ export default function HistoryResultsTab({ onRerun }: { onRerun?: (model: strin
   const RESUMMABLE = ['PAUSED', 'HALTED', 'ERROR']
   async function handleResume(runId: number) {
     setLoadError(null)
-    try { const res = await api.resumeRun(runId, {}); const ok = !!res.status?.startsWith('Run ') && !res.status.includes('Cannot resume'); const queued = !!res.status?.includes('queued'); if (ok) toast({ title: queued ? 'Queued' : 'Resumed', description: res.status, variant: 'success' }); else toast({ title: 'Resume failed', description: res.status, variant: 'error' }); loadRuns(); loadResumeQueue() } catch { setLoadError('Failed to resume'); toast({ title: 'Resume failed', description: 'Unexpected error', variant: 'error' }) }
+    try {
+      const res = await api.resumeRun(runId, {})
+      const status = res.status || ''
+      // The endpoint returns "Run <id> …" only for accepted resumes; refusals
+      // ("Cannot resume …", "Run not found.") never carry that prefix. Match
+      // the whole prefix (including the id) rather than sniffing substrings.
+      const accepted = /^Run\s+(\d+)\b/.exec(status)
+      const queued = /\bqueued\b/i.test(status)
+      if (accepted && Number(accepted[1]) === runId) {
+        toast({ title: queued ? 'Queued' : 'Resumed', description: status, variant: 'success' })
+        // Point the Run tab at the resumed run immediately — queued (PENDING)
+        // resumes are absent from poll's active_runs, so adoption can't find them.
+        dispatch({ type: 'SET_ACTIVE_RUN_ID', payload: runId })
+        // A resumed batch names its (short) batch id in the status text; clear
+        // any batch left over from a previously selected run otherwise.
+        const batchMatch = /\bbatch\s+([0-9a-fA-F-]{8})\b/i.exec(status)
+        dispatch({ type: 'SET_ACTIVE_BATCH_ID', payload: batchMatch ? batchMatch[1] : null })
+      } else {
+        toast({ title: 'Resume failed', description: res.status, variant: 'error' })
+      }
+      loadRuns()
+      loadResumeQueue()
+    } catch {
+      setLoadError('Failed to resume')
+      toast({ title: 'Resume failed', description: 'Unexpected error', variant: 'error' })
+    }
   }
   async function handleCancelQueued(runId: number) {
     try {

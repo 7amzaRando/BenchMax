@@ -3,7 +3,7 @@ import { render, screen, fireEvent, waitFor } from '@testing-library/react'
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import HistoryResultsTab from '@/pages/HistoryResultsTab'
 import { BenchMaxProvider, useApp } from '@/lib/context'
-import { loadHistory, loadRunDetails, getResumeQueue, cancelResume, moveQueuedResume } from '@/lib/api'
+import { loadHistory, loadRunDetails, getResumeQueue, cancelResume, moveQueuedResume, resumeRun } from '@/lib/api'
 
 vi.mock('@/lib/api', () => ({
   loadHistory: vi.fn(() => Promise.resolve({ runs: [] })),
@@ -71,6 +71,21 @@ describe('HistoryResultsTab', () => {
     fireEvent.click(checkbox.closest('[role="listitem"]')!)
     await waitFor(() => expect(vi.mocked(loadRunDetails)).toHaveBeenCalledWith(1, 200))
     expect(await screen.findByText('Run #1')).toBeInTheDocument()
+  })
+  it('targets the resumed run and named batch after a History resume', async () => {
+    const seedRuns = [
+      { 'Run ID': 5, Model: 'test-model', Benchmark: 'AIME', Status: 'PAUSED', Progress: '2/5', Accuracy: '0%', 'Avg TPS': '—', 'Avg TTFT': '—', 'Avg Tokens': 0, 'Total Tokens': 0, Created: '2026-11-01' },
+    ] as any
+    vi.mocked(loadHistory).mockResolvedValueOnce({ runs: seedRuns })
+    vi.mocked(resumeRun).mockResolvedValueOnce({ status: 'Run 5 queued behind the active run — it will start automatically. Batch deadbeef will continue with 2 remaining benchmark(s).' } as never)
+    function StateProbe() {
+      const { state } = useApp()
+      return <div><span data-testid="activeRunId">{String(state.activeRunId)}</span><span data-testid="activeBatchId">{String(state.activeBatchId)}</span></div>
+    }
+    renderWithProvider(<><StateProbe /><HistoryResultsTab /></>)
+    fireEvent.click(await screen.findByRole('button', { name: 'Resume run 5' }))
+    await waitFor(() => expect(screen.getByTestId('activeRunId').textContent).toBe('5'))
+    expect(screen.getByTestId('activeBatchId').textContent).toBe('deadbeef')
   })
   it('shows the queued-run strip, cancels and reorders via ↑↓', async () => {
     const seedRuns = [

@@ -6,6 +6,8 @@
 
 > **Reasoning models (`<think>` traces):** benchmarks always score the model's *final answer only* — the reasoning block is stripped before scoring, never graded. If a reasoning model spends its whole budget thinking and never emits an answer, the sample fails with `No answer — model output was cut off mid-thinking` and `scoring_details` carries `no_answer: true` (it is never scored on the thinking text). The diff view shows the final answer (with a cut-off marker if absent), not the thinking.
 
+> **Vision-capable model required (`👁`):** benchmarks flagged `vision: true` in `/api/benchmarks` send base64 image content to the model. **MMMU-Pro** sends an image on every task (1,200 tasks / 1,368 PNGs). **GAIA** sends images only for its image-attachment tasks; its other tasks are text-only, and missing or audio attachments are skipped before any image is sent. A text-only model cannot answer those samples. The Run tab marks these benchmarks with an `👁 Vision` badge (distinct from the orange Docker requirement badge), and the Connection tab's dataset table has a `Vision` column. All other benchmarks are text-only.
+
 | Benchmark | Category | Samples | Scoring Method |
 |-----------|----------|---------|----------------|
 | **HumanEval** | Code generation | 164 | `safe_executor` in Docker (`benchmax-sandbox`) |

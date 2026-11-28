@@ -164,6 +164,9 @@ test_*.py
 !tests/test_*.py
 debug_*.py
 scratch_*.py
+# Operator scratch pollers left under records/ (hardcoded paths, long loops)
+records/_poll_queue.py
+records/queue_status_updates.txt
 
 # GAIA validation attachments (license-gated, not redistributable)
 data/gaia_attachments/
