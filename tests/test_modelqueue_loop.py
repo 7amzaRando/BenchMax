@@ -4,8 +4,9 @@ Calls ``_run_model_queue_in_thread`` directly (via the ``backend.operations``
 facade) with a mocked client + FakeBench-style benchmark — no threads are
 spawned and no LLM calls are made. ``time.sleep`` is stubbed for speed.
 """
+import json
 import uuid
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 API_URL = "http://127.0.0.1:1234/v1"
 
@@ -244,3 +245,122 @@ class TestModelQueueLoop:
         assert "run_id" not in fresh
         for key in ("accuracy", "sample_progress", "total_samples", "avg_tps", "avg_ttft", "token_stats"):
             assert fresh.get(key) is None, key
+
+
+class TestQueueRunControls:
+    """Per-run controls on a live model queue must control the queue itself."""
+
+    def _seed_queue_run(self, status="RUNNING"):
+        from backend.database import Run, get_db
+        from backend.ops import state as _state
+
+        qid = str(uuid.uuid4())
+        with get_db() as db:
+            rec = Run(model_name="m-controls", benchmark_name="MMLU-Pro", status=status,
+                      batch_id=qid, total_samples=5, parameters="{}")
+            db.add(rec)
+            db.commit()
+            db.refresh(rec)
+            rid = rec.id
+        with _state._model_queue_lock:
+            _state._model_queue_state.update({
+                "queue_id": qid, "status": "running", "models": ["m-controls"],
+                "current_model_index": 0, "total_models": 1, "run_id": rid,
+                "message": "",
+            })
+        return qid, rid
+
+    def test_pause_and_resume_hold_the_queue_in_place(self):
+        from backend.database import Run, get_db
+        from backend.ops import state as _state
+        from backend.operations import get_model_queue_state, pause_run, resume_run
+
+        _qid, rid = self._seed_queue_run()
+        msg = pause_run(rid)
+        assert "Model queue paused" in msg
+        state = get_model_queue_state()
+        assert state["status"] == "paused" and state["run_id"] == rid
+        with _state._pause_events_lock:
+            assert _state._pause_events[rid].is_set()
+        with get_db() as db:
+            assert db.query(Run).filter(Run.id == rid).first().status == "PAUSED"
+
+        msg = resume_run(rid, api_url=API_URL)
+        assert "resumed in model queue" in msg
+        assert get_model_queue_state()["status"] == "running"
+        with _state._pause_events_lock:
+            assert not _state._pause_events[rid].is_set()
+        assert _state._resume_queue == []  # in-place resume never spawns a new thread
+        with get_db() as db:
+            assert db.query(Run).filter(Run.id == rid).first().status == "RUNNING"
+
+    def test_resumed_queue_run_loads_and_unloads_its_model(self):
+        from backend.database import Run, get_db
+        from backend.operations import _start_benchmark_thread
+
+        with get_db() as db:
+            rec = Run(model_name="m-resume-load", benchmark_name="MMLU-Pro", status="PENDING",
+                      total_samples=1, current_index=0,
+                      parameters=json.dumps({"model_queue": True, "quick_test": True}))
+            db.add(rec)
+            db.commit()
+            db.refresh(rec)
+            rid = rec.id
+
+        client = _FakeClient()
+
+        class _DoneBench:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            async def run_evaluation(self, run_id, params):
+                with get_db() as db:
+                    row = db.query(Run).filter(Run.id == run_id).first()
+                    if row:
+                        row.status = "COMPLETED"
+                        db.commit()
+
+        with patch("backend.ops.lifecycle._make_client", return_value=client), \
+             patch("backend.ops.lifecycle._instantiate_benchmark", side_effect=_DoneBench):
+            thread = _start_benchmark_thread(
+                rid, API_URL, "", None, 2048, "",
+                benchmark_name="MMLU-Pro", quick_test=True)
+            if thread is not None:
+                thread.join(timeout=10)
+        assert client.loaded == ["m-resume-load"]
+        assert client.unloaded == ["m-resume-load"]
+
+    def test_halt_run_in_live_queue_halts_the_queue(self):
+        from backend.database import Run, get_db
+        from backend.operations import get_model_queue_state, halt_run
+
+        _qid, rid = self._seed_queue_run()
+        msg = halt_run(rid)
+        assert msg.startswith(f"Run {rid} halted.")
+        assert get_model_queue_state()["status"] == "halted"
+        with get_db() as db:
+            rec = db.query(Run).filter(Run.id == rid).first()
+            assert rec.status == "HALTED"
+            assert rec.termination_reason == "halted"
+
+
+class TestOpenRunControlRace:
+    def test_open_run_does_not_resurrect_paused_run(self):
+        from backend.benchmarks.base import BaseBenchmark
+        from backend.database import Run
+
+        class _FakeBench(BaseBenchmark):
+            def load_dataset(self):
+                return [{"task_id": "t/0"}]
+
+            async def evaluate_sample(self, sample, params, model_name):
+                return {}
+
+        paused = Run(id=991, status="PAUSED", model_name="m", benchmark_name="MMLU-Pro",
+                     current_index=0, total_samples=1)
+        db = MagicMock()
+        db.query.return_value.filter.return_value.first.return_value = paused
+        bench = _FakeBench(db, MagicMock())
+        assert bench._open_run(991, {}) is None
+        assert paused.status == "PAUSED"
+        db.commit.assert_not_called()

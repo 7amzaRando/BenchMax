@@ -235,6 +235,13 @@ def _run_control_error(status: str, run_id: int):
     raise HTTPException(status_code=500, detail=status)
 
 
+def _queue_control_error(status: str):
+    """Map no-op model-queue commands to 409 instead of a cheerful HTTP 200."""
+    if status.startswith("No active model queue") or status.startswith("Model queue is already halting"):
+        raise HTTPException(status_code=409, detail=status)
+    return {"status": status}
+
+
 def _export_file_or_404(file_path, status: str, export_format: str, markdown: bool = False):
     """Shared export responder: file download on success, 404 otherwise.
 
@@ -437,7 +444,7 @@ def api_active_model_queue():
 def api_halt_model_queue():
     """Halt the currently running model queue and unload the active model."""
     status = halt_model_queue()
-    return {"status": status}
+    return _queue_control_error(status)
 
 
 @router.post("/model-queue/skip")
@@ -445,7 +452,7 @@ def api_halt_model_queue():
 def api_skip_model_queue():
     """Skip the currently running model and advance to the next in the queue."""
     status = skip_current_model()
-    return {"status": status}
+    return _queue_control_error(status)
 
 
 @router.post("/run/{run_id}/pause")

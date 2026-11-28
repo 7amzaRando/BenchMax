@@ -20,6 +20,12 @@ def _docker_daemon_running() -> bool:
         return False
 
 _halt_events: dict[int, threading.Event] = {}
+# Unlike halt, a pause inside a model queue must keep the benchmark thread
+# alive (and the model loaded) so resume continues on the same model. The
+# standard pause path exits the thread and uses a fresh thread on resume,
+# which would score against whatever model is loaded at that moment.
+_pause_events: dict[int, threading.Event] = {}
+_pause_events_lock = threading.Lock()
 _EMA_ALPHA = 0.15
 _LB_SUPABASE_KEY = ""
 _LB_API_URL = "https://bcbrrsghpynsvsxdsrjn.supabase.co/rest/v1/leaderboard"
@@ -92,3 +98,25 @@ def _clear_skip_model_flag() -> None:
 def _queue_halted() -> bool:
     with _model_queue_lock:
         return _model_queue_state.get("status") == "halted"
+
+# A model queue is "live" from the moment it is started until its worker
+# thread finishes its final cleanup (state resets to "idle").  "halted" and
+# "failed" are transient in-flight states, NOT idle: the worker may still be
+# finishing a sample or unloading a model.  Treating them as idle lets a second
+# queue or a resumed run race the GPU during that window.
+_MODEL_QUEUE_LIVE_STATUSES = frozenset(
+    {"running", "pending", "loading", "paused", "halted", "failed"})
+
+
+def model_queue_is_live() -> bool:
+    """True while a model-queue worker owns the GPU (including halt cleanup)."""
+    with _model_queue_lock:
+        return _model_queue_state.get("status") in _MODEL_QUEUE_LIVE_STATUSES
+
+
+def active_model_queue_id() -> str | None:
+    """Return the live queue id, or None when no queue worker is active."""
+    with _model_queue_lock:
+        if _model_queue_state.get("status") in _MODEL_QUEUE_LIVE_STATUSES:
+            return _model_queue_state.get("queue_id")
+    return None

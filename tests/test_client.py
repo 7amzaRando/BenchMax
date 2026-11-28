@@ -5,6 +5,7 @@ respx-style monkeypatched _get_client fakes. No LM Studio required.
 """
 import asyncio
 import json as _json
+import threading
 from unittest.mock import MagicMock
 
 from backend.lm_studio.client import LMStudioClient
@@ -470,6 +471,16 @@ class TestGenerateCompletion:
         assert out["prompt_tokens"] == 8
         assert out["response_tokens"] == 4
         assert out["elapsed_time"] >= 0.0
+
+    def test_halt_event_aborts_inflight_stream(self):
+        lines = [_content_chunk("Hello "), _content_chunk("world"), "data: [DONE]"]
+        c, _fake = self._client(lines)
+        halt = threading.Event()
+        halt.set()
+        c._halt_event = halt
+        out = _run(c.generate_completion("q", model_name="m"))
+        assert out["answer_content"] == ""  # aborted before any content
+        assert out["stop_reason"] == "halted"
 
     def test_reasoning_content_split(self):
         lines = [_content_chunk(None, reasoning="plan "),

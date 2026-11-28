@@ -16,6 +16,8 @@ from backend.ops.state import (  # noqa: E402
     _halt_events,
     _batch_lock,
     _halt_events_lock,
+    _pause_events,
+    _pause_events_lock,
     _model_queue_state,
     _model_queue_lock,
 )
@@ -179,6 +181,10 @@ def _run_model_queue_in_thread(
                         api_url, max_tokens, sys_prompt, temp, quick_test,
                         disable_rep_detection, context_length, stream_timeout, stream_retries,
                     )
+                    # Marks the row as model-queue-owned so a later standalone
+                    # resume loads/unloads the right model (the queue itself
+                    # is gone by then and cannot do it).
+                    mparams["model_queue"] = True
                     run = Run(
                         model_name=model_id,
                         benchmark_name=bn,
@@ -197,6 +203,16 @@ def _run_model_queue_in_thread(
 
             # Run benchmarks sequentially on this model
             for bi, bn in enumerate(benches):
+                if _queue_halted():
+                    break
+                # Pause can arrive in the gap between benchmarks (no thread
+                # waiting inside run_evaluation) — hold here until resumed.
+                while not _queue_halted():
+                    with _model_queue_lock:
+                        _paused = _model_queue_state.get("status") == "paused"
+                    if not _paused:
+                        break
+                    time.sleep(0.5)
                 if _queue_halted():
                     break
                 # NOTE: do NOT clear the skip flag here — clearing at iteration
@@ -237,8 +253,19 @@ def _run_model_queue_in_thread(
                             if halt_ev is None:
                                 halt_ev = threading.Event()
                                 _halt_events[run_rec.id] = halt_ev
+                            # A previous halt/skip must not kill this pass.
+                            halt_ev.clear()
+                        with _pause_events_lock:
+                            pause_ev = _pause_events.get(run_rec.id)
+                            if pause_ev is None:
+                                pause_ev = threading.Event()
+                                _pause_events[run_rec.id] = pause_ev
+                            pause_ev.clear()
                         params["_halt_event"] = halt_ev
-                        params_for_db = {k: v for k, v in params.items() if k != "_halt_event"}
+                        params["_pause_event"] = pause_ev
+                        client._halt_event = halt_ev
+                        params_for_db = {k: v for k, v in params.items()
+                                         if k not in ("_halt_event", "_pause_event")}
                         run_rec.set_parameters(params_for_db)
                         db2.commit()
 
@@ -376,6 +403,19 @@ def _run_model_queue_in_thread(
                 if _state._active_batch_id == qid:
                     _state._active_batch_id = None
                     _state._batch_start_time = None
+        # Per-run control events are one-shot: drop them so a future run with
+        # a reused row id can't inherit a stale halt/pause signal.
+        try:
+            with get_db() as db_ev:
+                ids = [r[0] for r in db_ev.query(Run.id).filter(Run.batch_id == queue_id).all()]
+            with _halt_events_lock:
+                for rid in ids:
+                    _halt_events.pop(rid, None)
+            with _pause_events_lock:
+                for rid in ids:
+                    _pause_events.pop(rid, None)
+        except Exception as e_ev:
+            logger.debug("Model queue control-event cleanup failed: %s", e_ev, exc_info=True)
         try:
             _run_async(client.aclose())
         except Exception as e_close:
@@ -431,11 +471,10 @@ def start_model_queue(
 
     # Refuse to start a second queue while one is live — otherwise two
     # queue threads would race to load different models onto the same GPU.
-    with _model_queue_lock:
-        status = _model_queue_state.get("status")
-        if status in ("running", "pending", "loading"):
+    if _state.model_queue_is_live():
+        with _model_queue_lock:
             current = _model_queue_state.get("models", ["?"])
-            return "", f"A model queue is already running ({current[0] if current else '?'}…). Halt it first."
+        return "", f"A model queue is already running ({current[0] if current else '?'}…). Halt it first."
 
     queue_id = str(uuid.uuid4())
     total_models = len(model_benchmarks)
@@ -504,7 +543,10 @@ def halt_model_queue() -> str:
     """
     qid = None
     with _model_queue_lock:
-        if _model_queue_state["status"] not in ("running", "pending"):
+        status = _model_queue_state["status"]
+        if status in ("halted", "failed"):
+            return "Model queue is already halting — finishing current sample..."
+        if status not in ("running", "pending", "paused", "loading"):
             return "No active model queue."
         _model_queue_state["status"] = "halted"
         _model_queue_state["message"] = "Model queue halting — finishing current sample..."
@@ -514,7 +556,7 @@ def halt_model_queue() -> str:
             try:
                 runs = db.query(Run).filter(
                     Run.batch_id == qid,
-                    Run.status.in_(["RUNNING", "PENDING"]),
+                    Run.status.in_(["RUNNING", "PENDING", "PAUSED"]),
                 ).all()
                 with _halt_events_lock:
                     for r in runs:
@@ -522,6 +564,7 @@ def halt_model_queue() -> str:
                         if halt_ev:
                             halt_ev.set()
                         r.status = "HALTED"
+                        r.termination_reason = "halted"
                 db.commit()
             except Exception as e:
                 logger.error(f"halt_model_queue DB error: {e}")
@@ -535,7 +578,7 @@ def skip_current_model() -> str:
         str: Status message ("Skipped." or "No active model queue.").
     """
     with _model_queue_lock:
-        if _model_queue_state["status"] != "running":
+        if _model_queue_state["status"] not in ("running", "paused"):
             return "No active model queue."
         _model_queue_state["skip_model"] = True
         _model_queue_state["message"] = "Skipping current model..."
@@ -545,7 +588,7 @@ def skip_current_model() -> str:
             try:
                 run = db.query(Run).filter(
                     Run.batch_id == qid,
-                    Run.status == "RUNNING",
+                    Run.status.in_(["RUNNING", "PAUSED"]),
                 ).first()
                 if run:
                     with _halt_events_lock:
@@ -553,6 +596,7 @@ def skip_current_model() -> str:
                         if halt_ev:
                             halt_ev.set()
                     run.status = "HALTED"
+                    run.termination_reason = "halted"
                     db.commit()
             except Exception as e:
                 logger.error(f"skip_current_model DB error: {e}")
