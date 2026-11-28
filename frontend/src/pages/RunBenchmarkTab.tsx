@@ -319,6 +319,8 @@ export default function RunBenchmarkTab() {
   async function handleHalt(){ if(!activeRunId) return; try{ const r=await api.haltRun(activeRunId); setRunMsg(r.status)}catch{ setRunMsg('Halt failed')} }
   async function handleHaltModelQueue(){ try{ const r=await api.haltModelQueue(); setRunMsg(r.status)}catch{ setRunMsg('Halt queue failed')} }
   async function handleSkipModelQueue(){ try{ const r=await api.skipModelQueue(); setRunMsg(r.status)}catch{ setRunMsg('Skip failed')} }
+  async function handleQueuePause(runId:number){ try{ const r=await api.pauseRun(runId); setRunMsg(r.status)}catch{ setRunMsg('Pause failed')} }
+  async function handleQueueResume(runId:number){ try{ const r=await api.resumeRun(runId,{}); setRunMsg(r.status)}catch{ setRunMsg('Resume failed')} }
 
   const displayStatus = liveOverride || localRunStatus
   const selBenchMeta = benchmarks.find(b => b.name === selectedBenchmark)
@@ -578,6 +580,12 @@ export default function RunBenchmarkTab() {
             )}
             {mode==='model-queue' && queueState && !['completed','failed','idle','halted'].includes(queueState.status as string) && (
               <div className="flex gap-1.5">
+                {!!queueState.run_id && (
+                  <>
+                    <Button variant="outline" size="sm" title="Pause current run (queue waits here)" aria-label="Pause current run" onClick={()=>handleQueuePause(queueState.run_id as number)}>⏸</Button>
+                    <Button variant="outline" size="sm" title="Resume current run in this queue" aria-label="Resume current run" onClick={()=>handleQueueResume(queueState.run_id as number)}>▶</Button>
+                  </>
+                )}
                 <Button variant="outline" size="sm" onClick={()=>setQueueSkipConfirmOpen(true)}>⏭ Skip</Button>
                 <Button variant="destructive" size="sm" onClick={()=>setQueueHaltConfirmOpen(true)}>⏹ Halt queue</Button>
               </div>
@@ -595,7 +603,7 @@ export default function RunBenchmarkTab() {
 
       {/* mission-control column: queue, run progress, batch ETA — sticky on wide screens */}
       <aside className="space-y-5 min-w-0 xl:sticky xl:top-[4.5rem]" aria-label="Run status">
-      {mode==='model-queue' && queueState && ['running','completed','failed','halted'].includes(queueState.status as string) && (
+      {mode==='model-queue' && queueState && ['running','pending','loading','paused','halted','completed','failed'].includes(queueState.status as string) && (
         <Card>
           <CardHeader className="pb-3">
             <CardTitle className="text-sm flex items-center gap-2">

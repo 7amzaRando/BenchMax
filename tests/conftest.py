@@ -149,6 +149,8 @@ def _reset_process_globals():
     _state.clear_active_batch()
     with _state._halt_events_lock:
         _state._halt_events.clear()
+    with _state._pause_events_lock:
+        _state._pause_events.clear()
     with _state._active_threads_lock:
         _state._active_threads.clear()
     with _state._resume_queue_lock:

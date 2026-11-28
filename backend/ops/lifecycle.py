@@ -24,6 +24,7 @@ from backend.ops.state import (  # noqa: E402
     _resume_queue,
     _resume_queue_lock,
     _resume_drain_lock,
+    active_model_queue_id,
 )
 
 from backend.ops.bench import (
@@ -95,6 +96,10 @@ def _start_benchmark_thread(
                         logger.error(f"Run {run_id} not found for thread start.")
                         return
                     params = run.get_parameters()
+                    model_name = run.model_name
+                    # A resumed model-queue run must be scored on its own model;
+                    # the queue that originally loaded it no longer exists.
+                    model_queue_run = bool(params.get("model_queue"))
                     from backend.ops.observability import net_snapshot, utcnow
                     staged_meta = params.pop("_run_meta", None) or {}
                     if staged_meta:
@@ -132,12 +137,21 @@ def _start_benchmark_thread(
 
                     client = _make_client(api_url, api_key)
                     client._rep_disabled = params.get("disable_repetition_detection", False)
+                    # Let the streaming layer abort an in-flight generation as
+                    # soon as halt is requested instead of waiting for the
+                    # sample to finish (up to max_tokens at ~20-60 tps).
+                    client._halt_event = halt_ev
                     try:
                         from backend.ops.observability import model_meta
                         run.set_meta(model_meta(client, run.model_name,
                                                 metadata=_run_async(client.get_models_metadata())))
                     except Exception:
                         logger.debug("model metadata capture failed", exc_info=True)
+                    if model_queue_run:
+                        loaded = _run_async(client.load_model(model_name))
+                        if not isinstance(loaded, dict) or loaded.get("status_code") not in (200, 201):
+                            raise RuntimeError(f"Failed to load model {model_name} for resumed queue run")
+                        logger.info("Loaded model %s for resumed model-queue run %s", model_name, run_id)
                     bench = _instantiate_benchmark(benchmark_name, db, client, quick_test)
                     from backend.telemetry.run_sampler import start_run_sampler, stop_run_sampler
                     start_run_sampler(run_id)
@@ -150,6 +164,11 @@ def _start_benchmark_thread(
                         try:
                             await bench.run_evaluation(run_id, params)
                         finally:
+                            if model_queue_run:
+                                try:
+                                    await client.unload_model(model_name)
+                                except Exception:
+                                    logger.warning("Error unloading model %s after resumed queue run", model_name, exc_info=True)
                             try:
                                 await client.aclose()
                             except Exception:
@@ -327,8 +346,8 @@ def _any_benchmark_thread_active() -> bool:
             return True
     # A live model queue also blocks: its benchmarks run inline with no
     # registered thread — a fresh run must not race a model load/unload.
-    with _state._model_queue_lock:
-        return _state._model_queue_state.get("status") in ("running", "pending", "loading")
+    # A halting/paused queue still owns the GPU until its worker resets to idle.
+    return _state.model_queue_is_live()
 
 
 def _drain_resume_queue() -> list[int]:
@@ -737,9 +756,29 @@ def pause_run(run_id: int) -> str:
                 return "Run not found."
             if run.status != "RUNNING":
                 return f"Cannot pause — status is {run.status}."
+            # A run inside a live model queue runs inline in the queue thread.
+            # Without a queue-level signal the worker would simply advance to
+            # the next model, leaving this run PAUSED but abandoned (and the
+            # model unloaded, so a later resume scored against the wrong one).
+            in_queue = bool(run.batch_id and run.batch_id == active_model_queue_id())
+            if in_queue:
+                with _state._pause_events_lock:
+                    pause_ev = _state._pause_events.get(run_id)
+                    if pause_ev is None:
+                        pause_ev = threading.Event()
+                        _state._pause_events[run_id] = pause_ev
+                    pause_ev.set()
+                with _state._model_queue_lock:
+                    _state._model_queue_state["status"] = "paused"
+                    _state._model_queue_state["message"] = (
+                        f"Queue paused on run {run_id} — resume it to continue in place.")
             run.status = "PAUSED"
+            run.termination_reason = "paused"
             db.commit()
-            return f"Run {run_id} paused."
+            msg = f"Run {run_id} paused."
+            if in_queue:
+                msg += " Model queue paused — it will wait here until resumed."
+            return msg
         except Exception as e:
             logger.error(f"pause_run({run_id}) failed: {e}", exc_info=True)
             return str(e)
@@ -780,6 +819,35 @@ def resume_run(
                 return f"Cannot resume — run {run_id} is already COMPLETED."
             if run.status == "RUNNING":
                 return f"Cannot resume — run {run_id} is currently RUNNING."
+
+            # Paused inside a live model queue: the queue worker is holding the
+            # model loaded and waiting for this exact run. Do NOT enqueue a new
+            # benchmark thread (it would score against whatever model happens
+            # to be resident, and race the queue). Flip the status back and let
+            # the queue re-open the run from its saved index on the same model.
+            with _state._model_queue_lock:
+                _queue_paused = _state._model_queue_state.get("status") == "paused"
+                _queue_run = _state._model_queue_state.get("run_id")
+            if (_queue_paused and _queue_run == run_id
+                    and run.batch_id == active_model_queue_id()):
+                with _halt_events_lock:
+                    ev = _halt_events.get(run_id)
+                    if ev:
+                        ev.clear()
+                with _state._pause_events_lock:
+                    ev = _state._pause_events.get(run_id)
+                    if ev:
+                        ev.clear()
+                run.status = "RUNNING"
+                run.ended_at = None
+                run.termination_reason = None
+                run.error_class = None
+                run.failed_at_index = None
+                db.commit()
+                with _state._model_queue_lock:
+                    _state._model_queue_state["status"] = "running"
+                    _state._model_queue_state["message"] = ""
+                return f"Run {run_id} resumed in model queue."
 
             stored = run.get_parameters()
             api_url = stored.get("api_url") or api_url
@@ -910,11 +978,19 @@ def halt_run(run_id: int) -> str:
             # FAILED) and corrupt its recorded duration.
             if run.status not in ("PENDING", "RUNNING", "PAUSED"):
                 return f"Cannot halt — status is {run.status}."
+            # Halting one run of a live model queue must stop the queue too;
+            # otherwise the worker advances to the next model and the operator
+            # sees "halt did nothing". The queue owns model load/unload.
+            if run.batch_id and run.batch_id == active_model_queue_id():
+                from backend.ops.modelqueue import halt_model_queue
+                result = halt_model_queue()
+                return f"Run {run_id} halted. {result}"
             with _halt_events_lock:
                 halt_ev = _halt_events.get(run_id)
                 if halt_ev:
                     halt_ev.set()
             run.status = "HALTED"
+            run.termination_reason = "halted"
             db.commit()
             # Stop the run's telemetry sampler immediately so a halted run
             # records no further rows (the run thread also stops it in its

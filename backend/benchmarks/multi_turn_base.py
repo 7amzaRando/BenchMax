@@ -363,6 +363,20 @@ class MultiTurnBenchmark(BaseBenchmark):
 
         for turn_idx in range(max_turns):
             _set_live_turn(run_id, turn_idx + 1, max_turns, time.time() - sample_start)
+            # Halt can arrive mid-sample; check at every turn boundary instead
+            # of waiting for the whole agentic sample to finish.
+            _halt_ev = getattr(self.client, "_halt_event", None)
+            if _halt_ev is not None and _halt_ev.is_set() is True:
+                _clear_live_turn(run_id)
+                return self._result(
+                    initial_prompt,
+                    {"elapsed_time": total_elapsed, "tps": last_tps, "ttft": last_ttft,
+                     "thinking_tokens": total_tokens["thinking"], "response_tokens": total_tokens["response"],
+                     "prompt_tokens": total_tokens["prompt"]},
+                    correct=False,
+                    error_message="Halted",
+                    scoring_details={"turns": turn_details, "halted": True},
+                )
             # Context overflow handling: truncate oldest turns if too long
             conversation = self._truncate_conversation(conversation, max_context_tokens)
             # Truncation can leave an assistant/tool-first history, which

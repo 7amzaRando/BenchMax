@@ -488,8 +488,15 @@ class BaseBenchmark(ABC):
             run_logger.error("Run ID not found in database.")
             return None
 
-        run.status = "RUNNING"
-        self.db.commit()
+        # A control request may have arrived between queueing and thread start.
+        # Never resurrect a PAUSED/HALTED run here: pause has no event fallback,
+        # so overwriting the status would lose the user's command entirely.
+        if run.status in ("PAUSED", "HALTED", "FAILED", "COMPLETED"):
+            run_logger.warning("Run is %s at start — refusing to run.", run.status)
+            return None
+        if run.status != "RUNNING":
+            run.status = "RUNNING"
+            self.db.commit()
 
         dataset = self.load_dataset()
 
@@ -648,11 +655,13 @@ class BaseBenchmark(ABC):
         return run, dataset, start_index, model_name, run_logger
 
     def _poll_run_status(self, run, run_logger, i: int, total: int,
-                         last_check: float) -> tuple[str, float]:
+                         last_check: float, queue_paused: bool = False) -> tuple[str, float]:
         """Periodic pause/halt check (DB refresh, at most every 5s or 50 samples).
 
         Returns (action, new_last_check) where action is "ok", "paused",
-        "halted", or "deleted".
+        "halted", or "deleted". For model-queue runs (``queue_paused=True``)
+        the PAUSED status is handled by the in-memory wait in run_evaluation,
+        so the thread stays alive and the model stays loaded.
         """
         # Check for pause / abort periodically (not every iteration) to avoid
         # excessive DB round-trips for large datasets. Halt is checked via the
@@ -670,6 +679,8 @@ class BaseBenchmark(ABC):
             run_logger.warning("Deleted during execution — aborting loop.")
             return "deleted", last_check
         if run.status == "PAUSED":
+            if queue_paused:
+                return "ok", last_check
             run_logger.info("Paused at index %d.", i)
             run.current_index = i
             self.db.commit()
@@ -845,6 +856,9 @@ class BaseBenchmark(ABC):
         database state tracking, and listens for pause/halt commands.
         """
         halt_ev = params.get("_halt_event")
+        # Model-queue runs pause in place (thread + loaded model stay alive);
+        # normal runs exit the thread and resume via a fresh one.
+        pause_ev = params.get("_pause_event")
 
         def _is_halted() -> bool:
             if halt_ev and halt_ev.is_set():
@@ -926,8 +940,17 @@ class BaseBenchmark(ABC):
                 if _abort_if_flush_failed():
                     return
 
+                if pause_ev is not None and pause_ev.is_set() is True:
+                    run_logger.info("Paused in model queue at index %d — waiting to resume.", i)
+                    while pause_ev.is_set() is True and not _is_halted():
+                        time.sleep(0.5)
+                    if _is_halted():
+                        continue
+                    self.db.refresh(run)
+
                 action, _last_status_check = self._poll_run_status(
-                    run, run_logger, i, len(dataset), _last_status_check)
+                    run, run_logger, i, len(dataset), _last_status_check,
+                    queue_paused=pause_ev is not None)
                 if action != "ok":
                     # Don't lose buffered results on pause/halt/stop: flush
                     # whatever has been evaluated before returning.

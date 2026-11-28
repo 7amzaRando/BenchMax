@@ -139,6 +139,10 @@ class LMStudioClient:
             self._headers["Authorization"] = f"Bearer {api_key}"
         self._client: Optional[httpx.AsyncClient] = None
         self._client_loop = None  # Event loop the pooled client is bound to
+        # Set by the run thread: checked inside the SSE loop so a halt stops an
+        # in-flight generation immediately instead of after the full token
+        # budget (minutes for reasoning models at ~20-60 tps).
+        self._halt_event = None
 
         # Repetition detection state. Three independent buffers (reasoning /
         # answer-content / tool-call text) so a repetitive thinking block can't
@@ -739,6 +743,14 @@ class LMStudioClient:
                             if data_str.strip() == "[DONE]":
                                 done = True
                                 continue
+                            halt_ev = getattr(self, "_halt_event", None)
+                            if halt_ev is not None and halt_ev.is_set() is True:
+                                # Abort the current generation; the benchmark
+                                # loop sees the same event and marks the run
+                                # HALTED without scoring this partial sample.
+                                finish_reason = "halted"
+                                await response.aclose()
+                                break
                             try:
                                 chunk_json = _orjson.loads(data_str)
                             except Exception as parse_err:
