@@ -29,6 +29,27 @@ from backend.ops.stats import (
 logger = logging.getLogger(__name__)
 
 
+def _meta_dict(value) -> dict:
+    return value if isinstance(value, dict) else {}
+
+
+def _meta_itl_p95(sample_meta) -> float | None:
+    itl = _meta_dict(_meta_dict(sample_meta).get("itl"))
+    value = itl.get("itl_p95_ms")
+    try:
+        return round(float(value), 3) if value is not None else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _meta_kb(sample_meta) -> float:
+    value = _meta_dict(sample_meta).get("bytes_received") or 0
+    try:
+        return round(float(value) / 1024, 1)
+    except (TypeError, ValueError):
+        return 0.0
+
+
 def load_history(offset: int = 0, limit: int = 0) -> tuple[pd.DataFrame, int]:
     """Load run history with aggregated statistics per run.
 
@@ -112,6 +133,7 @@ def load_history(offset: int = 0, limit: int = 0) -> tuple[pd.DataFrame, int]:
                 display_status = "ERROR"
 
             params_dict = r.get_parameters()
+            run_meta = r.get_meta()
             ctx_len_val = params_dict.get("context_length")
             # Fallback for old NIAHS runs created before context_length was stored
             if ctx_len_val is None and r.benchmark_name == "NIAHS":
@@ -165,6 +187,15 @@ def load_history(offset: int = 0, limit: int = 0) -> tuple[pd.DataFrame, int]:
                 "System Prompt": params_dict.get("system_prompt") or "",
                 "Quick Test": params_dict.get("quick_test", ""),
                 "Repetition Detection Off": params_dict.get("disable_repetition_detection", ""),
+                "Detection Off": bool(r.detection_off),
+                "Queued At": r.queued_at,
+                "Started At": r.started_at,
+                "Ended At": r.ended_at,
+                "Termination Reason": r.termination_reason or "",
+                "Failed At Index": r.failed_at_index,
+                "Error Class": r.error_class or "",
+                "Dataset SHA256": run_meta.get("dataset_sha256") or "",
+                "App Version": run_meta.get("app_version") or "",
                 "API URL": params_dict.get("api_url", ""),
                 "Duration": duration_str,
                 "Batch": r.batch_id or "",
@@ -192,7 +223,8 @@ def load_run_details(run_id_str: str) -> tuple[str, pd.DataFrame, list, pd.DataF
                 Result.id, Result.run_id, Result.task_id, Result.correct,
                 Result.error_message, Result.tps, Result.ttft,
                 Result.thinking_tokens, Result.response_tokens, Result.prompt_tokens,
-                Result.scoring_details,
+                Result.scoring_details, Result.finish_reason, Result.error_category,
+                Result.attempt_index, Result.retried_task_ids, Result.sample_meta_json,
             )).filter(Run.id == run_id).first()
             if not run:
                 return "Run not found.", pd.DataFrame(), [], pd.DataFrame(), pd.DataFrame(), pd.DataFrame(), pd.DataFrame()
@@ -295,6 +327,11 @@ def load_run_details(run_id_str: str) -> tuple[str, pd.DataFrame, list, pd.DataF
                     "Thinking": v["thinking_tokens"],
                     "Response": v["response_tokens"],
                     "Error": (v["error_message"] or "")[:80] if v["error_message"] else "",
+                    "Finish Reason": v.get("finish_reason") or "",
+                    "Error Category": v.get("error_category") or "",
+                    "Attempt": v.get("attempt_index") or 0,
+                    "ITL p95 (ms)": _meta_itl_p95(v.get("sample_meta")),
+                    "Transport KB": _meta_kb(v.get("sample_meta")),
                 }
                 row = _add_scoring_columns(row, v)
                 if "category" not in row and v["task_id"] in cat_backfill:

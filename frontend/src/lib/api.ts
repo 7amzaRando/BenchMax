@@ -432,6 +432,13 @@ export interface RunDetails {
   failure_breakdown?: Partial<Record<FailureType, number>>;
   failure_total?: number;
   anti_loop?: { rejected: number; tokens_saved: number; time_saved_s: number };
+  detection_off?: boolean;
+  termination_reason?: string | null;
+  started_at?: string | null;
+  ended_at?: string | null;
+  error_class?: string | null;
+  failed_at_index?: number | null;
+  run_meta?: Record<string, any>;
 }
 
 export function loadRunDetails(runId: number, sampleLimit?: number) {

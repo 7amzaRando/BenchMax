@@ -41,6 +41,36 @@ from backend.ops.stats import (
 logger = logging.getLogger(__name__)
 
 
+def _finalize_run_observability(run_id: int, net_before=None, fatal_exc=None) -> None:
+    """Write terminal run metadata (timestamps, reason, peaks, network totals)."""
+    try:
+        from backend.ops.observability import net_delta, net_snapshot, resource_peaks, utcnow
+        with get_db() as db:
+            run = db.query(Run).filter(Run.id == run_id).first()
+            if not run:
+                return
+            params = run.get_parameters()
+            status = run.status
+            if fatal_exc is not None or status == "FAILED":
+                reason = "fatal_error" if fatal_exc is not None else "sample_failures"
+                run.error_class = (type(fatal_exc).__name__ if fatal_exc is not None
+                                   else params.get("_failure_class"))
+                run.failed_at_index = params.get("_failed_at_index")
+            else:
+                reason = {"HALTED": "halted", "PAUSED": "paused",
+                          "COMPLETED": "completed"}.get(status, (status or "unknown").lower())
+            run.termination_reason = reason
+            run.ended_at = utcnow()
+            meta = run.get_meta()
+            meta.update(resource_peaks(run_id))
+            if net_before:
+                meta["network"] = net_delta(net_before, net_snapshot())
+            run.set_meta(meta)
+            db.commit()
+    except Exception as exc:  # telemetry must never break a run
+        logger.debug("run observability finalization failed: %s", exc, exc_info=True)
+
+
 def _start_benchmark_thread(
     run_id: int,
     api_url: str,
@@ -55,6 +85,8 @@ def _start_benchmark_thread(
 ):
     def _run():
         nonlocal quick_test
+        net_before = None
+        fatal_holder = [None]
         try:
             with get_db() as db:
                 try:
@@ -63,6 +95,14 @@ def _start_benchmark_thread(
                         logger.error(f"Run {run_id} not found for thread start.")
                         return
                     params = run.get_parameters()
+                    from backend.ops.observability import net_snapshot, utcnow
+                    staged_meta = params.pop("_run_meta", None) or {}
+                    if staged_meta:
+                        run.set_meta(staged_meta)
+                    run.detection_off = bool(params.get("disable_repetition_detection", False))
+                    run.queued_at = run.queued_at or run.created_at or utcnow()
+                    run.started_at = utcnow()
+                    net_before = net_snapshot()
                     # Provider keys are never persisted: they travel in memory
                     # (thread args) so a copied database can't leak cloud keys.
                     # The .pop also strips keys stored by older versions on rewrite.
@@ -92,6 +132,12 @@ def _start_benchmark_thread(
 
                     client = _make_client(api_url, api_key)
                     client._rep_disabled = params.get("disable_repetition_detection", False)
+                    try:
+                        from backend.ops.observability import model_meta
+                        run.set_meta(model_meta(client, run.model_name,
+                                                metadata=_run_async(client.get_models_metadata())))
+                    except Exception:
+                        logger.debug("model metadata capture failed", exc_info=True)
                     bench = _instantiate_benchmark(benchmark_name, db, client, quick_test)
                     from backend.telemetry.run_sampler import start_run_sampler, stop_run_sampler
                     start_run_sampler(run_id)
@@ -113,7 +159,8 @@ def _start_benchmark_thread(
                         _run_async(_run_and_close())
                     finally:
                         stop_run_sampler(run_id)
-                except Exception as e:
+                except BaseException as e:
+                    fatal_holder[0] = e
                     logger.error(f"Benchmark thread fatal error: {e}", exc_info=True)
                     # Belt and braces: if instantiation or anything above failed,
                     # make sure no sampler outlives its run.
@@ -130,7 +177,10 @@ def _start_benchmark_thread(
                             db.commit()
                     except Exception as e_inner:
                         logger.warning(f"Failed to mark run as FAILED: {e_inner}")
+                    if isinstance(e, (KeyboardInterrupt, SystemExit)):
+                        raise  # outer finally still finalizes, then propagates
         finally:
+            _finalize_run_observability(run_id, net_before, fatal_holder[0])
             with _active_threads_lock:
                 _active_threads.pop(run_id, None)
             with _halt_events_lock:
@@ -344,6 +394,8 @@ def _drain_resume_queue() -> list[int]:
                     run = db.query(Run).filter(Run.id == run_id).first()
                     if run and run.status == "RUNNING":
                         run.status = "PENDING"
+                        run.ended_at = None
+                        run.termination_reason = None
                         db.commit()
                 if marker_batch_id is not None:
                     with _batch_lock:
@@ -786,6 +838,10 @@ def resume_run(
             run.set_parameters(stored_params)
             previous_status = run.status
             run.status = "PENDING"
+            run.ended_at = None
+            run.termination_reason = None
+            run.error_class = None
+            run.failed_at_index = None
             db.commit()
             benchmark_name = run.benchmark_name
             with _halt_events_lock:
@@ -1012,6 +1068,10 @@ def retry_failed_samples(run_id: int, api_url: str = "", api_key: str = "",
 
         run.status = "PENDING"
         run.current_index = 0
+        run.ended_at = None
+        run.termination_reason = None
+        run.error_class = None
+        run.failed_at_index = None
         run.set_parameters(params)
         db.commit()
 

@@ -2,6 +2,7 @@ import logging
 import os
 import sys
 import secrets as _secrets
+from datetime import datetime, timezone
 from pathlib import Path
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -188,6 +189,7 @@ def _sweep_stale_runs(db) -> tuple[int, int, int]:
                 r.id, r.benchmark_name,
             )
             r.status = "PAUSED"
+            r.termination_reason = "interrupted_mid_retry"
             marker = "interrupted mid-retry pass — resume to continue"
             existing = (r.notes or "").strip()
             r.notes = f"{existing} | {marker}" if existing else marker
@@ -195,6 +197,9 @@ def _sweep_stale_runs(db) -> tuple[int, int, int]:
         else:
             logger.warning(f"Marking stale running run #{r.id} ({r.benchmark_name}) as FAILED (server restart)")
             r.status = "FAILED"
+            r.termination_reason = "server_restart"
+            r.error_class = "ServerRestart"
+            r.ended_at = datetime.now(timezone.utc)
     # Queued-at-restart PENDING runs (never started) would otherwise be
     # invisible zombies: History hides PENDING and the resume queue is
     # in-memory, so flip them to PAUSED (visible + resumable).
@@ -202,6 +207,7 @@ def _sweep_stale_runs(db) -> tuple[int, int, int]:
     for r in pending_runs:
         logger.warning(f"Marking stale pending run #{r.id} ({r.benchmark_name}) as PAUSED (server restart)")
         r.status = "PAUSED"
+        r.termination_reason = "queued_at_restart"
         pending += 1
     return len(stale) - retry, retry, pending
 

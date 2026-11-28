@@ -62,6 +62,24 @@ def _build_run_params(api_url, max_tokens, sys_prompt, temp, quick_test, disable
     timeout, retries = _clamp_stream_opts(stream_timeout, stream_retries)
     params["stream_timeout"] = timeout
     params["stream_retries"] = retries
+    # Staged metadata: moved into Run.run_meta_json when the thread starts,
+    # so it never pollutes the parameter contract exposed by resume/retry.
+    from backend.ops.observability import environment_meta
+    params["_run_meta"] = {
+        **environment_meta(),
+        "detection_off": bool(disable_rep_detection),
+        "effective_config": {
+            "api_url": api_url,
+            "max_tokens": max_tokens,
+            "temperature": temp,
+            "system_prompt": sys_prompt,
+            "quick_test": bool(quick_test),
+            "context_length": context_length,
+            "stream_timeout": timeout,
+            "stream_retries": retries,
+            "disable_repetition_detection": bool(disable_rep_detection),
+        },
+    }
     return params
 
 

@@ -215,6 +215,16 @@ def _run_model_queue_in_thread(
                             logger.error(f"Run {run_ids_for_model[bi]} not found")
                             continue
                         params = run_rec.get_parameters()
+                        from backend.ops.observability import net_snapshot, utcnow
+                        staged_meta = params.pop("_run_meta", None) or {}
+                        if staged_meta:
+                            run_rec.set_meta(staged_meta)
+                        run_rec.detection_off = bool(
+                            params.get("disable_repetition_detection", False))
+                        run_rec.queued_at = (run_rec.queued_at or run_rec.created_at
+                                             or utcnow())
+                        run_rec.started_at = utcnow()
+                        net_before = net_snapshot()
                         if temp is not None:
                             params["temperature"] = temp
                         elif "temperature" in params:
@@ -233,6 +243,14 @@ def _run_model_queue_in_thread(
                         db2.commit()
 
                         client._rep_disabled = params.get("disable_repetition_detection", False)
+                        try:
+                            from backend.ops.observability import model_meta
+                            run_rec.set_meta(model_meta(
+                                client, run_rec.model_name,
+                                metadata=_run_async(client.get_models_metadata())))
+                        except Exception:
+                            logger.debug("Model queue model metadata capture failed",
+                                         exc_info=True)
                         bench = _instantiate_benchmark(bn, db2, client, quick_test)
                         from backend.telemetry.run_sampler import start_run_sampler, stop_run_sampler
                         start_run_sampler(run_rec.id)
@@ -252,6 +270,12 @@ def _run_model_queue_in_thread(
                             _run_async(_run_and_close())
                         finally:
                             stop_run_sampler(run_rec.id)
+                            try:
+                                from backend.ops.lifecycle import _finalize_run_observability
+                                _finalize_run_observability(run_rec.id, net_before)
+                            except Exception:
+                                logger.debug("Model queue run observability failed",
+                                             exc_info=True)
                     except Exception as e:
                         logger.error(f"Model queue benchmark error ({model_id} / {bn}): {e}", exc_info=True)
                         try:

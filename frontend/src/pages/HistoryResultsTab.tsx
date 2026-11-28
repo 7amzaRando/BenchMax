@@ -651,6 +651,9 @@ export default function HistoryResultsTab({ onRerun }: { onRerun?: (model: strin
                 Run #{selectedRunId}
                 {runDetails.benchmark_name==='NIAHS' && runDetails.context_length && <Badge variant="outline" className="font-mono text-xs" title={typeof runDetails.context_length==='number' ? `${runDetails.context_length.toLocaleString()} tokens` : String(runDetails.context_length)}>{typeof runDetails.context_length==='number' ? `${Math.floor((runDetails.context_length as number)/1024)}K` : String(runDetails.context_length)}</Badge>}
                 {runDetails.benchmark_name && <Badge variant="soft">{runDetails.benchmark_name}</Badge>}
+                <Badge variant="outline" className="font-mono text-xs" title="Whether repetition/loop detection was disabled for this run. Use detection-off runs as clean dataset input.">Detection {runDetails.detection_off ? 'OFF' : 'ON'}</Badge>
+                {!!runDetails.termination_reason && <Badge variant="outline" className="text-xs" title={runDetails.error_class ? `Error class: ${runDetails.error_class}` : undefined}>End: {runDetails.termination_reason}{runDetails.failed_at_index ? ` @${runDetails.failed_at_index}` : ''}</Badge>}
+                {!!runDetails.run_meta?.dataset_sha256 && <Badge variant="outline" className="font-mono text-xs" title={`Dataset: ${runDetails.run_meta?.dataset_file || 'unknown'} (${runDetails.run_meta?.dataset_samples ?? '?'} samples)`}>data {String(runDetails.run_meta.dataset_sha256).slice(0, 8)}</Badge>}
                 {!!runDetails.retry_of && <Badge variant="outline" className="text-xs" title={`This run re-ran only the failed samples of run ${runDetails.retry_of}`}>↻ Retry of run {runDetails.retry_of}</Badge>}
                 {(runDetails.retry_count ?? 0) > 0 && <Badge variant="soft" className="font-mono text-xs" title="Accuracy after re-scoring this run's failed samples (in place or via a retry chain) — latest result per question wins">↻ {runDetails.retry_count} {runDetails.retry_count===1?'retry':'retries'} · effective accuracy {runDetails.effective_correct}/{runDetails.effective_total} ({runDetails.effective_accuracy}%)</Badge>}
                 {(runDetails.anti_loop?.rejected ?? 0) > 0 && <Badge variant="soft" className="font-mono text-xs" title="Anti-loop rejected samples. Tokens/time saved are upper bounds (assumes the model would have run to max_tokens).">↻ {runDetails.anti_loop?.rejected} · {((runDetails.anti_loop?.tokens_saved ?? 0) >= 1000 ? `${Math.round((runDetails.anti_loop?.tokens_saved ?? 0) / 1000)}K` : (runDetails.anti_loop?.tokens_saved ?? 0))} tok · {((runDetails.anti_loop?.time_saved_s ?? 0) >= 3600 ? `${((runDetails.anti_loop?.time_saved_s ?? 0) / 3600).toFixed(1)}h` : (runDetails.anti_loop?.time_saved_s ?? 0) >= 60 ? `${Math.round((runDetails.anti_loop?.time_saved_s ?? 0) / 60)}m` : `${runDetails.anti_loop?.time_saved_s ?? 0}s`)} saved</Badge>}
@@ -741,13 +744,13 @@ export default function HistoryResultsTab({ onRerun }: { onRerun?: (model: strin
               <div className="overflow-auto rounded-lg border max-h-80">
                 <table className="w-full text-sm">
                   <thead className="bg-muted/70 sticky top-0 text-xs">
-                    <tr><th className="p-2 text-left font-semibold">Task</th><th className="p-2 text-left font-semibold">Result</th><th className="p-2 text-left font-semibold">TTFT</th><th className="p-2 text-left font-semibold">TPS</th><th className="p-2 text-left font-semibold">Elapsed</th><th className="p-2 text-left font-semibold">Error</th></tr>
+                    <tr><th className="p-2 text-left font-semibold">Task</th><th className="p-2 text-left font-semibold">Result</th><th className="p-2 text-left font-semibold">TTFT</th><th className="p-2 text-left font-semibold">TPS</th><th className="p-2 text-left font-semibold" title="95th percentile inter-token latency">ITL p95</th><th className="p-2 text-left font-semibold" title="SSE bytes received during generation">Net KB</th><th className="p-2 text-left font-semibold">Elapsed</th><th className="p-2 text-left font-semibold">Error</th></tr>
                   </thead>
                   <tbody className="divide-y">
                     {visibleSampleGroups.map(g=>(
                       <Fragment key={`cat-${g.name}`}>
                         <tr className="bg-muted/50">
-                          <td colSpan={6} className="px-2 py-1.5">
+                          <td colSpan={8} className="px-2 py-1.5">
                             <div className="flex items-center gap-2">
                               <Badge variant="soft" className="text-[11px]">{g.name}</Badge>
                               <span className="text-[11px] font-mono text-muted-foreground">{g.correct}/{g.total} ({g.pct}%)</span>
@@ -761,13 +764,15 @@ export default function HistoryResultsTab({ onRerun }: { onRerun?: (model: strin
                             <td className="p-2">{s.Correct==='✅' ? '✅':'❌'}</td>
                             <td className="p-2 font-mono text-xs">{s['TTFT (s)'] || s.ttft || '—'}</td>
                             <td className="p-2 font-mono text-xs">{s.TPS || s.tps || '—'}</td>
+                            <td className="p-2 font-mono text-xs">{s['ITL p95 (ms)'] ?? '—'}</td>
+                            <td className="p-2 font-mono text-xs">{s['Transport KB'] ?? '—'}</td>
                             <td className="p-2 font-mono text-xs">{s.Elapsed || s.elapsed_time || '—'}</td>
                             <td className="p-2 text-xs text-muted-foreground max-w-[220px] truncate" title={s.Error || s.error_message || ''}>{s.Error || s.error_message || '—'}</td>
                           </tr>
                         ))}
                       </Fragment>
                     ))}
-                    {!visibleSampleGroups.length && <tr><td colSpan={6} className="p-4 text-center text-xs text-muted-foreground">No questions in this category</td></tr>}
+                    {!visibleSampleGroups.length && <tr><td colSpan={8} className="p-4 text-center text-xs text-muted-foreground">No questions in this category</td></tr>}
                   </tbody>
                 </table>
               </div>

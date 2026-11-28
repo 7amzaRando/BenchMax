@@ -20,11 +20,23 @@ import json
 import secrets
 import shutil
 import tempfile
+import threading
 from typing import Dict, Any
 
 from backend.config import SANDBOX_USE_DOCKER
 
 logger = logging.getLogger(__name__)
+
+# Last sandbox execution's metadata, threaded through to the benchmark's
+# scoring_details without changing every exported check_*() signature.
+_sandbox_meta_local = threading.local()
+
+
+def _sandbox_meta() -> Dict[str, Any]:
+    meta = getattr(_sandbox_meta_local, "meta", None) or {}
+    _sandbox_meta_local.meta = {}  # consume once
+    return meta
+
 
 # Docker executor (cross-platform)
 try:
@@ -125,13 +137,16 @@ def _run_child_in_sandbox(target_func, args, timeout, block_network,
             "step_timeout": step_timeout,
         })
 
+    meta: Dict[str, Any] = {}
+    _sandbox_meta_local.meta = {}  # never let a failed check leave stale metadata
     try:
         result = run_in_container(config, tmpdir, timeout, block_network,
-                                  extra_volumes=extra_volumes)
+                                  extra_volumes=extra_volumes, meta_out=meta)
         return result
     except Exception as e:
         raise RuntimeError(f"Docker execution failed for {executor_name}: {e}") from e
     finally:
+        _sandbox_meta_local.meta = meta
         _cleanup_dir(tmpdir)
 
 
@@ -168,7 +183,8 @@ def check_correctness_humaneval(
     )
     if not result:
         result.append("timed out")
-    return {"passed": result[0] == "passed", "result": result[0]}
+    return {"passed": result[0] == "passed", "result": result[0],
+            "sandbox": _sandbox_meta()}
 
 
 def check_correctness_bigcodebench(
@@ -185,8 +201,9 @@ def check_correctness_bigcodebench(
     entry = result[0]
     # Docker may return a string result ("timed out" / "failed: ...")
     if isinstance(entry, str):
-        return {"passed": False, "result": entry, "details": []}
-    return {"passed": entry["result"] == "passed", "result": entry["result"], "details": entry["details"]}
+        return {"passed": False, "result": entry, "details": [], "sandbox": _sandbox_meta()}
+    return {"passed": entry["result"] == "passed", "result": entry["result"],
+            "details": entry["details"], "sandbox": _sandbox_meta()}
 
 
 def check_correctness_livecodebench(
@@ -208,7 +225,8 @@ def check_correctness_livecodebench(
     )
     if not result:
         result.append("timed out")
-    return {"passed": result[0] == "passed", "result": result[0]}
+    return {"passed": result[0] == "passed", "result": result[0],
+            "sandbox": _sandbox_meta()}
 
 
 def check_correctness_cruxeval(code, args, output, timeout=3.0) -> Dict[str, Any]:
@@ -230,7 +248,8 @@ def check_correctness_cruxeval(code, args, output, timeout=3.0) -> Dict[str, Any
     if not result:
         result.append("timed out")
     return {"passed": bool(result) and result[0] == "passed",
-            "result": result[0] if result else "timed out"}
+            "result": result[0] if result else "timed out",
+            "sandbox": _sandbox_meta()}
 
 
 def check_correctness_scicode(problem_id, dependencies, steps, h5_path,
@@ -264,10 +283,12 @@ def check_correctness_scicode(problem_id, dependencies, steps, h5_path,
         extra_volumes=[f"{h5_dir}:/data:ro"],
     )
     if not result:
-        return {"steps": [{"step_id": s.get("step_id"), "passed": False, "error": "timed out"} for s in steps]}
+        return {"steps": [{"step_id": s.get("step_id"), "passed": False, "error": "timed out"} for s in steps],
+                "sandbox": _sandbox_meta()}
     payload = result[0] if isinstance(result[0], dict) else {}
     return {"steps": payload.get("steps", [{"step_id": s.get("step_id"), "passed": False,
-                                            "error": str(result[0])} for s in steps])}
+                                            "error": str(result[0])} for s in steps]),
+            "sandbox": _sandbox_meta()}
 
 
 def check_correctness_aider(sample, edited_code, timeout=300) -> Dict[str, Any]:
@@ -293,8 +314,10 @@ def check_correctness_aider(sample, edited_code, timeout=300) -> Dict[str, Any]:
             "before running Aider Polyglot."
         )
 
+    meta: Dict[str, Any] = {}
     try:
-        result = run_aider_in_container(sample, edited_code, tmpdir, timeout)
+        result = run_aider_in_container(sample, edited_code, tmpdir, timeout, meta_out=meta)
+        result["sandbox"] = dict(meta)
         return result
     except Exception as e:
         raise RuntimeError(f"Docker Aider execution failed: {e}") from e

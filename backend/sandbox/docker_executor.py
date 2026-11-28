@@ -245,6 +245,7 @@ def run_in_container(
     timeout: float = 30.0,
     block_network: bool = True,
     extra_volumes: List[str] | None = None,
+    meta_out: Dict[str, Any] | None = None,
 ) -> List[Any]:
     """Run a code execution config inside a Docker container.
 
@@ -277,6 +278,17 @@ def run_in_container(
     cmd = _build_docker_cmd(tmpdir, block_network, memory, name, extra_volumes=extra_volumes)
 
     t0 = time.monotonic()
+    meta: Dict[str, Any] = meta_out if meta_out is not None else {}
+    meta.update({"image": IMAGE_NAME, "func": config.get("func"),
+                 "network_blocked": bool(block_network),
+                 "exit_code": None, "elapsed_s": None, "stderr_tail": ""})
+
+    def _with_meta(value: List[Any], *, elapsed: float | None = None,
+                   stderr: str = "", exit_code: int | None = None) -> List[Any]:
+        meta.update({"elapsed_s": round(elapsed, 3) if elapsed is not None else None,
+                     "stderr_tail": stderr[-500:], "exit_code": exit_code})
+        return value
+
     try:
         result = subprocess.run(
             cmd, capture_output=True, text=True,
@@ -288,27 +300,32 @@ def run_in_container(
         if os.path.exists(output_path):
             with open(output_path, "r") as f:
                 result_list = json.load(f)
+            first = result_list[0] if isinstance(result_list, list) and result_list else None
             logger.debug("Docker finished: elapsed=%.2fs status=%s", elapsed,
-                        result_list[0] if isinstance(result_list[0], str) else "complex")
-            return result_list
+                         first if isinstance(first, str) else "complex")
+            return _with_meta(result_list, elapsed=elapsed, exit_code=result.returncode)
 
         stderr = result.stderr or ""
         if "timed out" in stderr.lower() or result.returncode == 124:
-            return ["timed out"]
+            return _with_meta(["timed out"], elapsed=elapsed, stderr=stderr,
+                              exit_code=result.returncode)
 
         if result.returncode != 0:
-            return [f"failed: Docker exited with code {result.returncode}: {stderr[:300]}"]
+            return _with_meta(
+                [f"failed: Docker exited with code {result.returncode}: {stderr[:300]}"],
+                elapsed=elapsed, stderr=stderr, exit_code=result.returncode)
 
-        return ["failed: Docker produced no output"]
+        return _with_meta(["failed: Docker produced no output"], elapsed=elapsed,
+                          stderr=stderr, exit_code=result.returncode)
 
     except subprocess.TimeoutExpired:
         elapsed = time.monotonic() - t0
         logger.warning("Docker container timed out after %.1fs", elapsed)
         _kill_container(name)
-        return ["timed out" + _engine_wedge_suffix()]
+        return _with_meta(["timed out" + _engine_wedge_suffix()], elapsed=elapsed)
     except Exception as e:
         logger.warning("Docker execution failed: %s", e)
-        return [f"failed: {e}"]
+        return _with_meta([f"failed: {e}"])
 
 
 # Sections of a Cargo.toml that pull crates from crates.io at build/test time.
@@ -369,6 +386,7 @@ def run_aider_in_container(
     edited_code: str,
     tmpdir: str,
     timeout: float = 300.0,
+    meta_out: Dict[str, Any] | None = None,
 ) -> Dict[str, Any]:
     """Run Aider Polyglot test inside a Docker container.
 
@@ -408,6 +426,16 @@ def run_aider_in_container(
     )
 
     t0 = time.monotonic()
+    meta: Dict[str, Any] = meta_out if meta_out is not None else {}
+    meta.update({"image": IMAGE_NAME, "func": "aider", "exit_code": None,
+                 "elapsed_s": None, "stderr_tail": ""})
+
+    def _with_meta(value: Dict[str, Any], *, elapsed: float | None = None,
+                   stderr: str = "", exit_code: int | None = None) -> Dict[str, Any]:
+        meta.update({"elapsed_s": round(elapsed, 3) if elapsed is not None else None,
+                     "stderr_tail": stderr[-500:], "exit_code": exit_code})
+        return value
+
     try:
         result = subprocess.run(
             cmd, capture_output=True, text=True,
@@ -422,26 +450,30 @@ def run_aider_in_container(
             logger.debug("Aider Docker finished: elapsed=%.2fs", elapsed)
             # Container may return a dict or a single-element list (backward compat)
             if isinstance(result_data, dict):
-                return result_data
+                return _with_meta(result_data, elapsed=elapsed, exit_code=result.returncode)
             if isinstance(result_data, list) and result_data and isinstance(result_data[0], dict):
-                return result_data[0]
-            return {"success": False, "stdout": "", "stderr": "",
-                    "error": f"Unexpected result: {result_data}"}
+                return _with_meta(result_data[0], elapsed=elapsed,
+                                  exit_code=result.returncode)
+            return _with_meta({"success": False, "stdout": "", "stderr": "",
+                               "error": f"Unexpected result: {result_data}"},
+                              elapsed=elapsed, exit_code=result.returncode)
 
         stderr = result.stderr or ""
         if result.returncode != 0:
-            return {"success": False, "stdout": "", "stderr": stderr[:2000],
-                    "error": f"Docker exited with code {result.returncode}"}
+            return _with_meta({"success": False, "stdout": "", "stderr": stderr[:2000],
+                               "error": f"Docker exited with code {result.returncode}"},
+                              elapsed=elapsed, stderr=stderr, exit_code=result.returncode)
 
-        return {"success": False, "stdout": "", "stderr": "",
-                "error": "Docker produced no output"}
+        return _with_meta({"success": False, "stdout": "", "stderr": "",
+                           "error": "Docker produced no output"},
+                          elapsed=elapsed, stderr=stderr, exit_code=result.returncode)
 
     except subprocess.TimeoutExpired:
         _kill_container(name)
-        return {"success": False, "stdout": "", "stderr": "",
-                "error": f"Aider Docker timed out ({timeout}s){_engine_wedge_suffix()}"}
+        return _with_meta({"success": False, "stdout": "", "stderr": "",
+                           "error": f"Aider Docker timed out ({timeout}s){_engine_wedge_suffix()}"})
     except Exception as e:
-        return {"success": False, "stdout": "", "stderr": "", "error": str(e)}
+        return _with_meta({"success": False, "stdout": "", "stderr": "", "error": str(e)})
 
 
 def _kill_container(name: str):
