@@ -37,6 +37,19 @@ def _rv(row, key, default=None):
     return getattr(row, key, default)
 
 
+def _parse_json_safe(value):
+    """Parse a JSON string into a dict; tolerate None/legacy garbage."""
+    if not value:
+        return {}
+    if isinstance(value, dict):
+        return value
+    try:
+        parsed = json.loads(value)
+        return parsed if isinstance(parsed, dict) else {}
+    except (TypeError, ValueError):
+        return {}
+
+
 def _parsed_scoring_details(result):
     """Parse ``scoring_details`` exactly once per Result row (cached on the row).
 
@@ -108,6 +121,12 @@ def _result_views(results) -> list[dict]:
             "thinking_tokens": _rv(r, "thinking_tokens") or 0,
             "response_tokens": _rv(r, "response_tokens") or 0,
             "prompt_tokens": _rv(r, "prompt_tokens") or 0,
+            "finish_reason": _rv(r, "finish_reason"),
+            "error_category": _rv(r, "error_category"),
+            "attempt_index": _rv(r, "attempt_index") or 0,
+            "retried_task_ids": _rv(r, "retried_task_ids"),
+            "sample_meta": (_rv(r, "sample_meta_json") and
+                           _parse_json_safe(_rv(r, "sample_meta_json"))) or {},
             "scoring_details": sd,
             "skipped": skipped,
             "category": category,
@@ -1026,17 +1045,27 @@ def get_run_meta(run_id: int) -> dict:
     """
     benchmark_name = ""
     context_length = None
+    extra: dict = {}
     try:
         with get_db() as db:
             run = db.query(Run).filter(Run.id == run_id).first()
             if run:
                 benchmark_name = run.benchmark_name or ""
                 context_length = run.get_parameters().get("context_length")
+                extra = {
+                    "detection_off": bool(run.detection_off),
+                    "termination_reason": run.termination_reason,
+                    "started_at": run.started_at,
+                    "ended_at": run.ended_at,
+                    "error_class": run.error_class,
+                    "failed_at_index": run.failed_at_index,
+                    "run_meta": run.get_meta(),
+                }
                 if context_length is None and benchmark_name == "NIAHS":
                     context_length = 65536
     except Exception:
         logger.debug("get_run_meta(%s) failed", run_id, exc_info=True)
-    return {"benchmark_name": benchmark_name, "context_length": context_length}
+    return {"benchmark_name": benchmark_name, "context_length": context_length, **extra}
 
 
 def get_depth_results(run_id: int) -> list[dict]:

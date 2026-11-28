@@ -77,6 +77,18 @@ class Run(Base):
     created_at = Column(DateTime, default=datetime.utcnow)
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
 
+    # Expanded observability (added 2026-11-28). The scalar columns below are
+    # the ones worth filtering/sorting on; everything else lives in one JSON
+    # blob so future additions do not need another migration.
+    detection_off = Column(Boolean, default=False, nullable=False)  # explicit loop-detection flag
+    queued_at = Column(DateTime, nullable=True)
+    started_at = Column(DateTime, nullable=True)
+    ended_at = Column(DateTime, nullable=True)
+    termination_reason = Column(String, nullable=True)
+    failed_at_index = Column(Integer, nullable=True)
+    error_class = Column(String, nullable=True)
+    run_meta_json = Column(Text, nullable=True)
+
     # Relationship to results
     results = relationship("Result", back_populates="run", cascade="all, delete-orphan")
     # Relationship to per-run hardware telemetry samples
@@ -108,6 +120,22 @@ class Run(Base):
             params_dict: Run configuration dictionary to persist.
         """
         self.parameters = json.dumps(params_dict)
+
+    def get_meta(self):
+        """Deserialize the expanded run metadata blob (always a dict)."""
+        if self.run_meta_json:
+            try:
+                parsed = json.loads(self.run_meta_json)
+                return parsed if isinstance(parsed, dict) else {}
+            except Exception:
+                logger.warning("Failed to parse run metadata JSON", exc_info=True)
+        return {}
+
+    def set_meta(self, meta_dict):
+        """Merge new metadata into the run blob and persist it."""
+        current = self.get_meta()
+        current.update(meta_dict or {})
+        self.run_meta_json = json.dumps(current, default=str)
 
 class Result(Base):
     """Stores the outcome of evaluating a single sample within a run.
@@ -152,12 +180,35 @@ class Result(Base):
     scoring_details = Column(Text, nullable=True)
     created_at = Column(DateTime, default=datetime.utcnow)
 
+    # Expanded per-sample observability (added 2026-11-28).
+    finish_reason = Column(String, nullable=True)
+    error_category = Column(String, nullable=True)
+    attempt_index = Column(Integer, default=0)
+    retried_task_ids = Column(Text, nullable=True)  # JSON list when this row is a retry pass
+    sample_meta_json = Column(Text, nullable=True)
+
     run = relationship("Run", back_populates="results")
 
     __table_args__ = (
         Index("ix_results_run_id", "run_id"),
         Index("ix_results_task_id", "task_id"),
     )
+
+    def get_meta(self):
+        """Deserialize the expanded per-sample metadata blob (always a dict)."""
+        if self.sample_meta_json:
+            try:
+                parsed = json.loads(self.sample_meta_json)
+                return parsed if isinstance(parsed, dict) else {}
+            except Exception:
+                logger.warning("Failed to parse sample metadata JSON", exc_info=True)
+        return {}
+
+    def set_meta(self, meta_dict):
+        """Merge new metadata into the sample blob and persist it."""
+        current = self.get_meta()
+        current.update(meta_dict or {})
+        self.sample_meta_json = json.dumps(current, default=str)
 
 class RunTelemetry(Base):
     """Per-run hardware telemetry samples (CPU/RAM/GPU/VRAM) recorded by the
@@ -265,6 +316,46 @@ def init_db():
                 conn.commit()
     except Exception as mig_err:
         logger.warning(f"Migration note (non-fatal): {mig_err}")
+    # Migration: expanded observability columns (2026-11-28). One idempotent
+    # pass instead of a copy-pasted block per column; literals only.
+    extra_columns = (
+        ("runs", "detection_off", "BOOLEAN DEFAULT 0"),
+        ("runs", "queued_at", "DATETIME"),
+        ("runs", "started_at", "DATETIME"),
+        ("runs", "ended_at", "DATETIME"),
+        ("runs", "termination_reason", "VARCHAR"),
+        ("runs", "failed_at_index", "INTEGER"),
+        ("runs", "error_class", "VARCHAR"),
+        ("runs", "run_meta_json", "TEXT"),
+        ("results", "finish_reason", "VARCHAR"),
+        ("results", "error_category", "VARCHAR"),
+        ("results", "attempt_index", "INTEGER DEFAULT 0"),
+        ("results", "retried_task_ids", "TEXT"),
+        ("results", "sample_meta_json", "TEXT"),
+    )
+    try:
+        from sqlalchemy import text as sa_text
+        with engine.connect() as conn:
+            changed = False
+            for table, column, ddl in extra_columns:
+                result = conn.execute(sa_text(
+                    f"SELECT COUNT(*) AS cnt FROM pragma_table_info('{table}') WHERE name='{column}'"
+                )).fetchone()
+                if result and result[0] == 0:
+                    conn.execute(sa_text(f"ALTER TABLE {table} ADD COLUMN {column} {ddl}"))
+                    changed = True
+            if changed:
+                conn.commit()
+            # Backfill the explicit flag for runs created before the column
+            # existed. The stored parameter is the source of truth.
+            conn.execute(sa_text(
+                "UPDATE runs SET detection_off=1 WHERE parameters LIKE "
+                "'%\"disable_repetition_detection\": true%'"
+            ))
+            conn.execute(sa_text("UPDATE runs SET queued_at=created_at WHERE queued_at IS NULL"))
+            conn.commit()
+    except Exception as mig_err:
+        logger.warning(f"Migration note (non-fatal): {mig_err}")
 
 
-
+ 

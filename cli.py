@@ -572,8 +572,8 @@ def cmd_history(args):
         shown = len(runs)
         label = f"{shown}/{total}" if total > shown else str(total)
         print(f"\nHistory ({label} runs):")
-        print(f"  {'ID':>5}  {'Status':<10}  {'Model':<30}  {'Benchmark':<20}  {'Accuracy':<10}")
-        print(f"  {'-'*5}  {'-'*10}  {'-'*30}  {'-'*20}  {'-'*10}")
+        print(f"  {'ID':>5}  {'Status':<10}  {'Model':<30}  {'Benchmark':<20}  {'Accuracy':<10}  {'Det':<4}")
+        print(f"  {'-'*5}  {'-'*10}  {'-'*30}  {'-'*20}  {'-'*10}  {'-'*4}")
         for r in runs:
             st = r.get("Status", "?")
             if st == "COMPLETED":
@@ -584,7 +584,11 @@ def cmd_history(args):
                 st_display = _yellow(st)
             else:
                 st_display = st
-            print(f"  {r.get('Run ID', '?'):>5}  {st_display:<10}  {_trunc(r.get('Model', '?'), 30):<30}  {_trunc(r.get('Benchmark', '?'), 20):<20}  {r.get('Accuracy', '?'):<10}")
+            det = r.get("Detection Off")
+            if det is None:
+                det = r.get("Repetition Detection Off")
+            det_s = "OFF" if det else "ON"
+            print(f"  {r.get('Run ID', '?'):>5}  {st_display:<10}  {_trunc(r.get('Model', '?'), 30):<30}  {_trunc(r.get('Benchmark', '?'), 20):<20}  {r.get('Accuracy', '?'):<10}  {det_s:<4}")
 
 
 def cmd_diff(args):

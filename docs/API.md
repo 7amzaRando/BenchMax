@@ -84,6 +84,15 @@ Omit `api_url` to use the saved default provider (`POST /api/provider`); omit `a
 | `GET` | `/api/export/comparison` | Export comparison as CSV/JSON/Excel |
 | `GET` | `/api/export/runs/{id}/markdown` | Export single run as Markdown report |
 
+### Run & sample observability fields
+
+`GET /api/runs` rows and `GET /api/runs/{id}` include these observability columns alongside the usual stats:
+
+- **Run:** `Detection Off` (explicit loop-detection flag — filter detection-off runs for clean training data), `Queued At`, `Started At`, `Ended At`, `Termination Reason`, `Failed At Index`, `Error Class`, `Dataset SHA256`, `App Version`. Run details additionally expose `detection_off`, `termination_reason`, `started_at`, `ended_at`, `error_class`, `failed_at_index` and `run_meta` (app/Python/OS versions, scorer revision, dataset file/hash/count, effective config, model instance/quantization/context, network deltas, hardware peaks).
+- **Sample:** each `samples[]` row includes `Finish Reason`, `Error Category`, `Attempt`, `ITL p95 (ms)`, `Transport KB`, plus any `scoring_details` keys. The full `sample_meta` (raw API usage, response id/model/created, inter-token latency percentiles, token split, HTTP/SSE/byte counters, raw SSE SHA-256, sanitized request messages, tool-call summaries, answer shape, anti-loop trigger, sandbox details, per-sample config) is included in exports and available in the stored `results.sample_meta_json` column.
+
+Rows created before these fields existed have `Detection Off` backfilled from stored parameters; other observability fields are `null`/empty for historical runs.
+
 ## Leaderboard
 
 | Method | Endpoint | Description |

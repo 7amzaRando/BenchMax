@@ -12,8 +12,32 @@ from typing import Dict, Any, List, Tuple
 from sqlalchemy.orm import Session
 from backend.database import Run, Result
 from backend.lm_studio.client import LMStudioClient
+from backend.ops.observability import (SCORER_REV, classify_error,
+                                       answer_shape, itl_stats,
+                                       sanitize_messages)
 
 logger = logging.getLogger(__name__)
+
+
+def _retry_lineage(params: Dict[str, Any] | None, task_id: str) -> tuple[int, str | None]:
+    """Attempt index + JSON retry-id set for a sample being re-scored."""
+    params = params or {}
+    retry_ids = params.get("retry_task_ids")
+    if retry_ids and task_id in retry_ids:
+        return int(params.get("retry_count") or 1), json.dumps(retry_ids)
+    return 0, None
+
+
+def _hash_args(value: Any) -> str | None:
+    """Stable digest of tool-call arguments (dict or raw string)."""
+    if value is None:
+        return None
+    try:
+        text = json.dumps(value, sort_keys=True, default=str)
+    except (TypeError, ValueError):
+        text = str(value)
+    import hashlib
+    return hashlib.sha256(text.encode("utf-8", "replace")).hexdigest()[:16]
 
 
 def _replace_retry_stale_rows(db, run_id: int, task_ids) -> None:
@@ -312,6 +336,52 @@ class BaseBenchmark(ABC):
         if scoring_details is not None:
             d["scoring_details"] = scoring_details
         d.update(extra)
+
+        # Expanded per-sample observability. Kept under one reserved key so it
+        # surfaces in exports/API via sample_meta without polluting existing
+        # scoring_details keys that tests and benchmarks depend on.
+        raw = str(gen.get("raw_response") or "")
+        answer = str(gen.get("answer_content") or "")
+        messages, messages_truncated = sanitize_messages(gen.get("request_messages"))
+        tool_summary = []
+        for call in gen.get("tool_calls") or []:
+            fn = call.get("function") or {} if isinstance(call, dict) else {}
+            args = fn.get("arguments")
+            tool_summary.append({
+                "name": fn.get("name"),
+                "arguments_sha256": _hash_args(args),
+            })
+        d["_sample_meta"] = {
+            "stop_reason_raw": gen.get("stop_reason_raw"),
+            "usage": gen.get("usage_raw"),
+            "response_id": gen.get("response_id"),
+            "response_model": gen.get("response_model"),
+            "response_created": gen.get("response_created"),
+            "itl": itl_stats(gen.get("itl_samples") or []),
+            "tokens_by_phase": {
+                "thinking": gen.get("thinking_tokens", 0),
+                "answer": gen.get("response_tokens", 0),
+                "prompt": gen.get("prompt_tokens", 0),
+                "reasoning_source": "estimated_split",
+            },
+            "http_requests": gen.get("http_requests", 1),
+            "stream_reconnects": gen.get("stream_reconnects", 0),
+            "sse_lines": gen.get("sse_lines", 0),
+            "bytes_received": gen.get("bytes_received", 0),
+            "raw_sse_sha256": gen.get("raw_sse_sha256"),
+            "tool_calls": tool_summary,
+            "tool_stream_ms": gen.get("tool_stream_ms", 0.0),
+            "answer_shape": answer_shape(answer, raw),
+            "request_messages": messages,
+            "request_messages_truncated": messages_truncated,
+            "anti_loop": {
+                "triggered": bool(getattr(self.client, "_repetition_detected", False)),
+                "trigger": getattr(self.client, "_rep_trigger", None) or {},
+            },
+            "scorer_rev": SCORER_REV,
+            "error_category": classify_error(error_message),
+            "sample_config": {},
+        }
         return d
 
     def _resolve_dataset(
@@ -445,6 +515,32 @@ class BaseBenchmark(ABC):
             dataset = filtered
 
         run.total_samples = len(dataset)
+        try:
+            from backend.config import DATASETS, is_runtime_generated
+            from backend.ops.observability import dataset_meta
+            if is_runtime_generated(run.benchmark_name):
+                run.set_meta({"dataset_file": "<runtime-generated>",
+                              "dataset_sha256": None,
+                              "dataset_samples": len(dataset)})
+            else:
+                entry = DATASETS.get(run.benchmark_name) or (None, None)
+                raw_paths = entry[0]
+                candidates = raw_paths if isinstance(raw_paths, (list, tuple)) else [raw_paths]
+                quick = bool(params.get("quick_test"))
+                chosen = next((p for p in candidates
+                               if p and ("mini" in str(p).lower()) == quick), None)
+                if chosen is None and quick and candidates:
+                    # DATASETS lists full files only; derive the conventional
+                    # mini path instead of misreporting the full dataset.
+                    full = Path(str(candidates[0]))
+                    mini = full.with_name(full.stem.replace("_full", "") + "_mini" + full.suffix)
+                    chosen = str(mini) if mini.exists() else str(full)
+                path = Path(chosen) if chosen else None
+                if path is not None and not path.is_absolute():
+                    path = Path(__file__).parents[2] / path
+                run.set_meta(dataset_meta(path, len(dataset)))
+        except Exception as exc:
+            logger.debug("dataset metadata capture failed: %s", exc)
         self.db.commit()
 
         if not dataset:
@@ -584,10 +680,13 @@ class BaseBenchmark(ABC):
         return "ok", last_check
 
     def _store_repetition(self, run_id: int, run, sample: Dict[str, Any],
-                          i: int, result_data: Dict[str, Any], run_logger) -> None:
+                          i: int, result_data: Dict[str, Any], run_logger,
+                          params: Dict[str, Any] | None = None) -> None:
         """Record a repetition-skipped sample and advance the index."""
         run_logger.warning("Repetition detected at index %d, skipping sample.", i)
         trigger = getattr(self.client, '_rep_trigger', None) or {}
+        attempt, retry_ids_json = _retry_lineage(
+            params, sample.get("task_id", f"sample_{i}"))
         scoring_details = json.dumps({"repetition": {
             "triggered_by": trigger.get("strategy"),
             "phase": trigger.get("phase"),
@@ -607,6 +706,16 @@ class BaseBenchmark(ABC):
             thinking_tokens=result_data.get("thinking_tokens", 0),
             response_tokens=result_data.get("response_tokens", 0),
             scoring_details=scoring_details,
+            finish_reason="repetition",
+            error_category="repetition",
+            attempt_index=attempt,
+            retried_task_ids=retry_ids_json,
+            sample_meta_json=json.dumps(
+                {**(result_data.get("_sample_meta") or {}),
+                 "repetition": {"triggered_by": trigger.get("strategy"),
+                                "phase": trigger.get("phase"),
+                                "consecutive": trigger.get("consecutive")}},
+                default=str),
         )
         if (run.get_parameters() or {}).get("retry_in_place"):
             _replace_retry_stale_rows(self.db, run_id, [rep_result.task_id])
@@ -618,12 +727,28 @@ class BaseBenchmark(ABC):
 
     @staticmethod
     def _result_to_record(run_id: int, sample: Dict[str, Any], i: int,
-                          result_data: Dict[str, Any]) -> Result:
+                          result_data: Dict[str, Any],
+                          params: Dict[str, Any] | None = None) -> Result:
         """Build a Result row from a sample's result dict (incl. scoring_details)."""
+        result_data = dict(result_data)
         if result_data.get("stream_timed_out"):
             if not result_data.get("error_message"):
                 result_data["error_message"] = "Stream timed out — no tokens received for 60s (sample skipped)"
             result_data["correct"] = False
+
+        sample_meta = result_data.pop("_sample_meta", None) or {}
+        finish_reason = result_data.pop("finish_reason", None) or sample_meta.get("stop_reason_raw")
+        error_category = result_data.pop("error_category", None) or sample_meta.get("error_category")
+        params = params or {}
+        if isinstance(sample_meta.get("sample_config"), dict):
+            sample_meta["sample_config"].update({
+                k: params.get(k) for k in (
+                    "temperature", "max_completion_tokens", "system_prompt",
+                    "quick_test", "stream_timeout", "stream_retries",
+                    "disable_repetition_detection", "context_length")
+            })
+        task_id = sample.get("task_id", f"sample_{i}")
+        retry_count, retried_ids_json = _retry_lineage(params, task_id)
 
         standard_keys = {"prompt", "raw_response", "extracted_code",
                          "correct", "error_message", "elapsed_time",
@@ -652,11 +777,17 @@ class BaseBenchmark(ABC):
             thinking_tokens=result_data.get("thinking_tokens", 0),
             response_tokens=result_data.get("response_tokens", 0),
             prompt_tokens=result_data.get("prompt_tokens", 0),
-            scoring_details=scoring_details
+            scoring_details=scoring_details,
+            finish_reason=finish_reason,
+            error_category=error_category,
+            attempt_index=retry_count,
+            retried_task_ids=retried_ids_json,
+            sample_meta_json=json.dumps(sample_meta, default=str) if sample_meta else None,
         )
 
     def _store_sample_failure(self, run_id: int, run, sample: Dict[str, Any], i: int,
-                              exc: Exception, run_logger, flush_fn) -> str:
+                              exc: Exception, run_logger, flush_fn,
+                              params: Dict[str, Any] | None = None) -> str:
         """Record a failed sample; returns "aborted" when the loop must stop, else "continue".
 
         A single bad sample (transient HTTP error, parse failure, LM Studio
@@ -681,6 +812,13 @@ class BaseBenchmark(ABC):
                 error_message=str(exc),
                 elapsed_time=0.0, tps=0.0, ttft=0.0,
                 thinking_tokens=0, response_tokens=0,
+                finish_reason="error",
+                error_category=classify_error(str(exc), exc),
+                attempt_index=_retry_lineage(params, task_id)[0],
+                retried_task_ids=_retry_lineage(params, task_id)[1],
+                sample_meta_json=json.dumps(
+                    {"error_class": type(exc).__name__,
+                     "failed_at_index": i, "scorer_rev": SCORER_REV}, default=str),
             )
             if (run.get_parameters() or {}).get("retry_in_place"):
                 _replace_retry_stale_rows(self.db, run_id, [fail_result.task_id])
@@ -824,10 +962,11 @@ class BaseBenchmark(ABC):
 
                     rep_detected = not getattr(self.client, '_rep_disabled', False) and getattr(self.client, '_repetition_detected', False)
                     if rep_detected:
-                        self._store_repetition(run_id, run, sample, i, result_data, run_logger)
+                        self._store_repetition(run_id, run, sample, i, result_data,
+                                               run_logger, params)
                         continue
 
-                    result_record = self._result_to_record(run_id, sample, i, result_data)
+                    result_record = self._result_to_record(run_id, sample, i, result_data, params)
                     result_buffer.append(result_record)
                     _batch_count += 1
                     consecutive_failures = 0
@@ -850,7 +989,7 @@ class BaseBenchmark(ABC):
                     raise
                 except Exception as exc:
                     outcome = self._store_sample_failure(
-                        run_id, run, sample, i, exc, run_logger, _flush_batch)
+                        run_id, run, sample, i, exc, run_logger, _flush_batch, params)
                     if outcome == "aborted":
                         return
                     consecutive_failures += 1
@@ -860,6 +999,10 @@ class BaseBenchmark(ABC):
                         if _abort_if_flush_failed():
                             return
                         run.status = "FAILED"
+                        params["_failure_class"] = "ConsecutiveSampleFailures"
+                        params["_failed_at_index"] = i + 1
+                        run.set_parameters({k: v for k, v in params.items()
+                                            if k != "_halt_event"})
                         self.db.commit()
                         return
                     continue

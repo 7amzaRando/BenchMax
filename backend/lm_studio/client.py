@@ -1,5 +1,6 @@
 import time
 import asyncio
+import hashlib
 import json
 import re
 import orjson as _orjson
@@ -65,8 +66,22 @@ class GenerationResult(TypedDict):
     # (arguments parsed to dict). Empty list when the model used the
     # text-fence protocol instead.
     tool_calls: List[Dict[str, Any]]
+    # Expanded observability (all optional; missing signals are None / empty).
+    stop_reason_raw: Optional[str]
+    usage_raw: Optional[Dict[str, Any]]
+    response_id: Optional[str]
+    response_model: Optional[str]
+    response_created: Optional[int]
+    itl_samples: List[float]
+    http_requests: int
+    stream_reconnects: int
+    sse_lines: int
+    bytes_received: int
+    raw_sse_sha256: Optional[str]
+    request_messages: List[Dict[str, Any]]
+    tool_stream_ms: float
 
-async def _iter_sse_lines(response):
+async def _iter_sse_lines(response, stats: Optional[Dict[str, Any]] = None):
     """Yield decoded SSE lines from an httpx streaming response.
 
     Single-level generator driven straight off ``aiter_raw()`` — the httpx
@@ -77,10 +92,16 @@ async def _iter_sse_lines(response):
     """
     raw = response.aiter_raw()
     buf = b""
+    digest = hashlib.sha256() if stats is not None else None
     try:
         async for chunk in raw:
             if isinstance(chunk, str):
                 chunk = chunk.encode("utf-8", "replace")
+            if stats is not None:
+                stats["bytes_received"] += len(chunk)
+                stats["sse_lines"] += chunk.count(b"\n")
+                assert digest is not None
+                digest.update(chunk)
             buf += chunk
             while b"\n" in buf:
                 line, buf = buf.split(b"\n", 1)
@@ -91,6 +112,8 @@ async def _iter_sse_lines(response):
         if tail:
             yield tail
     finally:
+        if stats is not None and digest is not None:
+            stats["raw_sse_sha256"] = digest.hexdigest()
         await raw.aclose()
 
 class LMStudioClient:
@@ -664,6 +687,18 @@ class LMStudioClient:
             ttft = 0.0
             start_time = time.time()
             first_chunk_received = False
+            # Expanded observability signals for this attempt.
+            itl_samples: List[float] = []
+            last_content_ts: Optional[float] = None
+            stream_stats: Dict[str, Any] = {
+                "bytes_received": 0, "sse_lines": 0, "raw_sse_sha256": None}
+            usage_raw: Optional[Dict[str, Any]] = None
+            response_id: Optional[str] = None
+            response_model: Optional[str] = None
+            response_created: Optional[int] = None
+            stop_reason_raw = ""
+            first_tool_ts: Optional[float] = None
+            last_tool_ts: Optional[float] = None
 
             try:
                 logger.debug("Starting streaming request to %s (attempt %d/%d)", url, attempt + 1, max_retries + 1)
@@ -681,7 +716,7 @@ class LMStudioClient:
                     aborted = False
                     done = False
                     post_done_lines = 0
-                    async with aclosing(_iter_sse_lines(response)) as _lines:
+                    async with aclosing(_iter_sse_lines(response, stream_stats)) as _lines:
                         async for line in _lines:
                             if done:
                                 # Drain the tail instead of breaking: breaking
@@ -709,18 +744,35 @@ class LMStudioClient:
                             except Exception as parse_err:
                                 logger.debug(f"Chunk parsing warning: {parse_err}")
                                 continue
+                            if not response_id and chunk_json.get("id"):
+                                response_id = str(chunk_json["id"])
+                            if not response_model and chunk_json.get("model"):
+                                response_model = str(chunk_json["model"])
+                            if response_created is None and chunk_json.get("created") is not None:
+                                response_created = chunk_json["created"]
                             choices = chunk_json.get("choices", [])
                             if choices:
                                 fr = choices[0].get("finish_reason")
                                 if fr:
                                     finish_reason = fr
+                                    stop_reason_raw = str(fr)
                                 delta = choices[0].get("delta", {})
+                                if isinstance(delta, dict) and delta.get("tool_calls"):
+                                    tool_now = time.time()
+                                    if first_tool_ts is None:
+                                        first_tool_ts = tool_now
+                                    last_tool_ts = tool_now
                                 got_content, aborted = self._accumulate_delta_text(
                                     delta, thinking_parts, full_text_parts
                                 )
-                                if got_content and not first_chunk_received:
-                                    ttft = time.time() - start_time
-                                    first_chunk_received = True
+                                if got_content:
+                                    now = time.time()
+                                    if last_content_ts is not None:
+                                        itl_samples.append(now - last_content_ts)
+                                    last_content_ts = now
+                                    if not first_chunk_received:
+                                        ttft = now - start_time
+                                        first_chunk_received = True
                                 if aborted:
                                     finish_reason = "repetition"
                                     # Close the stream while the loop is alive so the
@@ -729,6 +781,7 @@ class LMStudioClient:
                                     break
                             if "usage" in chunk_json:
                                 usage = chunk_json["usage"]
+                                usage_raw = dict(usage) if isinstance(usage, dict) else None
                                 prompt_tokens_est = usage.get("prompt_tokens", prompt_tokens_est)
                                 completion_tokens_est = usage.get("completion_tokens", completion_tokens_est)
             except RuntimeError:
@@ -774,6 +827,20 @@ class LMStudioClient:
                 "total_time": total_time,
                 "finish_reason": finish_reason,
                 "tool_calls": self._assemble_tool_calls(),
+                "stop_reason_raw": stop_reason_raw or None,
+                "usage_raw": usage_raw,
+                "response_id": response_id,
+                "response_model": response_model,
+                "response_created": response_created,
+                "itl_samples": itl_samples,
+                "http_requests": attempt + 1,
+                "stream_reconnects": attempt,
+                "sse_lines": stream_stats["sse_lines"],
+                "bytes_received": stream_stats["bytes_received"],
+                "raw_sse_sha256": stream_stats["raw_sse_sha256"],
+                "tool_stream_ms": (round((last_tool_ts - first_tool_ts) * 1000.0, 3)
+                                   if first_tool_ts is not None and last_tool_ts is not None
+                                   else 0.0),
             }
         # Unreachable: the loop either returns or raises. Kept for type-checkers.
         raise RuntimeError(
@@ -793,6 +860,20 @@ class LMStudioClient:
         parse_fn,
         stop_reason: str = "",
         tool_calls: Optional[List[Dict[str, Any]]] = None,
+        *,
+        stop_reason_raw: Optional[str] = None,
+        usage_raw: Optional[Dict[str, Any]] = None,
+        response_id: Optional[str] = None,
+        response_model: Optional[str] = None,
+        response_created: Optional[int] = None,
+        itl_samples: Optional[List[float]] = None,
+        http_requests: int = 1,
+        stream_reconnects: int = 0,
+        sse_lines: int = 0,
+        bytes_received: int = 0,
+        raw_sse_sha256: Optional[str] = None,
+        request_messages: Optional[List[Dict[str, Any]]] = None,
+        tool_stream_ms: float = 0.0,
     ) -> GenerationResult:
         """Split thinking/answer, estimate tokens, compute TPS, build the result dict."""
         tool_calls = tool_calls or []
@@ -846,6 +927,19 @@ class LMStudioClient:
             answer_tokens=answer_tokens,
             stop_reason=stop_reason or "stop",
             tool_calls=tool_calls,
+            stop_reason_raw=stop_reason_raw,
+            usage_raw=usage_raw,
+            response_id=response_id,
+            response_model=response_model,
+            response_created=response_created,
+            itl_samples=itl_samples or [],
+            http_requests=http_requests,
+            stream_reconnects=stream_reconnects,
+            sse_lines=sse_lines,
+            bytes_received=bytes_received,
+            raw_sse_sha256=raw_sse_sha256,
+            request_messages=request_messages or [],
+            tool_stream_ms=tool_stream_ms,
         )
 
     async def _native_api_url(self, path: str) -> str:
@@ -1096,6 +1190,19 @@ class LMStudioClient:
             self._parse_reasoning_and_answer,
             stop_reason=outcome["finish_reason"],
             tool_calls=outcome["tool_calls"],
+            stop_reason_raw=outcome.get("stop_reason_raw"),
+            usage_raw=outcome.get("usage_raw"),
+            response_id=outcome.get("response_id"),
+            response_model=outcome.get("response_model"),
+            response_created=outcome.get("response_created"),
+            itl_samples=outcome.get("itl_samples"),
+            http_requests=outcome.get("http_requests", 1),
+            stream_reconnects=outcome.get("stream_reconnects", 0),
+            sse_lines=outcome.get("sse_lines", 0),
+            bytes_received=outcome.get("bytes_received", 0),
+            raw_sse_sha256=outcome.get("raw_sse_sha256"),
+            request_messages=payload.get("messages") or [],
+            tool_stream_ms=outcome.get("tool_stream_ms", 0.0),
         )
 
     async def generate_chat_completion(
@@ -1188,5 +1295,18 @@ class LMStudioClient:
             self._parse_reasoning_and_answer,
             stop_reason=outcome["finish_reason"],
             tool_calls=outcome["tool_calls"],
+            stop_reason_raw=outcome.get("stop_reason_raw"),
+            usage_raw=outcome.get("usage_raw"),
+            response_id=outcome.get("response_id"),
+            response_model=outcome.get("response_model"),
+            response_created=outcome.get("response_created"),
+            itl_samples=outcome.get("itl_samples"),
+            http_requests=outcome.get("http_requests", 1),
+            stream_reconnects=outcome.get("stream_reconnects", 0),
+            sse_lines=outcome.get("sse_lines", 0),
+            bytes_received=outcome.get("bytes_received", 0),
+            raw_sse_sha256=outcome.get("raw_sse_sha256"),
+            request_messages=payload.get("messages") or [],
+            tool_stream_ms=outcome.get("tool_stream_ms", 0.0),
         )
 

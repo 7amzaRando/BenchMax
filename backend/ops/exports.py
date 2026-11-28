@@ -1,6 +1,7 @@
 """File exports (CSV/JSON/XLSX/markdown), Trusted Cards, and diffs."""
 
 import html as html_mod
+import json
 import logging
 import os
 import re
@@ -104,6 +105,15 @@ def _run_params_for_export(run) -> dict:
         "context_length": params.get("context_length", ""),
         "api_url": params.get("api_url", ""),
         "batch_id": run.batch_id if run is not None and run.batch_id else "",
+        "detection_off": bool(getattr(run, "detection_off", False)) if run is not None else False,
+        "queued_at": getattr(run, "queued_at", None),
+        "started_at": getattr(run, "started_at", None),
+        "ended_at": getattr(run, "ended_at", None),
+        "termination_reason": (getattr(run, "termination_reason", None) or ""),
+        "failed_at_index": getattr(run, "failed_at_index", None),
+        "error_class": (getattr(run, "error_class", None) or ""),
+        "run_meta": json.dumps(run.get_meta(), default=str)
+        if run is not None and hasattr(run, "get_meta") else "{}",
     }
 
 
@@ -127,6 +137,10 @@ def _result_to_export_dict(r, run=None) -> dict:
         "prompt": r.prompt,
         "raw_response": r.raw_response,
         "extracted_code": r.extracted_code,
+        "finish_reason": getattr(r, "finish_reason", None) or "",
+        "error_category": getattr(r, "error_category", None) or "",
+        "attempt_index": getattr(r, "attempt_index", 0) or 0,
+        "sample_meta": json.dumps(getattr(r, "get_meta", lambda: {})(), default=str),
     }
     if run is not None:
         row.update(_run_params_for_export(run))
