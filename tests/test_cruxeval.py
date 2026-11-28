@@ -200,7 +200,7 @@ class TestDockerPath:
         res = check_correctness_cruxeval(
             "def f(nums):\n    return nums", "[1, 2, 3]", "[1, 2, 3]", timeout=3.0,
         )
-        assert "unknown executor" not in res["result"], "benchmax-sandbox image predates the cruxeval/scicode executor — rebuild the image"
+        assert "unknown executor" not in res["result"], "benchmax-sandbox image predates the cruxeval executor — rebuild the image"
         assert res["passed"] is True
 
     def test_wrong_input_fails(self):
@@ -210,5 +210,5 @@ class TestDockerPath:
         res = check_correctness_cruxeval(
             "def f(nums):\n    return nums", "[9, 9]", "[1, 2, 3]", timeout=3.0,
         )
-        assert "unknown executor" not in res["result"], "benchmax-sandbox image predates the cruxeval/scicode executor — rebuild the image"
+        assert "unknown executor" not in res["result"], "benchmax-sandbox image predates the cruxeval executor — rebuild the image"
         assert res["passed"] is False

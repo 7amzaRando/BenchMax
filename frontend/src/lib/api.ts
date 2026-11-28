@@ -693,14 +693,28 @@ export function getTelemetry() {
   return fetchJson<TelemetryData>('/telemetry');
 }
 
-let _benchmarksCache: { data: { benchmarks: { label: string; name: string; docker?: boolean; docker_partial?: boolean; runtime_generated?: boolean }[] }; ts: number } | null = null
+// Mirrors the /api/benchmarks payload built from BENCHMARKS + BENCHMARK_META.
+// `category`/`samples`/`short` are consumed by the picker and were previously
+// hidden behind a cast at the call site.
+export interface BenchmarkOption {
+  label: string
+  name: string
+  category?: string
+  samples?: number
+  short?: string
+  docker?: boolean
+  docker_partial?: boolean
+  runtime_generated?: boolean
+}
+
+let _benchmarksCache: { data: { benchmarks: BenchmarkOption[] }; ts: number } | null = null
 const BENCHMARKS_CACHE_TTL = 5 * 60 * 1000
 
 export function getBenchmarks() {
   if (_benchmarksCache && Date.now() - _benchmarksCache.ts < BENCHMARKS_CACHE_TTL) {
     return Promise.resolve(_benchmarksCache.data)
   }
-  return fetchJson<{ benchmarks: { label: string; name: string; docker?: boolean; docker_partial?: boolean; runtime_generated?: boolean }[] }>('/benchmarks').then(data => {
+  return fetchJson<{ benchmarks: BenchmarkOption[] }>('/benchmarks').then(data => {
     _benchmarksCache = { data, ts: Date.now() }
     return data
   })

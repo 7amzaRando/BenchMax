@@ -8,6 +8,8 @@ import json as _json
 import threading
 from unittest.mock import MagicMock
 
+import pytest
+
 from backend.lm_studio.client import LMStudioClient
 
 

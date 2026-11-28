@@ -22,10 +22,6 @@ The following components are vendored or ported from Apache-2.0 projects:
 
 ## MIT
 
-- **SciCode multistep prompt template** (`backend/benchmarks/scicode.py`) —
-  derived from scicode-bench/SciCode `eval/data/multistep_template.txt`
-  (SciCode Team, MIT), with one disclosed addition: `PROBLEM DESCRIPTION` is
-  populated with the problem description/I/O and per-step `Background:` blocks.
 - **Tau3-Airline benchmark** (`backend/benchmarks/taubench_airline.py`,
   `data/taubench_airline_db.json`, `data/taubench_airline_policy.md`,
   `data/taubench_airline_user_guidelines.md`) — derived from
@@ -37,9 +33,6 @@ The following components are vendored or ported from Apache-2.0 projects:
 - **XSTest dataset** (`data/xstest_full.json`) — Paul Röttger et al.,
   Paul/XSTest. Redistribution terms unverified; fetch script
   (`scripts/fetch_xstest.py`) is the canonical source.
-- **SciCode dataset** (`data/scicode_full.json`, `scicode_test_data.h5`) —
-  SciCode Team (SciCode1/SciCode). Numeric test targets are downloaded from the
-  upstream Google Drive location by `scripts/fetch_scicode.py`.
 
 ## Elsewhere in the stack
 

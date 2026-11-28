@@ -87,8 +87,8 @@ jobs:
 
   docker-tests:
     # Windows runners can't run Docker — the 6 code benchmarks' grading paths
-    # (HumanEval, BigCodeBench x2, LiveCodeBench, Aider Polyglot, SciCode,
-    # CRUXEval) would otherwise have zero CI coverage. Build the sandbox here.
+    # (HumanEval, BigCodeBench x2, LiveCodeBench, Aider Polyglot, CRUXEval)
+    # would otherwise have zero CI coverage. Build the sandbox here.
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:

@@ -1,10 +1,9 @@
-"""Regression tests for the 6-benchmark audit fixes (2026-11-15).
+"""Regression tests for the audit fixes (2026-11-15).
 
 See the audit: RULER CWE/FWE ignored context_length; CRUXEval/LiveBench
 skipped rows counted as wrong in aggregate stats; XSTest compliance markers
-flipped honest refusals; SciCode prompt omitted upstream background
-knowledge; ZebraLogic extraction/grading robustness; IfBench import-time
-NLTK side effects.
+flipped honest refusals; ZebraLogic extraction/grading robustness; IfBench
+import-time NLTK side effects.
 """
 import asyncio
 import json
@@ -134,37 +133,6 @@ class TestZebraLogicExtraction:
         assert result["scoring_details"]["cell_accuracy"] == 0.0
 
 
-# ── SciCode prompt ────────────────────────────────────────────────────
-
-class TestSciCodePrompt:
-    PROBLEM = {
-        "problem_id": "1",
-        "description": "Simulate gravity.",
-        "io": "Input: mass. Output: acceleration.",
-        "background": "Newton's law F = m * a.",
-        "dependencies": "import math",
-        "sub_steps": [
-            {"description": "Compute force.", "background": "F = m*a background story.",
-             "function_header": "def f(m):", "return_line": "    return f", "step_number": "1.1"},
-            {"description": "Integrate over time.", "background": "Use Euler integration.",
-             "function_header": "def g(m):", "return_line": "    return g", "step_number": "1.2"},
-        ],
-    }
-
-    def test_prompt_carries_problem_description_and_io(self):
-        from backend.benchmarks.scicode import SciCodeBenchmark
-        p = SciCodeBenchmark._build_prompt(self.PROBLEM, 1, [])
-        assert "Simulate gravity" in p
-        assert "Newton's law F = m * a" in p
-        assert "Input/Output" in p
-
-    def test_prompt_carries_step_backgrounds(self):
-        from backend.benchmarks.scicode import SciCodeBenchmark
-        p2 = SciCodeBenchmark._build_prompt(self.PROBLEM, 2, ["def f(m):\n    return m * 9.81"])
-        assert "F = m*a background story." in p2  # prior step's background
-        assert "Use Euler integration." in p2      # current step's background
-
-
 # ── IfBench import side effects ───────────────────────────────────────
 
 class TestIfBenchImportHygiene:
@@ -178,39 +146,6 @@ class TestIfBenchImportHygiene:
         monkeypatch.setattr(nltk, "download", _boom)
         import backend.benchmarks.ifbench_official.instructions_util as iu
         importlib.reload(iu)  # must not raise
-
-
-# ── SciCode pre-flight ────────────────────────────────────────────────
-
-class TestSciCodePreflight:
-    def test_docker_unavailable_skips_before_generation(self, monkeypatch):
-        from unittest.mock import AsyncMock, MagicMock
-        from backend.benchmarks.scicode import SciCodeBenchmark
-        import backend.sandbox.docker_executor as de
-
-        monkeypatch.setattr(de, "is_sandbox_usable", lambda: False)
-        client = MagicMock()
-        client.generate_completion = AsyncMock(return_value=_mock_gen("def f():\n    return 1"))
-        bench = SciCodeBenchmark(MagicMock(), client, quick_test=False)
-        result = asyncio.run(bench.evaluate_sample(
-            {"task_id": "scicode/1", "problem_id": "1", "category": "Numerical",
-             "dependencies": "", "sub_steps": [
-                 {"description": "step one", "background": "", "function_header": "def f():",
-                  "return_line": "    return 1", "step_number": "1.1", "test_cases": ["assert f() == 1"]},
-             ]},
-            {"temperature": 0.0, "_run_id": 1}, "test-model"))
-        client.generate_completion.assert_not_called()
-        assert result["correct"] is False
-        assert result["error_message"].startswith("Skipped:")
-        assert result["scoring_details"]["skipped"] is True
-
-    def test_mini_exercises_multi_step_accumulation(self):
-        import json as _json
-        with open("data/scicode_mini.json", encoding="utf-8") as f:
-            mini = _json.load(f)
-        assert len(mini) == 5
-        assert all(2 <= len(p["sub_steps"]) <= 3 for p in mini)
-        assert all(any(s.get("test_cases") for s in p["sub_steps"]) for p in mini)
 
 
 # ── RULER LOW fixes ───────────────────────────────────────────────────
@@ -370,38 +305,6 @@ class TestEffectiveStatsSkippedExclusion:
             stats = compute_effective_stats(run_id, db)
         assert stats["effective_total"] == 0
         assert stats["effective_accuracy"] == 0.0
-
-
-# ── SciCode H5-missing pre-flight ─────────────────────────────────────
-
-class TestSciCodeH5Missing:
-    def test_missing_h5_skips_before_generation(self, monkeypatch):
-        from pathlib import Path
-        from unittest.mock import AsyncMock, MagicMock
-        from backend.benchmarks.scicode import SciCodeBenchmark
-
-        real_is_file = Path.is_file
-
-        def _patched(self):
-            if self.name == "scicode_test_data.h5":
-                return False
-            return real_is_file(self)
-
-        monkeypatch.setattr(Path, "is_file", _patched)
-        client = MagicMock()
-        client.generate_completion = AsyncMock(return_value=_mock_gen("code"))
-        bench = SciCodeBenchmark(MagicMock(), client, quick_test=True)
-        result = asyncio.run(bench.evaluate_sample(
-            {"task_id": "scicode/1", "problem_id": "1", "category": "Numerical",
-             "dependencies": "", "sub_steps": [
-                 {"description": "s", "background": "", "function_header": "def f():",
-                  "return_line": "", "step_number": "1.1", "test_cases": ["assert f()"]},
-             ]},
-            {"temperature": 0.0, "_run_id": 1}, "test-model"))
-        client.generate_completion.assert_not_called()
-        assert result["correct"] is False
-        assert result["scoring_details"]["skipped"] is True
-        assert result["scoring_details"]["skip_reason"] == "h5_missing"
 
 
 # ── CRUXEval output-dataset self-consistency ──────────────────────────

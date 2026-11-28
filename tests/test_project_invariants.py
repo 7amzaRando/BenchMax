@@ -46,6 +46,14 @@ def test_every_config_benchmark_has_a_class():
     assert not missing, f"BENCHMARKS with no BENCHMARK_CLASSES entry: {missing}"
 
 
+def test_benchmark_count_and_sample_total():
+    from backend.config import BENCHMARK_META
+
+    cfg = _config()
+    assert len(cfg["BENCHMARKS"]) == 35
+    assert sum(v["samples"] for v in BENCHMARK_META.values()) == 42572
+
+
 def test_every_mapped_class_is_in_config():
     from backend.ops.bench import BENCHMARK_CLASSES
 

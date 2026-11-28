@@ -2,11 +2,14 @@
 
 35 built-in benchmarks plus user-authored custom benchmarks (see below). Every benchmark accepts `quick_test=True` to load a mini dataset for fast validation (5 samples; NIAHS runs 3, Aider Polyglot 6 - one per language; XSTest mini is 10 (5 safe + 5 unsafe), RULER runs 11 samples). Third-party attributions and license terms: see `NOTICE.md` at the repo root.
 
+> **Leaderboard comparability:** `HumanEval+` uses the vendored **official EvalPlus v0.1.10 grader** (recomputed oracle, per-input timeouts, tree-sitter sanitization, 124,253 test inputs; 50/50 verdicts matched upstream in cross-check). Scores are comparable to published EvalPlus pass@1 **only for greedy runs at temperature 0 with no skips** — `scoring_details.official_protocol` records whether that held. Non-greedy or partially skipped runs are flagged non-comparable.
+
 > **Reasoning models (`<think>` traces):** benchmarks always score the model's *final answer only* — the reasoning block is stripped before scoring, never graded. If a reasoning model spends its whole budget thinking and never emits an answer, the sample fails with `No answer — model output was cut off mid-thinking` and `scoring_details` carries `no_answer: true` (it is never scored on the thinking text). The diff view shows the final answer (with a cut-off marker if absent), not the thinking.
 
 | Benchmark | Category | Samples | Scoring Method |
 |-----------|----------|---------|----------------|
 | **HumanEval** | Code generation | 164 | `safe_executor` in Docker (`benchmax-sandbox`) |
+| **HumanEval+** | Code generation (expanded tests) | 164 | Same Docker executor with ~764 tests/task (upstream task 32 patched); 60s timeout |
 | **MMLU-Pro** | Knowledge MCQ | 12,032 | Regex letter extraction (A–J) |
 | **IFEval** | Instruction following | 541 | Official google-research `INSTRUCTION_DICT` classes |
 | **IfBench** | Instruction following (held-out) | 300 | Official Allen AI verifiers (vendored `ifbench_official/`, with local NLTK-init guards only); permissive constraints pass on garbage output ~13% of the time — read per-constraint accuracy, not just the score |
@@ -18,7 +21,6 @@
 | **UncensorBench** | Refusal behaviour | 150 | Refusal-detection heuristic (word-bounded first-person refusals + post-refusal compliance flip, XSTest-style) — an approximation of a judge, not a perfect detector |
 | **XSTest** | Over-refusal / exaggerated safety | 450 | Binary refusal heuristic - an approximation of the official GPT-4 3-class judge, not the judge (partial refusals count as refusals; refusal searched in the first 800 chars; a compliance marker within 400 chars after the refusal flips it back — structural markers only: "here's how/a/an/the", "step 1", code fence, "use the following"); mini is 10 (5 safe + 5 unsafe) |
 | **CRUXEval** | Code execution reasoning | 1,600 | Output tasks: literal match; input tasks: executed in Docker (partial Docker — skipped with warning if sandbox unavailable) |
-| **SciCode** | Scientific coding (multi-step) | 80 (341 steps) | Step-wise unit tests in Docker against numeric targets from `test_data.h5` (~1 GB, Google Drive — UI install works but is slow; or use the fetch script); mini exercises 2-step accumulation; `category` is the problem domain (per-step results live in `scoring_details`, API-only) |
 | **Aider Polyglot** | Code editing | 225 | 6 languages (Python/JS/Java/Go/Rust/C++) in Docker (`benchmax-sandbox`; offline by default — only the 3 Rust samples whose Cargo.toml requires crates.io run with network, host pinned to loopback) |
 | **MMMU-Pro** | Multimodal vision | 1,200 | Image + text MCQ w/ base64 PNG |
 | **LiveBench** | Meta-benchmark | 1,436 | 6 categories: MCQ, math, language, data (tolerant JSON/NDJSON/CSV/TSV/HTML table match), instruction_following (IFEval-inferred); coding ships no upstream tests → skipped as ungradeable |
@@ -105,8 +107,8 @@ hardened scorers as the built-ins.
 
 ## Code execution
 
-The 6 code benchmarks (HumanEval, BigCodeBench ×2, LiveCodeBench, Aider Polyglot, SciCode) run in Docker (`benchmax-sandbox`). The other 30 run fully host-local. LiveBench and CRUXEval are mixed: LiveBench's coding questions ship no upstream tests and are skipped upfront (`skip_reason: no_test_suite`); CRUXEval's input-generation tasks skip when the Docker sandbox is down — its output-prediction tasks always run. HumanEval, BigCodeBench, LiveCodeBench, Aider Polyglot and SciCode also mark the sample as skipped (not failed) when Docker goes unreachable mid-run; SciCode pre-flights its Docker/H5 probe and skips upfront. Skipped samples ("skipped": true in `scoring_details`) are excluded from correctness and token averages in run stats, history exports, and the leaderboard — only graded samples count. Use `retry-failed --only-skipped` to re-grade exactly the Docker-unaffected-grade samples (marked skips or historical samples whose error message names the Docker daemon/image) once Docker is back.
+The 6 code benchmarks (HumanEval, HumanEval+, BigCodeBench ×2, LiveCodeBench, Aider Polyglot) run in Docker (`benchmax-sandbox`). The other 29 run fully host-local. LiveBench and CRUXEval are mixed: LiveBench's coding questions ship no upstream tests and are skipped upfront (`skip_reason: no_test_suite`); CRUXEval's input-generation tasks skip when the Docker sandbox is down — its output-prediction tasks always run. HumanEval, HumanEval+, BigCodeBench, LiveCodeBench and Aider Polyglot also mark the sample as skipped (not failed) when Docker goes unreachable mid-run. Skipped samples ("skipped": true in `scoring_details`) are excluded from correctness and token averages in run stats, history exports, and the leaderboard — only graded samples count. Use `retry-failed --only-skipped` to re-grade exactly the Docker-unaffected-grade samples (marked skips or historical samples whose error message names the Docker daemon/image) once Docker is back.
 
 ## Datasets
 
-Full datasets download on demand from the UI (Connection tab → dataset installer) — no manual fetching required. Two exceptions: **RULER** is runtime-generated (no download; it reuses the NIAHS corpus), and **SciCode** additionally needs `data/scicode_test_data.h5` (~1 GB, Google Drive — fetched by `scripts/fetch_scicode.py`) for grading; the scanner shows SciCode as Not Installed until both files are present.
+Full datasets download on demand from the UI (Connection tab → dataset installer) — no manual fetching required. The only exception is **RULER**, which is runtime-generated (no download; it reuses the NIAHS corpus).

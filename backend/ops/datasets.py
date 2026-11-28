@@ -29,6 +29,18 @@ from backend.ops.stats import _compute_result_stats
 
 logger = logging.getLogger(__name__)
 
+# Docker-only benchmarks (benchmax-sandbox image + running daemon). These BLOCK a run
+# without Docker because every sample needs the sandbox. Kept at module level so the
+# invariant test can pin it against BENCHMARK_META["docker"] — a new Docker benchmark
+# must be added here too, or readiness silently reports "ready" and the whole run skips.
+_DOCKER_BENCHMARKS = {
+    "Aider Polyglot", "HumanEval", "HumanEval+", "BigCodeBench",
+    "BigCodeBench-Hard", "LiveCodeBench",
+}
+# Partial-Docker benchmarks: only one slice needs the sandbox (LiveBench coding,
+# CRUXEval input generation). These WARN but never block.
+_DOCKER_PARTIAL_BENCHMARKS = {"LiveBench", "CRUXEval"}
+
 _dataset_scan_cache: pd.DataFrame | None = None
 _dataset_scan_cache_time: float = 0.0
 _DATASET_SCAN_CACHE_TTL = 30.0  # seconds
@@ -126,19 +138,6 @@ def check_benchmark_readiness(benchmark_name: str, quick_test: bool = False) -> 
                     "action": "install_dataset",
                 })
 
-    # Docker-only benchmarks (benchmax-sandbox image + running daemon).
-    # These BLOCK the run without Docker — every sample needs the sandbox.
-    _DOCKER_BENCHMARKS = {
-        "Aider Polyglot", "HumanEval", "BigCodeBench",
-        "BigCodeBench-Hard", "LiveCodeBench", "SciCode",
-    }
-    # Partial-Docker benchmarks: only one slice needs the sandbox (LiveBench
-    # coding questions via check_correctness_humaneval; CRUXEval input
-    # generation; the rest runs host-local). These WARN but never block.
-    _DOCKER_PARTIAL_BENCHMARKS = {
-        "LiveBench",
-        "CRUXEval",
-    }
     if benchmark_name in _DOCKER_BENCHMARKS:
         issues.extend(_docker_runtime_issues(benchmark_name, blocking=True))
     elif benchmark_name in _DOCKER_PARTIAL_BENCHMARKS:
@@ -385,15 +384,11 @@ async def install_dataset(bench_name: str, hf_token: str = "") -> str:
         if saved_token:
             env["HF_TOKEN"] = saved_token
 
-    # SciCode's fetch pulls ~1 GB from Google Drive; 120s will never finish.
-    # Other installs are quick JSON/HF snapshots — keep them bounded.
-    timeout = 7200 if bench_name == "SciCode" else 120
-
     try:
         result = await asyncio.to_thread(
             subprocess.run,
             [sys.executable, str(script)],
-            capture_output=True, text=True, timeout=timeout, env=env,
+            capture_output=True, text=True, timeout=120, env=env,
         )
         output = (result.stdout + "\n" + result.stderr).strip()
         if result.returncode == 0:

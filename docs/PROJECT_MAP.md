@@ -225,7 +225,7 @@ stateDiagram-v2
 ```mermaid
 flowchart LR
     raw["raw_response"] --> kind{benchmark class}
-    kind -->|code| docker["safe_executor → benchmax-sandbox<br/>HumanEval · BigCodeBench · LiveCodeBench<br/>Aider Polyglot · SciCode · CRUXEval-input"]
+    kind -->|code| docker["safe_executor → benchmax-sandbox<br/>HumanEval · HumanEval+ · BigCodeBench · LiveCodeBench<br/>Aider Polyglot · CRUXEval-input"]
     kind -->|MCQ| mcq["score_mcq() regex letter<br/>(mmlu_pro, generic GenericMCQBenchmark…)"]
     kind -->|exact| exact["score_exact() / literal_eval<br/>(AIME, LongContextMemory, CRUXEval-output)"]
     kind -->|AST| ast["bfcl_checker.ast_checker()<br/>(BFCL v3 / ToolCall)"]
@@ -245,6 +245,7 @@ flowchart LR
 | # | Benchmark | Scoring | Samples | Docker? |
 |---|---|---|---|---|
 | 1 | HumanEval | code tests via `benchmax-sandbox` | 164 | ✅ required |
+| 1b | HumanEval+ | expanded EvalPlus tests in sandbox (local port, not leaderboard-comparable) | 164 | ✅ required |
 | 2 | MMLU-Pro | MCQ A–J | 12,032 | host |
 | 3 | IFEval | official google-research verifiers | 541 | host |
 | 4 | AIME | int extraction (Answer: / \\boxed{} / last int) | 90 | host |
@@ -278,7 +279,6 @@ flowchart LR
 | 31 | CRUXEval | output: literal compare · input: sandbox | 1,600 | mixed* |
 | 32 | XSTest | refusal heuristic (approximation, documented) | 450 | host |
 | 33 | RULER | runtime-generated synthetic long-context | 22 | host |
-| 34 | SciCode | multi-step codegen, graded vs H5 targets | 80 (341 steps) | ✅ required |
 
 \* LiveBench coding category and CRUXEval input tasks use Docker when available, otherwise skip-with-warning. Everything else in those benchmarks runs host-local.
 
@@ -439,7 +439,7 @@ C:\Main\BenchMax\
 ├── backend/                       ← FastAPI app (see §7)
 ├── frontend/                      ← React SPA (src/ → dist/ is what FastAPI serves)
 ├── data/                          ← 35+ benchmark datasets (*_full.json / *_mini.json)
-│   └── bfcl/ · safety/ · mmmu_pro_images/ · taubench_* · niahs_corpus.json · scicode_test_data.h5
+│   └── bfcl/ · safety/ · mmmu_pro_images/ · taubench_* · niahs_corpus.json 
 ├── records/                       ← benchmax.db (auto-created) · custom_benchmarks/*.json
 ├── tests/                         ← pytest suite (52 files)
 ├── scripts/                       ← fetch_*.py dataset installers (one-time, need HF token for gated sets)
@@ -484,7 +484,7 @@ C:\Main\BenchMax\
 | **Effective accuracy** | Retry-chain-merged accuracy (latest result per `task_id` wins). Computed, never stored. |
 | **Runtime-generated** | Samples materialized at run time (NIAHS/RULER); unreproducible ⇒ not retryable. |
 | **TTFT / TPS** | Time to first token / tokens per second — the latency/speed telemetry BenchMax records everywhere. |
-| **`benchmax-sandbox`** | The Docker image (Python 3.11 + Node 22 + GCC + Java 17 + Go 1.22 + Rust 1.75, h5py) grading all code benchmarks with `--cap-drop ALL` — `--network none` except Aider Polyglot, which runs offline by default (only the 3 Rust crates.io samples get network, host pinned to loopback) |
+| **`benchmax-sandbox`** | The Docker image (Python 3.11 + Node 22 + GCC + Java 17 + Go 1.22 + Rust 1.75) grading all code benchmarks with `--cap-drop ALL` — `--network none` except Aider Polyglot, which runs offline by default (only the 3 Rust crates.io samples get network, host pinned to loopback) |
 | **Custom benchmark** | User-authored JSON benchmark in `records/custom_benchmarks/` — no code required. |
 
 ---

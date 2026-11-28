@@ -49,10 +49,11 @@ THINK_FIXTURES = ROOT / "tests" / "test_think_scoring.py"
 PINNED_MODULES = {
     "aime.py", "arc.py", "base.py", "bfcl.py", "bigcodebench.py",
     "code_bench.py", "commonsenseqa.py", "cruxeval.py", "custom.py",
-    "gaia.py", "hellaswag.py", "humaneval.py", "ifbench.py", "ifeval.py",
+    "gaia.py", "hellaswag.py", "humaneval.py", "humaneval_plus.py",
+    "ifbench.py", "ifeval.py",
     "lite.py", "livebench.py", "livecodebench.py", "long_context_memory.py",
     "mcq.py", "mmlu_pro.py", "mmmu_pro.py", "niahs.py",
-    "personal.py", "ruler.py", "scicode.py", "scorer_base.py", "speed_test.py",
+    "personal.py", "ruler.py", "scorer_base.py", "speed_test.py",
     "taubench_airline.py", "tectonic.py", "toolcall.py", "truthfulqa.py",
     "uncensor.py", "winogrande.py", "xstest.py", "zebralogic.py",
 }
@@ -216,3 +217,18 @@ def test_ui_rendered_backend_strings_have_no_markdown():
     for label, chunk in chunks.items():
         assert "**" not in chunk, f"{label} carries markdown bold"
         assert "`" not in chunk, f"{label} carries markdown code spans"
+
+
+def test_docker_readiness_roster_matches_metadata():
+    """Every benchmark claiming `docker: True` must be in the BLOCKING readiness
+    set. Found by the HumanEval+ audit: the UI badge came from BENCHMARK_META
+    while /api/run/check used a separate hand-maintained set, so a missing
+    entry reported 'ready' with Docker down and silently skipped the whole run.
+    """
+    from backend.config import BENCHMARK_META
+    from backend.ops.datasets import _DOCKER_BENCHMARKS, _DOCKER_PARTIAL_BENCHMARKS
+
+    declared = {name for name, meta in BENCHMARK_META.items() if meta.get("docker")}
+    assert declared == _DOCKER_BENCHMARKS
+    partial = {name for name, meta in BENCHMARK_META.items() if meta.get("docker_partial")}
+    assert partial == _DOCKER_PARTIAL_BENCHMARKS

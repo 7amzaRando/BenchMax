@@ -12,6 +12,7 @@ logger = logging.getLogger(__name__)
 
 BENCHMARK_CLASSES = {
     "HumanEval": ("backend.benchmarks.humaneval", "HumanEvalBenchmark"),
+    "HumanEval+": ("backend.benchmarks.humaneval_plus", "HumanEvalPlusBenchmark"),
     "MMLU-Pro": ("backend.benchmarks.mmlu_pro", "MMLUProBenchmark"),
     "IFEval": ("backend.benchmarks.ifeval", "IFEvalBenchmark"),
     "AIME": ("backend.benchmarks.aime", "AIMEBenchmark"),
@@ -45,7 +46,6 @@ BENCHMARK_CLASSES = {
     "CRUXEval": ("backend.benchmarks.cruxeval", "CRUXEvalBenchmark"),
     "XSTest": ("backend.benchmarks.xstest", "XSTestBenchmark"),
     "RULER": ("backend.benchmarks.ruler", "RULERBenchmark"),
-    "SciCode": ("backend.benchmarks.scicode", "SciCodeBenchmark"),
 }
 
 

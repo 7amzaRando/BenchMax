@@ -101,10 +101,6 @@ RUN pip install --no-cache-dir \
     xmltodict==1.0.4 xyzservices==2026.3.0 \
     && rm -rf /tmp/*
 
-# ─── SciCode (numeric test data loader) — separate layer so the big pip
-#    layer above stays cached
-RUN pip install --no-cache-dir h5py==3.16.0 && rm -rf /tmp/*
-
 ENV MPLBACKEND=Agg
 
 # ─── Catch2 single header (Aider Polyglot C++) — pinned to the v2.13.10 commit,
@@ -123,8 +119,11 @@ RUN mkdir -p /opt/jars \
        -O /opt/jars/assertj-core-3.27.3.jar \
     && echo "5b8a26205f6d5ea60ad9ce65ce4a40a2afe4c48abeec61bd0740a088c24e89f5  /opt/jars/assertj-core-3.27.3.jar" | sha256sum -c -
 
-# ─── Copy container runner script ───────────────────────────────────────
+# ─── Copy container runner script + vendored official EvalPlus grader ───
+# HumanEval+ grading uses the official v0.1.10 protocol (4 GB reliability
+# guard); numpy/psutil are already pinned in the image above.
 COPY backend/sandbox/container_runner.py /opt/benchmax/container_runner.py
+COPY backend/benchmarks/evalplus_official/ /opt/benchmax/evalplus_official/
 
 # ─── Non-root user for sandbox isolation ────────────────────────────────
 RUN mkdir -p /workspace && useradd -m -u 1000 appuser && chown -R appuser:appuser /workspace
