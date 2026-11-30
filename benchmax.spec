@@ -55,6 +55,11 @@ datas = [
     # Only mini datasets are bundled above.
     # Frontend dist (SPA static files) — bundle entire dist folder
     _data("frontend/dist", "frontend/dist"),
+    # Attribution: vendored Apache-2.0 graders/checkers require the license
+    # text and project notice to travel with the executable.
+    _data("LICENSE", "."),
+    _data("NOTICE.md", "."),
+    _data("licenses/Apache-2.0.txt", "licenses"),
 ]
 
 # Filter out None entries (missing files)
