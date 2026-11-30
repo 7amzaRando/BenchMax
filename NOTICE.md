@@ -18,7 +18,13 @@ The following components are vendored or ported from Apache-2.0 projects:
 - **RULER generators** (`backend/benchmarks/ruler_tasks.py`) — a port of the
   synthetic tasks from NVIDIA/RULER (NVIDIA Corporation, Apache-2.0), scoped to
   the synthetic tasks only; QA tasks are intentionally excluded.
+- **BFCL AST checker** (`backend/sandbox/bfcl_checker.py`) — adapted from the
+  function-call checker in `bfcl-eval` (Gorilla team, University of California
+  Berkeley, Apache-2.0). Extraction is reduced to a standalone AST comparison
+  with no external API client dependencies; see the module header for details.
 - **IFBench verifiers** run under NLTK (Apache-2.0) for tokenization.
+
+The full Apache-2.0 license text is preserved in `licenses/Apache-2.0.txt`.
 
 ## MIT
 
@@ -53,7 +59,7 @@ CC-BY/CC0 or citation-requested). Attribution:
 - HumanEval (OpenAI), MBPP (Google), MMLU-Pro (TIGER-Lab), AIME (AoPS/MATH),
   BigCodeBench (BigCode), BFCL (Berkeley function-call leaderboard),
   LiveBench, LiveCodeBench, TruthfulQA, HellaSWAG, WinoGrande, ARC,
-  CommonSenseQA, LongBench-v2 (THUDM), MMMU-Pro, LOCOMO, GAIA, IFEval
+  CommonSenseQA, MMMU-Pro, LOCOMO, GAIA, IFEval
   (google-research), Safety/UncensorBench (Paul/XSTest authors, see above).
 
 If you believe this file is incomplete or inaccurate, please open an issue.

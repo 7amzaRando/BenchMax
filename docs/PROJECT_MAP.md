@@ -32,7 +32,7 @@
 | **Stack** | Python 3.11 (FastAPI, SQLAlchemy, httpx) · React 19 + TypeScript + Vite + Recharts · SQLite (WAL) · Docker (`benchmax-sandbox`) for code grading |
 | **Shape** | Single-process web app mounted at `http://localhost:8000` — FastAPI serves the built SPA and the REST API on one port |
 | **Repo** | `github.com/7amzaRando/BenchMax`, branch `main` |
-| **Scale** | 35 built-in benchmarks (+ user-authored custom JSON benchmarks) · 73 REST handlers in `api.py` (75 incl. health/shutdown) · 65 unique paths · 52 CLI commands · 20 MCP tools · 1020 backend + 147 frontend tests · 6 frontend tabs |
+| **Scale** | 35 built-in benchmarks (+ user-authored custom JSON benchmarks) · 73 REST handlers in `api.py` (75 incl. health/shutdown) · 65 unique paths · 52 CLI commands · 20 MCP tools · 1,251 backend (73 files) + 212 frontend (32 files) tests · 6 frontend tabs |
 | **What it is NOT** | Not a training framework, not a model server, not a cloud service. The optional online leaderboard sync (Supabase) is the only network call the app makes on its own, and it is opt-in. |
 
 ### The 30-second mental model
@@ -157,10 +157,10 @@ flowchart LR
 
 | Surface | Who it's for | Notes |
 |---|---|---|
-| REST + SPA | Human users | React polls `GET /api/poll` every 3s; SSE endpoint exists for stream consumers |
+| REST + SPA | Human users | React prefers `GET /api/poll/stream` (SSE) and falls back to `GET /api/poll` every 3s if the stream fails |
 | CLI (`cli.py`) | Agent automation / scripts | Mirrors the REST API; `$BENCHMAX_URL` env var; blocking `--wait` polls |
 | MCP (`/mcp` + `mcp_server.py`) | AI agents (OpenCode, Claude, …) | 20 tools, same operations; LAN-gated like `/api/*` |
-| Exports | Reports | CSV / JSON / Markdown downloads per run, per batch, whole history, leaderboard |
+| Exports | Reports | CSV / JSON / XLSX / Markdown downloads per run, per batch, whole history, leaderboard, comparison |
 
 ---
 
@@ -326,7 +326,7 @@ flowchart TB
 ```
 
 - Served by FastAPI from `frontend/dist/` — **rebuild (`npm run build`) after any `frontend/src/` change** or the browser keeps the stale bundle.
-- Styling: Tailwind + CSS variables (dark default, light toggle). Tests: vitest + React Testing Library (134 tests across 21 files).
+- Styling: Tailwind + CSS-variable themes selected in Settings (dark default, no header toggle). Tests: vitest + React Testing Library (212 tests across 32 files).
 
 ---
 
@@ -416,8 +416,10 @@ Both are **single-source state** in `ops/state.py` (never redefine those globals
 |---|---|---|
 | Dev run | `run.bat` → `.venv\Scripts\uvicorn backend.main:app --port 8000` | `BENCHMAX_RELOAD=1` for auto-reload |
 | Verify after edit | `.venv\Scripts\python -c "from backend.main import app"` | Fast import sanity check |
-| Backend tests | `.venv\Scripts\python -m pytest` | 1020 tests / 59 files; Docker-marked tests skip without the image; CI gates ≥55% coverage (`fail_under = 55` in `pyproject.toml`; no `--cov-fail-under` in the workflows) |
-| Frontend tests | `cd frontend && npm test` | vitest + RTL, 134 tests / 21 files |
+| Backend tests | `.venv\Scripts\python -m pytest` | 1,251 tests / 73 files; Docker-marked tests skip without the image; CI gates ≥55% coverage (`fail_under = 55` in `pyproject.toml`; no `--cov-fail-under` in the workflows) |
+| Frontend tests | `cd frontend && npm test` | vitest + RTL, 212 tests / 32 files |
+
+Test counts are refreshed on release; when docs and the tree disagree, the tree wins.
 | Frontend build | `npm run build` | **Required** after any `frontend/src/` change |
 | Lint | ruff (pyproject) · no mypy config | Style by manual review |
 | EXE build | `build.bat` + `benchmax.spec` | PyInstaller; `benchmax_server.py` entry |
@@ -441,7 +443,7 @@ C:\Main\BenchMax\
 ├── data/                          ← 35+ benchmark datasets (*_full.json / *_mini.json)
 │   └── bfcl/ · safety/ · mmmu_pro_images/ · taubench_* · niahs_corpus.json 
 ├── records/                       ← benchmax.db (auto-created) · custom_benchmarks/*.json
-├── tests/                         ← pytest suite (52 files)
+├── tests/                         ← pytest suite (73 files)
 ├── scripts/                       ← fetch_*.py dataset installers (one-time, need HF token for gated sets)
 ├── docs/                          ← API.md · BENCHMARKS.md · CONFIGURATION.md · TROUBLESHOOTING.md · AGENT_GUIDE.md · releases/
 ├── tickets/                       ← 9 [FIXED] tickets (closed) · open backlog otherwise
@@ -504,6 +506,6 @@ C:\Main\BenchMax\
 
 ---
 
-*Generated 2026-11-16 · counts re-verified 2026-11-19 (1020 backend tests / 59 files, 147 frontend tests / 23 files; 73 api.py handlers / 75 incl. health/shutdown; 65 unique paths; 52 CLI commands; 20 MCP tools; 6 frontend tabs) and otherwise taken from `PROJECT_STATE.md` v2.0.3. When code and this file disagree, the code wins — then update this file.*
+*Generated 2026-11-16 · counts re-verified 2026-11-29 (1,251 backend tests / 73 files, 212 frontend tests / 32 files; 73 api.py handlers / 75 incl. health/shutdown; 65 unique paths; 52 CLI commands; 20 MCP tools; 6 frontend tabs) and otherwise taken from `PROJECT_STATE.md` v3.0.0. Counts are refreshed on release; when code and this file disagree, the code wins — then update this file.*
 
 
