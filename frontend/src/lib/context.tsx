@@ -1,4 +1,4 @@
-import { createContext, useContext, useReducer, useMemo, type ReactNode } from 'react'
+import { createContext, useCallback, useContext, useMemo, useRef, useSyncExternalStore, type ReactNode } from 'react'
 import type { PollResponse, ModelMetadata } from './api'
 import { isThemeId, THEME_STORAGE_KEY, type ThemeId } from './themes'
 
@@ -43,6 +43,9 @@ export interface BenchMaxState {
   runStatus: PollResponse | null
   theme: ThemeId
   telemetryPaused: boolean
+  /** True while the SSE poll stream delivers payloads; hardware history then
+   *  comes from that tick and the dedicated HTTP hardware poller stands down. */
+  sseActive: boolean
   serverOnline: boolean
   sparkData: { cpu: number; gpu: number }[]
   hardwareHistory: { t: number; cpu: number; ram: number; gpu: number; vram: number }[]
@@ -61,6 +64,7 @@ export type Action =
   | { type: 'SET_RUN_STATUS'; payload: PollResponse | null }
   | { type: 'SET_THEME'; payload: ThemeId }
   | { type: 'SET_TELEMETRY_PAUSED'; payload: boolean }
+  | { type: 'SET_SSE_ACTIVE'; payload: boolean }
   | { type: 'SET_SERVER_ONLINE'; payload: boolean }
   | { type: 'SET_SPARK_DATA'; payload: { cpu: number; gpu: number }[] }
   | { type: 'SET_HARDWARE_HISTORY'; payload: { t: number; cpu: number; ram: number; gpu: number; vram: number }[] }
@@ -204,6 +208,7 @@ const initialState: BenchMaxState = {
   runStatus: null,
   theme: loadInitialTheme(),
   telemetryPaused: loadedSettings.telemetryPausedByDefault,
+  sseActive: false,
   serverOnline: true,
   sparkData: [],
   hardwareHistory: [],
@@ -212,6 +217,16 @@ const initialState: BenchMaxState = {
   historyRefreshKey: 0,
   showShortcuts: false,
   settings: loadedSettings,
+}
+
+/** Spark arrays are rebuilt on every poll; compare values so an identical tick is a no-op. */
+function sameSparks(a: BenchMaxState['sparkData'], b: BenchMaxState['sparkData']): boolean {
+  if (a === b) return true
+  if (a.length !== b.length) return false
+  for (let i = 0; i < a.length; i++) {
+    if (a[i].cpu !== b[i].cpu || a[i].gpu !== b[i].gpu) return false
+  }
+  return true
 }
 
 function reducer(state: BenchMaxState, action: Action): BenchMaxState {
@@ -225,15 +240,19 @@ function reducer(state: BenchMaxState, action: Action): BenchMaxState {
     case 'SET_CONNECTION':
       return { ...state, connection: { ...state.connection, ...action.payload } }
     case 'SET_RUN_STATUS':
-      return { ...state, runStatus: action.payload }
+      return state.runStatus === action.payload ? state : { ...state, runStatus: action.payload }
     case 'SET_THEME':
       return { ...state, theme: action.payload }
     case 'SET_TELEMETRY_PAUSED':
       return { ...state, telemetryPaused: action.payload }
+    case 'SET_SSE_ACTIVE':
+      return state.sseActive === action.payload ? state : { ...state, sseActive: action.payload }
     case 'SET_SERVER_ONLINE':
-      return { ...state, serverOnline: action.payload }
+      return state.serverOnline === action.payload ? state : { ...state, serverOnline: action.payload }
     case 'SET_SPARK_DATA':
-      return { ...state, sparkData: action.payload }
+      return sameSparks(state.sparkData, action.payload)
+        ? state
+        : { ...state, sparkData: action.payload }
     case 'SET_HARDWARE_HISTORY':
       return { ...state, hardwareHistory: action.payload }
     case 'APPEND_HARDWARE_TICK':
@@ -266,27 +285,100 @@ function reducer(state: BenchMaxState, action: Action): BenchMaxState {
   }
 }
 
-interface BenchMaxContextValue {
-  state: BenchMaxState
-  dispatch: React.Dispatch<Action>
+/**
+ * External store: the context value is the store itself and never changes, so
+ * selector consumers subscribe only to the slices they read. `useApp()` keeps
+ * its original whole-state semantics by subscribing to every store change.
+ */
+interface BenchMaxStore {
+  subscribe(listener: () => void): () => void
+  getSnapshot(): BenchMaxState
+  dispatch(action: Action): void
 }
 
-const BenchMaxContext = createContext<BenchMaxContextValue | null>(null)
+function createStore(seed: BenchMaxState): BenchMaxStore {
+  let state = seed
+  const listeners = new Set<() => void>()
+  return {
+    subscribe(listener) {
+      listeners.add(listener)
+      return () => { listeners.delete(listener) }
+    },
+    getSnapshot() { return state },
+    dispatch(action) {
+      const next = reducer(state, action)
+      if (next === state) return // no-op reducers don't notify subscribers
+      state = next
+      listeners.forEach(listener => listener())
+    },
+  }
+}
 
-export function useApp(): BenchMaxContextValue {
-  const ctx = useContext(BenchMaxContext)
-  if (!ctx) throw new Error('useApp must be used within BenchMaxProvider')
-  return ctx
+const BenchMaxContext = createContext<BenchMaxStore | null>(null)
+
+function useStore(): BenchMaxStore {
+  const store = useContext(BenchMaxContext)
+  if (!store) throw new Error('useApp must be used within BenchMaxProvider')
+  return store
+}
+
+/** Stable store handle: read the current snapshot without subscribing to it. */
+export function useAppStore(): BenchMaxStore {
+  return useStore()
+}
+
+/** Stable dispatch function — never causes a re-render on its own. */
+export function useAppDispatch(): (action: Action) => void {
+  return useStore().dispatch
+}
+
+/** Original API: re-renders on every store change, unchanged for existing consumers. */
+export function useApp(): { state: BenchMaxState; dispatch: (action: Action) => void } {
+  const store = useStore()
+  const state = useSyncExternalStore(store.subscribe, store.getSnapshot, store.getSnapshot)
+  return useMemo(() => ({ state, dispatch: store.dispatch }), [state, store])
+}
+
+/**
+ * Subscribe to a slice of the state. The selected value is cached by state
+ * identity (and selector identity); `isEqual` can keep structurally-equal
+ * objects stable, which avoids re-renders on unrelated poll ticks.
+ */
+export function useAppSelector<T>(
+  selector: (state: BenchMaxState) => T,
+  isEqual?: (a: T, b: T) => boolean,
+): T {
+  const store = useStore()
+  const selectorRef = useRef(selector)
+  const equalityRef = useRef(isEqual)
+  selectorRef.current = selector
+  equalityRef.current = isEqual
+
+  const cache = useRef<{ state: BenchMaxState; selector: (s: BenchMaxState) => T; value: T } | null>(null)
+  const getSelection = useCallback(() => {
+    const state = store.getSnapshot()
+    const current = cache.current
+    if (current && current.state === state && current.selector === selectorRef.current) {
+      return current.value
+    }
+    const next = selectorRef.current(state)
+    if (current && (equalityRef.current
+      ? equalityRef.current(current.value, next)
+      : Object.is(current.value, next))) {
+      cache.current = { state, selector: selectorRef.current, value: current.value }
+      return current.value
+    }
+    cache.current = { state, selector: selectorRef.current, value: next }
+    return next
+  }, [store])
+
+  return useSyncExternalStore(store.subscribe, getSelection, getSelection)
 }
 
 export function BenchMaxProvider({ children }: { children: ReactNode }) {
-  const [state, dispatch] = useReducer(reducer, initialState)
-  // Memoize the provider value so consumers that only care about dispatch
-  // don't re-render on every state identity change (dispatch is stable).
-  const value = useMemo(() => ({ state, dispatch }), [state])
-  return (
-    <BenchMaxContext.Provider value={value}>
-      {children}
-    </BenchMaxContext.Provider>
-  )
+  const storeRef = useRef<BenchMaxStore | null>(null)
+  if (!storeRef.current) storeRef.current = createStore(initialState)
+  // The provider holds no state in React — only the stable store handle — so
+  // a hardware tick never re-renders AppContent or the tab pages.
+  return <BenchMaxContext.Provider value={storeRef.current}>{children}</BenchMaxContext.Provider>
 }

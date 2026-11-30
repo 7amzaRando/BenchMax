@@ -5,32 +5,37 @@ import HistoryResultsTab from '@/pages/HistoryResultsTab'
 import { BenchMaxProvider, useApp } from '@/lib/context'
 import { loadHistory, loadRunDetails, getResumeQueue, cancelResume, moveQueuedResume, resumeRun } from '@/lib/api'
 
-vi.mock('@/lib/api', () => ({
-  loadHistory: vi.fn(() => Promise.resolve({ runs: [] })),
-  loadRunDetails: vi.fn(() => Promise.resolve({
-    summary: '', samples: [], failed_tasks: [], selected_failed: null,
-    token_chart: [], ttft_histogram: [], tps_histogram: [], category_chart: [],
-  })),
-  loadDepthResults: vi.fn(() => Promise.resolve({ results: [] })),
-  loadComparison: vi.fn(() => Promise.resolve({ accuracy: [], latency: [], tokens: [] })),
-  loadTrustedCard: vi.fn(() => Promise.resolve({ text: 'card' })),
-  getRunTelemetry: vi.fn(() => Promise.resolve({
-    run_id: 1, enabled: true,
-    summary: { samples: 0 },
-    series: { t: [], cpu_percent: [], ram_used_mb: [], ram_percent: [], gpu_load: [], gpu_temp_c: [], vram_used_mb: [], vram_percent: [] },
-  })),
-  loadBatchSummary: vi.fn(() => Promise.resolve({ summary: [], chart: [], latency_chart: [] })),
-  resumeRun: vi.fn(() => Promise.resolve({ status: 'resumed' })),
-  updateRunNotes: vi.fn(() => Promise.resolve({ status: 'ok', notes: '' })),
-  getDiff: vi.fn(() => Promise.resolve({ html: '' })),
-  getBenchmarks: vi.fn(() => Promise.resolve({ benchmarks: [] })),
-  getResumeQueue: vi.fn(() => Promise.resolve({ queue: [] })),
-  cancelResume: vi.fn(() => Promise.resolve({ status: 'Run removed from the queue' })),
-  moveQueuedResume: vi.fn(() => Promise.resolve({ status: 'Run moved up in the queue' })),
-  clearAllHistory: vi.fn(() => Promise.resolve({ history: [], leaderboard: [], status: 'cleared' })),
-  deleteLeaderboardEntry: vi.fn(() => Promise.resolve({ leaderboard: [], status: 'deleted' })),
-  deleteRuns: vi.fn(() => Promise.resolve({ leaderboard: [], status: 'deleted' })),
-}))
+// Partial mock: keep the real typed accessors used by the page, mock only I/O.
+vi.mock('@/lib/api', async (importActual) => {
+  const actual = await importActual<typeof import('@/lib/api')>()
+  return {
+    ...actual,
+    loadHistory: vi.fn(() => Promise.resolve({ runs: [] })),
+    loadRunDetails: vi.fn(() => Promise.resolve({
+      summary: '', samples: [], failed_tasks: [], selected_failed: null,
+      token_chart: [], ttft_histogram: [], tps_histogram: [], category_chart: [],
+    })),
+    loadDepthResults: vi.fn(() => Promise.resolve({ results: [] })),
+    loadComparison: vi.fn(() => Promise.resolve({ accuracy: [], latency: [], tokens: [] })),
+    loadTrustedCard: vi.fn(() => Promise.resolve({ text: 'card' })),
+    getRunTelemetry: vi.fn(() => Promise.resolve({
+      run_id: 1, enabled: true,
+      summary: { samples: 0 },
+      series: { t: [], cpu_percent: [], ram_used_mb: [], ram_percent: [], gpu_load: [], gpu_temp_c: [], vram_used_mb: [], vram_percent: [] },
+    })),
+    loadBatchSummary: vi.fn(() => Promise.resolve({ summary: [], chart: [], latency_chart: [] })),
+    resumeRun: vi.fn(() => Promise.resolve({ status: 'resumed' })),
+    updateRunNotes: vi.fn(() => Promise.resolve({ status: 'ok', notes: '' })),
+    getDiff: vi.fn(() => Promise.resolve({ html: '' })),
+    getBenchmarks: vi.fn(() => Promise.resolve({ benchmarks: [] })),
+    getResumeQueue: vi.fn(() => Promise.resolve({ queue: [] })),
+    cancelResume: vi.fn(() => Promise.resolve({ status: 'Run removed from the queue' })),
+    moveQueuedResume: vi.fn(() => Promise.resolve({ status: 'Run moved up in the queue' })),
+    clearAllHistory: vi.fn(() => Promise.resolve({ history: [], leaderboard: [], status: 'cleared' })),
+    deleteLeaderboardEntry: vi.fn(() => Promise.resolve({ leaderboard: [], status: 'deleted' })),
+    deleteRuns: vi.fn(() => Promise.resolve({ leaderboard: [], status: 'deleted' })),
+  }
+})
 
 vi.mock('@/components/ui/toast-provider', () => ({
   useToast: () => ({ toast: vi.fn() }),

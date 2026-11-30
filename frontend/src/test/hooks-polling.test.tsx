@@ -29,12 +29,33 @@ import * as api from '@/lib/api'
 class MockEventSource {
   static instances: MockEventSource[] = []
   url: string
-  onmessage: ((ev: { data: string }) => void) | null = null
+  onmessage: ((ev: { data: string; type: string }) => void) | null = null
   onerror: (() => void) | null = null
   closed = false
+  private listeners = new Map<string, Array<(ev: { data: string; type: string }) => void>>()
   constructor(url: string) { this.url = url; MockEventSource.instances.push(this) }
   close() { this.closed = true }
-  emit(data: unknown) { this.onmessage?.({ data: JSON.stringify(data) }) }
+  addEventListener(type: string, handler: (ev: { data: string; type: string }) => void) {
+    const handlers = this.listeners.get(type) || []
+    handlers.push(handler)
+    this.listeners.set(type, handlers)
+  }
+  emit(data: unknown) { this.onmessage?.({ data: JSON.stringify(data), type: 'message' }) }
+  /** Deliver a literal SSE frame so named events (e.g. `event: error`) can be tested. */
+  emitRaw(frame: string) {
+    let type = 'message'
+    const data: string[] = []
+    for (const line of frame.split(/\r?\n/)) {
+      if (line.startsWith('event:')) type = line.slice(6).trim()
+      else if (line.startsWith('data:')) data.push(line.slice(5).replace(/^ /, ''))
+    }
+    const ev = { type, data: data.join('\n') }
+    if (type === 'message') this.onmessage?.(ev)
+    else this.listeners.get(type)?.forEach(handler => handler(ev))
+  }
+  emitNamed(type: string, data: unknown) {
+    this.emitRaw(`event: ${type}\ndata: ${typeof data === 'string' ? data : JSON.stringify(data)}\n\n`)
+  }
   fail() { this.onerror?.() }
 }
 
@@ -67,6 +88,8 @@ function Probe() {
       <span data-testid="serverOnline">{String(state.serverOnline)}</span>
       <span data-testid="hwLen">{state.hardwareHistory.length}</span>
       <span data-testid="hwTick">{state.hardwareTick}</span>
+      <span data-testid="sseActive">{String(state.sseActive)}</span>
+      <button onClick={() => dispatch({ type: 'SET_SSE_ACTIVE', payload: true })}>sse-on</button>
       <button onClick={() => dispatch({ type: 'SET_ACTIVE_RUN_ID', payload: 7 })}>set-run-7</button>
       <button onClick={() => dispatch({ type: 'SET_ACTIVE_BATCH_ID', payload: 'batch-abc' })}>set-batch</button>
       <button onClick={() => dispatch({ type: 'SET_SETTINGS', payload: { runPollMs: 5000 } })}>set-poll-5000</button>
@@ -77,6 +100,12 @@ function Probe() {
 
 function RunPollingHarness() {
   useRunPolling()
+  return <Probe />
+}
+
+function BothPollingHarness() {
+  useRunPolling()
+  useHardwarePolling()
   return <Probe />
 }
 
@@ -116,6 +145,21 @@ describe('useRunPolling', () => {
     expect(screen.getByTestId('spark').textContent).toBe('1')
   })
 
+  it('starts the REST fallback when the stream sends a named error frame', async () => {
+    vi.useFakeTimers()
+    vi.mocked(api.poll).mockResolvedValue(makePoll() as never)
+    withProvider(<RunPollingHarness />)
+    const es = MockEventSource.instances[0]
+    act(() => { es.emit(makePoll()) })
+    expect(screen.getByTestId('sseActive').textContent).toBe('true')
+    // Backend `event: error\ndata: {"error":"poll failed"}` — neither onmessage
+    // nor the built-in onerror fires for a named event in a real EventSource.
+    act(() => { es.emitRaw('event: error\ndata: {"error":"poll failed"}\n\n') })
+    expect(screen.getByTestId('sseActive').textContent).toBe('false')
+    await act(async () => { await vi.advanceTimersByTimeAsync(3100) })
+    expect(api.poll).toHaveBeenCalled()
+  })
+
   it('falls back to polling when EventSource is undefined', async () => {
     vi.useFakeTimers()
     vi.stubGlobal('EventSource', undefined)
@@ -125,21 +169,31 @@ describe('useRunPolling', () => {
     expect(api.poll).toHaveBeenCalled()
   })
 
-  it('settles on polling after 5 SSE failures with no successful connect', async () => {
+  it('settles on polling after 5 SSE failures, at the exact backoff boundaries', async () => {
     vi.useFakeTimers()
     vi.mocked(api.poll).mockResolvedValue(makePoll() as never)
     withProvider(<RunPollingHarness />)
-    for (let i = 0; i < 6; i++) {
+    // Transport backoff doubles: 1s → 2s → 4s → 8s, then the 5th failure
+    // (which would have waited 16s) disables SSE for the session.
+    for (const wait of [1000, 2000, 4000, 8000]) {
       const es = MockEventSource.instances[MockEventSource.instances.length - 1]
       act(() => { es.fail() })
-      // Advance past any backoff cooldown so the watchdog retries SSE.
-      await act(async () => { await vi.advanceTimersByTimeAsync(61000) })
+      const before = MockEventSource.instances.length
+      await act(async () => { await vi.advanceTimersByTimeAsync(wait - 1) })
+      expect(MockEventSource.instances).toHaveLength(before)
+      await act(async () => { await vi.advanceTimersByTimeAsync(1) })
+      expect(MockEventSource.instances).toHaveLength(before + 1)
     }
+    // Final failure disables SSE for the session: no reconnect even after 60s,
+    // REST polling keeps ticking and the UI no longer claims a live stream.
+    const last = MockEventSource.instances[MockEventSource.instances.length - 1]
+    act(() => { last.fail() })
     const countAfterDisable = MockEventSource.instances.length
-    await act(async () => { await vi.advanceTimersByTimeAsync(120000) })
-    expect(MockEventSource.instances.length).toBe(countAfterDisable)
-    expect(countAfterDisable).toBeLessThanOrEqual(6)
-    expect(api.poll).toHaveBeenCalled()
+    await act(async () => { await vi.advanceTimersByTimeAsync(60000) })
+    expect(MockEventSource.instances).toHaveLength(countAfterDisable)
+    expect(screen.getByTestId('sseActive').textContent).toBe('false')
+    expect(vi.mocked(api.poll).mock.calls.length).toBeGreaterThan(1)
+    expect(Number(screen.getByTestId('spark').textContent)).toBeGreaterThan(0)
   })
 
   it('notifies exactly once per terminal run even if the status repeats', () => {
@@ -296,6 +350,79 @@ describe('useRunPolling', () => {
     act(() => { es.emit(otherRunTerminal) })
     expect(toastMock.mock.calls.filter(c => String(c[0]?.title).includes('finished'))).toHaveLength(1)
   })
+
+  it('feeds hardware history from the SSE tick and stops the duplicate HTTP poller', async () => {
+    vi.useFakeTimers()
+    withProvider(<BothPollingHarness />)
+    // One bootstrap HTTP tick before the stream's first message.
+    await act(async () => { await vi.advanceTimersByTimeAsync(0) })
+    expect(screen.getByTestId('sseActive').textContent).toBe('false')
+    const es = MockEventSource.instances[0]
+    act(() => { es.emit(makePoll()) })
+    expect(screen.getByTestId('sseActive').textContent).toBe('true')
+    expect(screen.getByTestId('hwLen').textContent).toBe('2')
+    const callsAfterConnect = vi.mocked(api.getTelemetry).mock.calls.length
+    await act(async () => { await vi.advanceTimersByTimeAsync(12000) })
+    expect(vi.mocked(api.getTelemetry).mock.calls.length).toBe(callsAfterConnect)
+    expect(screen.getByTestId('hwLen').textContent).toBe('2')
+    act(() => { es.emit(makePoll()) })
+    expect(screen.getByTestId('hwLen').textContent).toBe('3')
+  })
+
+  it('still updates spark data through the REST poll fallback', async () => {
+    vi.useFakeTimers()
+    vi.stubGlobal('EventSource', undefined)
+    vi.mocked(api.poll).mockResolvedValue(makePoll() as never)
+    withProvider(<RunPollingHarness />)
+    await act(async () => { await vi.advanceTimersByTimeAsync(3100) })
+    expect(api.poll).toHaveBeenCalled()
+    expect(screen.getByTestId('spark').textContent).toBe('1')
+  })
+
+  it('keeps one SSE stream and no REST poll while the stream is healthy', async () => {
+    vi.useFakeTimers()
+    vi.mocked(api.poll).mockResolvedValue(makePoll() as never)
+    withProvider(<RunPollingHarness />)
+    act(() => { MockEventSource.instances[0].emit(makePoll()) })
+    const callsAfterConnect = vi.mocked(api.poll).mock.calls.length
+    await act(async () => { await vi.advanceTimersByTimeAsync(10000) })
+    // Observable final state: the healthy stream is not torn down or polled
+    // alongside a hidden 1s reconnect tick, even after many seconds idle.
+    expect(MockEventSource.instances).toHaveLength(1)
+    expect(MockEventSource.instances[0].closed).toBe(false)
+    expect(vi.mocked(api.poll).mock.calls.length).toBe(callsAfterConnect)
+    expect(screen.getByTestId('sseActive').textContent).toBe('true')
+  })
+
+  it('reconnects exactly at the 1s boundary after a single SSE error', async () => {
+    vi.useFakeTimers()
+    vi.mocked(api.poll).mockResolvedValue(makePoll() as never)
+    withProvider(<RunPollingHarness />)
+    act(() => { MockEventSource.instances[0].fail() })
+    await act(async () => { await vi.advanceTimersByTimeAsync(999) })
+    expect(MockEventSource.instances).toHaveLength(1)
+    await act(async () => { await vi.advanceTimersByTimeAsync(1) })
+    expect(MockEventSource.instances).toHaveLength(2)
+    expect(MockEventSource.instances[1].url).toContain('/poll/stream')
+  })
+
+  it('caps terminal-notification dedupe keys to a bounded set', () => {
+    withProvider(<RunPollingHarness />)
+    const es = MockEventSource.instances[0]
+    const terminal = (id: number) => makePoll({
+      active_run_override: id,
+      run_progress: { ...makePoll().run_progress, status: 'COMPLETED', status_md: `Run ${id} — COMPLETED` },
+      active_runs: [],
+    })
+    for (let i = 0; i < 210; i++) act(() => { es.emit(terminal(i)) })
+    const finished = () => toastMock.mock.calls.filter(c => String(c[0]?.title).includes('finished')).length
+    expect(finished()).toBe(210)
+    act(() => { es.emit(terminal(209)) })
+    expect(finished()).toBe(210)
+    // The oldest key was evicted at the cap — it is no longer remembered.
+    act(() => { es.emit(terminal(0)) })
+    expect(finished()).toBe(211)
+  })
 })
 
 describe('useHealthPolling', () => {
@@ -353,6 +480,18 @@ describe('useHardwarePolling', () => {
     await waitFor(() => expect(warn).toHaveBeenCalled())
     expect(screen.getByTestId('hwLen').textContent).toBe('0')
     warn.mockRestore()
+  })
+
+  it('stands down when the SSE stream takes over telemetry', async () => {
+    vi.useFakeTimers()
+    withProvider(<HardwareHarness />)
+    await act(async () => { await vi.advanceTimersByTimeAsync(0) })
+    expect(screen.getByTestId('hwLen').textContent).toBe('1')
+    fireEvent.click(screen.getByText('sse-on'))
+    vi.mocked(api.getTelemetry).mockClear()
+    await act(async () => { await vi.advanceTimersByTimeAsync(12000) })
+    expect(vi.mocked(api.getTelemetry)).not.toHaveBeenCalled()
+    expect(screen.getByTestId('hwLen').textContent).toBe('1')
   })
 })
 

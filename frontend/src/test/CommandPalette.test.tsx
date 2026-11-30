@@ -46,6 +46,16 @@ describe('CommandPalette', () => {
     expect(screen.getByRole('dialog', { name: 'Command palette' })).toBeInTheDocument()
   })
 
+  it('opens on Cmd+K (Mac metaKey) as well as Ctrl+P', () => {
+    render(<App />)
+    fireEvent.keyDown(document, { key: 'k', metaKey: true })
+    expect(screen.getByRole('dialog', { name: 'Command palette' })).toBeInTheDocument()
+    fireEvent.keyDown(document, { key: 'Escape' })
+    expect(screen.queryByRole('dialog', { name: 'Command palette' })).not.toBeInTheDocument()
+    fireEvent.keyDown(document, { key: 'p', ctrlKey: true })
+    expect(screen.getByRole('dialog', { name: 'Command palette' })).toBeInTheDocument()
+  })
+
   it('filters the command list as you type', () => {
     render(<App />)
     fireEvent.keyDown(document, { key: 'k', ctrlKey: true })

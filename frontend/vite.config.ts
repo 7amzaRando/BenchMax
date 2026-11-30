@@ -18,6 +18,7 @@ export default defineConfig({
     port: 5173,
     proxy: {
       '/api': 'http://localhost:8000',
+      '/mcp': 'http://localhost:8000',
     },
   },
   test: {
@@ -25,14 +26,22 @@ export default defineConfig({
     environment: 'jsdom',
     setupFiles: ['./src/test/setup.ts'],
     css: true,
-    // Coverage is opt-in (`npm run test:coverage`) and intentionally NOT a
-    // gate: no thresholds here, so `npm run test` / CI never fail on numbers.
-    // Revisit thresholds once component coverage is meaningfully higher.
+    // Coverage stays opt-in: thresholds are only evaluated by
+    // `npm run test:coverage` (plain `npm test` ignores coverage entirely).
+    // They are scoped by glob to the pure lib modules; chart and other
+    // presentational components plus test files are reported but not gated.
+    // api.ts/hooks.ts are large accessors whose suites are still growing, so
+    // they get a regression floor (70/60) until they reach the 80/80 target
+    // already held by the small, fully covered modules.
     coverage: {
       provider: 'v8',
       reporter: ['text', 'html'],
       include: ['src/**/*.{ts,tsx}'],
       exclude: ['src/test/**', 'src/**/*.test.{ts,tsx}'],
+      thresholds: {
+        'src/lib/{api,hooks}.ts': { lines: 70, functions: 60 },
+        'src/lib/{context,themes,utils,version}.{ts,tsx}': { lines: 80, functions: 80 },
+      },
     },
   },
 })

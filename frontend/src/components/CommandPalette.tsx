@@ -1,5 +1,6 @@
 import { memo, useEffect, useMemo, useRef, useState } from 'react'
-import { useApp } from '@/lib/context'
+import { useAppDispatch } from '@/lib/context'
+import { useDialogFocusTrap } from '@/lib/hooks'
 import { THEMES, type ThemeId } from '@/lib/themes'
 
 interface PaletteAction {
@@ -11,13 +12,17 @@ interface PaletteAction {
   run: () => void
 }
 
+// Match the labels advertised by the shortcuts dialog / sidebar on both platforms.
+const IS_MAC = typeof navigator !== 'undefined' && /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent || '')
+const MOD = IS_MAC ? '⌘' : 'Ctrl +'
+
 const TABS: Array<{ id: string; label: string; hint: string }> = [
-  { id: 'connection', label: 'Go to Connection', hint: 'Ctrl 1' },
-  { id: 'run', label: 'Go to Run', hint: 'Ctrl 2' },
-  { id: 'hardware', label: 'Go to Hardware', hint: 'Ctrl 3' },
-  { id: 'history', label: 'Go to History', hint: 'Ctrl 4' },
-  { id: 'leaderboard', label: 'Go to Leaderboard', hint: 'Ctrl 5' },
-  { id: 'settings', label: 'Go to Settings', hint: 'Ctrl 6' },
+  { id: 'connection', label: 'Go to Connection', hint: `${MOD} 1` },
+  { id: 'run', label: 'Go to Run', hint: `${MOD} 2` },
+  { id: 'hardware', label: 'Go to Hardware', hint: `${MOD} 3` },
+  { id: 'history', label: 'Go to History', hint: `${MOD} 4` },
+  { id: 'leaderboard', label: 'Go to Leaderboard', hint: `${MOD} 5` },
+  { id: 'settings', label: 'Go to Settings', hint: `${MOD} 6` },
 ]
 
 // Same pattern as the global Start/Halt shortcuts in hooks.ts - find the
@@ -28,13 +33,13 @@ function findActionButton(pattern: RegExp): HTMLButtonElement | undefined {
 }
 
 export default memo(function CommandPalette() {
-  const { state, dispatch } = useApp()
+  const dispatch = useAppDispatch()
   const [open, setOpen] = useState(false)
   const [query, setQuery] = useState('')
   const [selected, setSelected] = useState(0)
   const inputRef = useRef<HTMLInputElement>(null)
   const listRef = useRef<HTMLDivElement>(null)
-  const previousFocus = useRef<HTMLElement | null>(null)
+  const dialogRef = useRef<HTMLDivElement>(null)
 
   const actions = useMemo<PaletteAction[]>(() => {
     const tabActions: PaletteAction[] = TABS.map(t => ({
@@ -58,7 +63,7 @@ export default memo(function CommandPalette() {
         label: 'Start benchmark',
         section: 'Actions',
         keywords: 'start run benchmark begin go',
-        hint: 'Ctrl Enter',
+        hint: `${MOD} Enter`,
         run: () => findActionButton(/^Start/)?.click(),
       },
       {
@@ -66,7 +71,7 @@ export default memo(function CommandPalette() {
         label: 'Halt run',
         section: 'Actions',
         keywords: 'halt stop cancel abort run',
-        hint: 'Ctrl .',
+        hint: `${MOD} .`,
         run: () => findActionButton(/^(Halt|Stop)/)?.click(),
       },
       {
@@ -125,17 +130,21 @@ export default memo(function CommandPalette() {
     return () => window.removeEventListener('keydown', onKeyDown, true)
   }, [open, filtered, selected])
 
-  // Focus management: autofocus the input on open, restore on close.
+  // Reset search state per opening; focus/tab trapping is handled by the trap.
   useEffect(() => {
     if (!open) return
-    previousFocus.current = document.activeElement as HTMLElement | null
     setQuery('')
     setSelected(0)
+  }, [open])
+
+  useDialogFocusTrap(dialogRef, open)
+
+  // The trap focuses the dialog container first; the palette then autofocuses
+  // its input so typing works immediately.
+  useEffect(() => {
+    if (!open) return
     const t = window.setTimeout(() => inputRef.current?.focus(), 0)
-    return () => {
-      window.clearTimeout(t)
-      previousFocus.current?.focus?.()
-    }
+    return () => window.clearTimeout(t)
   }, [open])
 
   // Keep the selection inside the filtered range and scrolled into view.
@@ -150,7 +159,7 @@ export default memo(function CommandPalette() {
   let lastSection = ''
   return (
     <div className="fixed inset-0 z-[210] flex justify-center pt-[15vh] bg-black/50 backdrop-blur-sm" onClick={() => setOpen(false)} role="dialog" aria-modal="true" aria-label="Command palette">
-      <div className="w-full max-w-lg h-fit bg-card border border-border rounded-xl shadow-2xl overflow-hidden animate-fadeInUp outline-none" onClick={e => e.stopPropagation()}>
+      <div ref={dialogRef} className="w-full max-w-lg h-fit bg-card border border-border rounded-xl shadow-2xl overflow-hidden animate-fadeInUp outline-none" onClick={e => e.stopPropagation()}>
         <input
           ref={inputRef}
           value={query}
@@ -192,7 +201,7 @@ export default memo(function CommandPalette() {
           <span><kbd className="px-1.5 py-0.5 rounded border bg-muted font-mono leading-none">↑↓</kbd> navigate</span>
           <span><kbd className="px-1.5 py-0.5 rounded border bg-muted font-mono leading-none">Enter</kbd> run</span>
           <span><kbd className="px-1.5 py-0.5 rounded border bg-muted font-mono leading-none">Esc</kbd> close</span>
-          <span className="ml-auto opacity-70">Ctrl K</span>
+          <span className="ml-auto opacity-70">{MOD} K</span>
         </div>
       </div>
     </div>

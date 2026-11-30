@@ -128,6 +128,7 @@ export default function SettingsTab() {
   const [newPw2, setNewPw2] = useState('')
   const [hfToken, setHfToken] = useState('')
   const [hfSaved, setHfSaved] = useState(false)
+  const [hfError, setHfError] = useState<string | null>(null)
   const [lbKey, setLbKey] = useState('')
   const [lbSaved, setLbSaved] = useState(false)
   const [mcp, setMcp] = useState<api.McpInfo | null>(null)
@@ -187,6 +188,26 @@ export default function SettingsTab() {
     } catch (e: unknown) {
       const msg = e instanceof Error ? e.message : String(e)
       toast({ title: 'Could not set password', description: msg.includes('403') ? 'Set the password from the server machine itself, not over the network.' : msg, variant: 'error' })
+    }
+  }
+
+  const saveHfToken = async () => {
+    // A blank submit used to report success even though nothing was stored.
+    if (!hfToken.trim()) {
+      const msg = 'Enter a HuggingFace token before saving.'
+      setHfError(msg)
+      toast({ title: 'Token not saved', description: msg, variant: 'warning' })
+      return
+    }
+    setHfError(null)
+    try {
+      await api.setHfToken(hfToken)
+      setHfSaved(!!hfToken)
+      toast({ title: 'HuggingFace token saved', variant: 'success' })
+    } catch (e: unknown) {
+      const msg = e instanceof Error ? e.message : String(e)
+      setHfError(`Could not save token: ${msg}`)
+      toast({ title: 'Could not save HuggingFace token', description: msg, variant: 'error' })
     }
   }
 
@@ -539,16 +560,18 @@ export default function SettingsTab() {
             <span className="text-xs font-medium">HuggingFace token <Hint text="Needed to download gated datasets." />{hfSaved && <span className="ml-1 text-[10px] px-1.5 py-0.5 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200 dark:bg-emerald-950/30 dark:text-emerald-300 dark:border-emerald-900">saved</span>}</span>
             <div className="mt-1.5 flex gap-2">
               <input
-                type="password" value={hfToken} onChange={e => setHfToken(e.target.value)}
+                type="password" value={hfToken} onChange={e => { setHfToken(e.target.value); if (hfError) setHfError(null) }}
                 placeholder={hfSaved ? 'Saved — type to replace' : 'hf_…'} className={inputCls} aria-label="HuggingFace token"
+                aria-invalid={!!hfError} aria-describedby={hfError ? 'hf-token-error' : undefined}
               />
               <button
-                onClick={async () => { await api.setHfToken(hfToken); setHfSaved(!!hfToken); toast({ title: 'HuggingFace token saved', variant: 'success' }) }}
+                onClick={() => void saveHfToken()}
                 className="px-4 py-2 rounded-lg bg-primary text-white text-sm font-medium hover:bg-[var(--primary-dark)] shrink-0"
               >
                 Save
               </button>
             </div>
+            {hfError && <p id="hf-token-error" role="alert" className="mt-1 text-[11px] text-red-600 dark:text-red-400">{hfError}</p>}
           </div>
           <div>
             <span className="text-xs font-medium">Leaderboard key <Hint text="Needed for online leaderboard sync." />{lbSaved && <span className="ml-1 text-[10px] px-1.5 py-0.5 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200 dark:bg-emerald-950/30 dark:text-emerald-300 dark:border-emerald-900">saved</span>}</span>

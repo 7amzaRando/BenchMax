@@ -1,26 +1,21 @@
-import { memo, useEffect, useRef } from 'react'
-import { useApp } from '@/lib/context'
+import { memo, useRef } from 'react'
+import { useAppDispatch, useAppSelector } from '@/lib/context'
+import { useDialogFocusTrap } from '@/lib/hooks'
 
 const IS_MAC = typeof navigator !== 'undefined' && /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent || '')
 const MOD = IS_MAC ? '⌘' : 'Ctrl +'
 
 export default memo(function ShortcutsDialog() {
-  const { state, dispatch } = useApp()
+  const dispatch = useAppDispatch()
+  const show = useAppSelector(s => s.showShortcuts)
   const dialogRef = useRef<HTMLDivElement>(null)
   const close = () => dispatch({ type: 'SET_SHOW_SHORTCUTS', payload: false })
-  const show = state.showShortcuts
 
-  // Move focus into the dialog on open and restore it on close. The global
-  // keydown handler already closes on Escape; Tab is trapped inside by the
-  // backdrop click-catcher being the only escape hatch to click outside.
-  useEffect(() => {
-    if (!show) return
-    const previous = document.activeElement as HTMLElement | null
-    dialogRef.current?.focus()
-    return () => previous?.focus?.()
-  }, [show])
+  // Focus moves inside on open, Tab cycles within the dialog and focus is
+  // restored on close. Escape/backdrop close behavior is unchanged.
+  useDialogFocusTrap(dialogRef, show)
 
-  if (!state.showShortcuts) return null
+  if (!show) return null
 
   return (
     <div className="fixed inset-0 z-[200] flex items-center justify-center bg-black/60 backdrop-blur-sm" onClick={close} role="dialog" aria-modal="true" aria-label="Keyboard shortcuts">

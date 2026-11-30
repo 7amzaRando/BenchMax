@@ -3,26 +3,34 @@ import { render, screen, fireEvent, waitFor } from '@testing-library/react'
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import RunBenchmarkTab from '@/pages/RunBenchmarkTab'
 import { BenchMaxProvider, useApp } from '@/lib/context'
-import { getBenchmarks, startRun, startBatch, startModelQueue } from '@/lib/api'
+import {
+  getBenchmarks, getRunStatus, startRun, startBatch, startModelQueue,
+  checkRunReadiness, installAllDatasets, downloadRuntimes, type PollResponse,
+} from '@/lib/api'
 
-vi.mock('@/lib/api', () => ({
-  getBenchmarks: vi.fn(() => Promise.resolve({ benchmarks: [] })),
-  checkRunReadiness: vi.fn(() => Promise.resolve({ ok: true, issues: [] })),
-  installAllDatasets: vi.fn(() => Promise.resolve({ status: 'ok' })),
-  downloadRuntimes: vi.fn(() => Promise.resolve({ status: 'ok' })),
-  startRun: vi.fn(() => Promise.resolve({ run_id: 1, message: 'started' })),
-  startBatch: vi.fn(() => Promise.resolve({ run_id: 1, batch_id: 'b1', message: 'started', summary: [], batch_id_display: 'b1' })),
-  startModelQueue: vi.fn(() => Promise.resolve({ queue_id: 'q1', message: 'queued' })),
-  getRunStatus: vi.fn(() => Promise.resolve({ status: 'RUNNING', current_index: 0, total_samples: 0 })),
-  pauseRun: vi.fn(() => Promise.resolve({ status: 'paused' })),
-  resumeRun: vi.fn(() => Promise.resolve({ status: 'resumed' })),
-  haltRun: vi.fn(() => Promise.resolve({ status: 'halted' })),
-  getActiveModelQueue: vi.fn(() => Promise.resolve({ queue_id: null, status: 'idle' })),
-  haltModelQueue: vi.fn(() => Promise.resolve({ status: 'halted' })),
-  skipModelQueue: vi.fn(() => Promise.resolve({ status: 'skipped' })),
-  getDockerStatus: vi.fn(() => Promise.resolve({ available: true, image_exists: true, message: 'Docker image ready.' })),
-  loadHistory: vi.fn(() => Promise.resolve({ runs: [] })),
-}))
+// Partial mock: keep the real typed accessors used by the page, mock only I/O.
+vi.mock('@/lib/api', async (importActual) => {
+  const actual = await importActual<typeof import('@/lib/api')>()
+  return {
+    ...actual,
+    getBenchmarks: vi.fn(() => Promise.resolve({ benchmarks: [] })),
+    checkRunReadiness: vi.fn(() => Promise.resolve({ ok: true, issues: [] })),
+    installAllDatasets: vi.fn(() => Promise.resolve({ status: 'ok' })),
+    downloadRuntimes: vi.fn(() => Promise.resolve({ status: 'ok' })),
+    startRun: vi.fn(() => Promise.resolve({ run_id: 1, message: 'started' })),
+    startBatch: vi.fn(() => Promise.resolve({ run_id: 1, batch_id: 'b1', message: 'started', summary: [], batch_id_display: 'b1' })),
+    startModelQueue: vi.fn(() => Promise.resolve({ queue_id: 'q1', message: 'queued' })),
+    getRunStatus: vi.fn(() => Promise.resolve({ status: 'RUNNING', current_index: 0, total_samples: 0 })),
+    pauseRun: vi.fn(() => Promise.resolve({ status: 'paused' })),
+    resumeRun: vi.fn(() => Promise.resolve({ status: 'resumed' })),
+    haltRun: vi.fn(() => Promise.resolve({ status: 'halted' })),
+    getActiveModelQueue: vi.fn(() => Promise.resolve({ queue_id: null, status: 'idle' })),
+    haltModelQueue: vi.fn(() => Promise.resolve({ status: 'halted' })),
+    skipModelQueue: vi.fn(() => Promise.resolve({ status: 'skipped' })),
+    getDockerStatus: vi.fn(() => Promise.resolve({ available: true, image_exists: true, message: 'Docker image ready.' })),
+    loadHistory: vi.fn(() => Promise.resolve({ runs: [] })),
+  }
+})
 
 vi.mock('@/components/ui/toast-provider', () => ({
   useToast: () => ({ toast: vi.fn() }),
@@ -47,6 +55,20 @@ function renderConnected(ui: React.ReactElement, models = ['test-model']) {
 const bench = (name: string, extra: Record<string, unknown> = {}) => ({
   label: name, name, category: 'Reasoning', docker: false, samples: 90, short: 'Math', ...extra,
 })
+
+const pollPayload = (progress: number, avgTps: string): PollResponse => ({
+  telemetry: {
+    cpu_percent: 1, ram_used_gb: 1, ram_total_gb: 8, ram_percent: 12, gpu_available: false,
+    gpu_name: null, gpu_load: 0, vram_total_mb: 0, vram_used_mb: 0, vram_percent: 0,
+  },
+  run_progress: {
+    progress, status_md: `RUNNING (${Math.round(progress * 10)}/10)`, active_task: 'AIME',
+    avg_tps: avgTps, avg_ttft: '0.2', accuracy: `${Math.round(progress * 100)}%`, token_stats: '100 tok',
+  },
+  batch_progress: {
+    progress: 0, status_md: '', eta: '', summary: [], batch_id: '', completed: 0, total: 0, current_benchmark: '',
+  },
+} as PollResponse)
 
 describe('RunBenchmarkTab — unified composer', () => {
   beforeEach(() => { localStorage.clear(); vi.clearAllMocks() })
@@ -166,5 +188,63 @@ describe('RunBenchmarkTab — unified composer', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Start queue (1×1)' }))
     await waitFor(() => expect(vi.mocked(startModelQueue)).toHaveBeenCalledTimes(1))
     expect(vi.mocked(startModelQueue).mock.calls[0][0]).toMatchObject({ models: ['test-model'], benchmarks: ['AIME'] })
+  })
+
+  it('blocks Start when a dataset is missing and offers the install CTA', async () => {
+    vi.mocked(getBenchmarks).mockResolvedValueOnce({ benchmarks: [bench('AIME')] } as any)
+    vi.mocked(checkRunReadiness).mockResolvedValueOnce({
+      ok: false,
+      issues: [{ benchmark: 'AIME', kind: 'dataset', severity: 'blocking', message: 'AIME dataset is not installed.', action: 'install_dataset' }],
+    })
+    renderConnected(<RunBenchmarkTab />)
+    await waitFor(() => expect(screen.getByRole('checkbox', { name: /test-model/ })).toBeChecked())
+    fireEvent.click(await screen.findByRole('button', { name: 'Start benchmark' }))
+    expect(await screen.findByText('Cannot start')).toBeInTheDocument()
+    expect(screen.getByText('AIME dataset is not installed.')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Install datasets' }))
+    await waitFor(() => expect(vi.mocked(installAllDatasets)).toHaveBeenCalled())
+    expect(startRun).not.toHaveBeenCalled()
+  })
+
+  it('blocks Start without Docker and offers the image build CTA', async () => {
+    vi.mocked(getBenchmarks).mockResolvedValueOnce({ benchmarks: [bench('HumanEval', { docker: true })] } as any)
+    vi.mocked(checkRunReadiness).mockResolvedValueOnce({
+      ok: false,
+      issues: [{ benchmark: 'HumanEval', kind: 'runtime', severity: 'blocking', message: 'Docker image benchmax-sandbox is missing.', action: 'download_runtime' }],
+    })
+    renderConnected(<RunBenchmarkTab />)
+    await waitFor(() => expect(screen.getByRole('checkbox', { name: /test-model/ })).toBeChecked())
+    fireEvent.click(await screen.findByRole('button', { name: 'Start benchmark' }))
+    expect(await screen.findByText('Docker image benchmax-sandbox is missing.')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Build Docker image' }))
+    await waitFor(() => expect(vi.mocked(downloadRuntimes)).toHaveBeenCalled())
+    expect(startRun).not.toHaveBeenCalled()
+  })
+
+  it('replaces a manual status refresh with a newer poll tick for the same run', async () => {
+    vi.mocked(getRunStatus).mockResolvedValueOnce({
+      status: 'RUNNING', current_index: 7, total_samples: 10, accuracy: 70, accuracy_display: '70%',
+      avg_tps: 11, avg_ttft: 0.2, thinking_tokens: 2, response_tokens: 8,
+    } as any)
+    function Boot() {
+      const { dispatch } = useApp()
+      useEffect(() => {
+        dispatch({ type: 'SET_ACTIVE_RUN_ID', payload: 5 })
+        dispatch({ type: 'SET_RUN_STATUS', payload: pollPayload(0.2, '5 t/s') })
+      }, [dispatch])
+      return (
+        <>
+          <button data-testid="next-poll" onClick={() => dispatch({ type: 'SET_RUN_STATUS', payload: pollPayload(0.9, '99 t/s') })}>next poll</button>
+          <RunBenchmarkTab />
+        </>
+      )
+    }
+    renderWithProvider(<Boot />)
+    expect(await screen.findByText('Live progress')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: /Refresh/ }))
+    await waitFor(() => expect(screen.getByText('11 t/s')).toBeInTheDocument())
+    fireEvent.click(screen.getByTestId('next-poll'))
+    await waitFor(() => expect(screen.getByText('99 t/s')).toBeInTheDocument())
+    expect(screen.queryByText('11 t/s')).not.toBeInTheDocument()
   })
 })

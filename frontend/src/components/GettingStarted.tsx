@@ -1,5 +1,6 @@
-import { memo, useEffect, useRef, useState } from 'react'
-import { useApp } from '@/lib/context'
+import { memo, useRef, useState } from 'react'
+import { useAppDispatch } from '@/lib/context'
+import { useDialogFocusTrap } from '@/lib/hooks'
 
 const DISMISS_KEY = 'benchmax-welcome-dismissed'
 
@@ -19,18 +20,15 @@ const STEPS: Array<{ title: string; body: string }> = [
 ]
 
 export default memo(function GettingStarted() {
-  const { dispatch } = useApp()
+  const dispatch = useAppDispatch()
   const dialogRef = useRef<HTMLDivElement>(null)
   const [show, setShow] = useState(
     () => localStorage.getItem(DISMISS_KEY) !== '1',
   )
 
-  useEffect(() => {
-    if (!show) return
-    const previous = document.activeElement as HTMLElement | null
-    dialogRef.current?.focus()
-    return () => previous?.focus?.()
-  }, [show])
+  // Tab stays inside the welcome dialog; backdrop dismissal and focus restore
+  // behave exactly as before.
+  useDialogFocusTrap(dialogRef, show)
 
   if (!show) return null
   const dismiss = () => {

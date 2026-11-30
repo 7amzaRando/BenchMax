@@ -7,6 +7,19 @@ const LAST_CHECK_KEY = 'bm_update_last_check'
 const SKIPPED_KEY = 'bm_update_skipped_version'
 const CHECK_INTERVAL_MS = 24 * 3600 * 1000
 
+/** Release metadata comes from the API: only absolute http(s) URLs may become
+ *  an <a href>. `javascript:`, `data:` and relative values are rendered as no
+ *  link at all rather than becoming a clickable injection vector. */
+function safeExternalUrl(value: string | null | undefined): string | null {
+  if (!value || !value.trim()) return null
+  try {
+    const url = new URL(value)
+    return url.protocol === 'https:' || url.protocol === 'http:' ? url.href : null
+  } catch {
+    return null
+  }
+}
+
 function loadSkipped(): string | null {
   try { return localStorage.getItem(SKIPPED_KEY) } catch { return null }
 }
@@ -37,6 +50,9 @@ export default memo(function UpdateBanner() {
   if (!state.settings.updateCheckEnabled || !info?.update_available || dismissed) return null
   if (info.latest && loadSkipped() === info.latest) return null
 
+  const downloadUrl = safeExternalUrl(info.download_url)
+  const releaseUrl = safeExternalUrl(info.html_url)
+
   const dismiss = () => {
     try { if (info.latest) localStorage.setItem(SKIPPED_KEY, info.latest) } catch { /* ignore */ }
     setDismissed(true)
@@ -50,13 +66,13 @@ export default memo(function UpdateBanner() {
         {info.notes_excerpt || 'A newer release is available on GitHub.'}
       </span>
       <span className="ml-auto flex items-center gap-2">
-        {info.download_url && (
-          <a href={info.download_url} className="px-3 py-1.5 rounded-lg bg-primary text-white font-medium hover:bg-[var(--primary-dark)]">
+        {downloadUrl && (
+          <a href={downloadUrl} target="_blank" rel="noopener noreferrer" className="px-3 py-1.5 rounded-lg bg-primary text-white font-medium hover:bg-[var(--primary-dark)]">
             Download
           </a>
         )}
-        {info.html_url && (
-          <a href={info.html_url} target="_blank" rel="noreferrer" className="px-3 py-1.5 rounded-lg border border-border bg-card hover:bg-muted font-medium">
+        {releaseUrl && (
+          <a href={releaseUrl} target="_blank" rel="noopener noreferrer" className="px-3 py-1.5 rounded-lg border border-border bg-card hover:bg-muted font-medium">
             Release notes
           </a>
         )}

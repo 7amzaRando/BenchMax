@@ -1,5 +1,5 @@
 import { memo } from 'react'
-import { useApp } from '@/lib/context'
+import { useAppDispatch, useAppSelector } from '@/lib/context'
 import { Zap, Play, Activity, BarChart3, Trophy, Settings as SettingsIcon } from '@/components/ui/icons'
 import { APP_VERSION, BENCHMARK_COUNT } from '@/lib/version'
 
@@ -31,9 +31,11 @@ function RailBadge({ kind }: { kind: 'success' | 'run' | null }) {
 
 /* Full panel — used by the mobile drawer. */
 function PanelContent({ onNavigate }: { onNavigate: () => void }) {
-  const { state, dispatch } = useApp()
-  const { activeTab, connection, runStatus } = state
-  const isRunning = !!runStatus?.run_progress?.status_md?.includes('RUNNING') || state.activeRunId !== null || state.activeBatchId !== null
+  const dispatch = useAppDispatch()
+  const activeTab = useAppSelector(s => s.activeTab)
+  const connection = useAppSelector(s => s.connection)
+  const isRunning = useAppSelector(s =>
+    !!s.runStatus?.run_progress?.status_md?.includes('RUNNING') || s.activeRunId !== null || s.activeBatchId !== null)
 
   return (
     <>
@@ -117,10 +119,11 @@ function PanelContent({ onNavigate }: { onNavigate: () => void }) {
 }
 
 export default memo(function Sidebar({ open, onClose }: { open: boolean; onClose: () => void }) {
-  const { state, dispatch } = useApp()
-  const { activeTab, connection, runStatus } = state
-  const isConnected = connection.connected
-  const isRunning = !!runStatus?.run_progress?.status_md?.includes('RUNNING') || state.activeRunId !== null || state.activeBatchId !== null
+  const dispatch = useAppDispatch()
+  const activeTab = useAppSelector(s => s.activeTab)
+  const isConnected = useAppSelector(s => s.connection.connected)
+  const isRunning = useAppSelector(s =>
+    !!s.runStatus?.run_progress?.status_md?.includes('RUNNING') || s.activeRunId !== null || s.activeBatchId !== null)
 
   return (
     <>
