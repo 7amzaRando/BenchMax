@@ -11,7 +11,10 @@ answer because the expected value appeared in the thinking).
 import asyncio
 from unittest.mock import AsyncMock, MagicMock
 
+import pytest
+
 from backend.benchmarks.scoring import answer_text, score_sample, NO_ANSWER_ERROR
+from tests.conftest import GEN_SHAPES, make_gen
 
 
 def _reasoning_gen(thinking: str, answer: str) -> dict:
@@ -168,3 +171,39 @@ class TestBenchmarksScoreAnswerOnly:
                   "category": "Knowledge", "prompt": "Q?\nA. x\nB. y"}
         result = self._run(BenchMaxTectonicBenchmark, sample, gen)
         assert result["correct"] is True
+
+
+# ── shape parity across every scorer type (Audit Protocol Rule 28) ────────────
+
+_SCORER_CASES = [
+    ("mcq", {"type": "mcq", "answer": "C", "prompt": "Q?\nA. x\nB. y\nC. z\nD. w"}, "C"),
+    ("mcq_multi", {"type": "mcq_multi", "answers": ["A", "D"],
+                   "prompt": "Pick all\nA. 1\nB. 2\nC. 3\nD. 4"}, "A D"),
+    ("exact", {"type": "exact", "answer": "42"}, "42"),
+    ("exact_multi", {"type": "exact", "answers": ["27", "112"]}, "27 and 112"),
+    ("free_form", {"answer": "alpha beta gamma"}, "alpha beta gamma"),
+    ("code", {"type": "code", "answer": "def solve(x):"}, "def solve(x):\n    return x"),
+]
+
+
+@pytest.mark.parametrize("shape", GEN_SHAPES)
+@pytest.mark.parametrize("name,sample,answer", _SCORER_CASES, ids=[c[0] for c in _SCORER_CASES])
+def test_scorer_type_shape_parity(name, sample, answer, shape):
+    """Every scorer type grades the answer identically from think/plain shapes."""
+    gen = make_gen(answer, shape=shape)
+    if shape == "think":
+        assert gen["raw_response"] != gen["answer_content"]
+        assert gen["thinking_content"] and gen["thinking_tokens"] > 0
+    graded, no_answer = answer_text(gen)
+    assert not no_answer
+    ok, err = score_sample(graded, sample)
+    assert ok is True, (name, shape, err)
+
+
+@pytest.mark.parametrize("name,sample,answer", _SCORER_CASES, ids=[c[0] for c in _SCORER_CASES])
+def test_raw_think_block_is_not_the_answer_shape(name, sample, answer):
+    """Pin the gen shape: raw differs from answer, so raw must never be graded."""
+    gen = make_gen(answer, shape="think")
+    assert gen["raw_response"] != answer
+    assert "<think>" in gen["raw_response"]
+    assert gen["thinking_tokens"] > 0

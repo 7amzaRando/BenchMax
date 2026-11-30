@@ -1,7 +1,18 @@
-"""
-Standalone BFCL AST checker.
-Adapted from bfcl-eval's ast_checker.py to avoid importing the full bfcl_eval
-package (which pulls in anthropic, openai, google-generativeai, etc.).
+"""Standalone BFCL AST checker.
+
+SPDX-License-Identifier: Apache-2.0
+
+Adapted from the BFCL evaluator (bfcl-eval / Gorilla, UC Berkeley),
+https://github.com/ShishirPatil/gorilla/tree/main/berkeley-function-call-leaderboard
+Copyright 2024 Shishir K. Patil et al. Licensed under the Apache License,
+Version 2.0 (http://www.apache.org/licenses/LICENSE-2.0).
+
+Local changes (BenchMax): extracted into a single standalone module so the app
+does not import the full `bfcl_eval` package (which pulls in anthropic, openai,
+google-generativeai, etc.); added `multi_turn_simplified_checker()` and the
+string-aware `_parse_func_call_string()` helper; adjusted type coercion and
+error reporting for local model output. The upstream grading logic is
+otherwise preserved.
 """
 import re
 from typing import Dict, Any, List

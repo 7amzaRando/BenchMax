@@ -106,14 +106,27 @@ def _is_loopback(client_host: str | None) -> bool:
     return host in ("127.0.0.1", "::1", "localhost")
 
 
+def _trust_testclient_host() -> bool:
+    """Whether the synthetic ``testclient`` peer may be treated as loopback.
+
+    Starlette's TestClient reports ``testclient`` instead of a real IP. That
+    shortcut is ONLY valid under pytest (or with an explicit opt-in flag);
+    production code must never trust an unidentifiable peer.
+    """
+    if os.environ.get("BENCHMAX_ALLOW_TESTCLIENT_LOOPBACK") == "1":
+        return True
+    return bool(os.environ.get("PYTEST_CURRENT_TEST"))
+
+
 def is_loopback_request(request) -> bool:
     """True when the HTTP client connected via loopback (trusted, no login)."""
     client = getattr(request, "client", None)
     host = getattr(client, "host", None) if client else None
-    # Starlette TestClient reports "testclient" — treat as loopback so the
-    # test suite exercises the localhost (open) path.
     if host == "testclient":
-        return True
+        if _trust_testclient_host():
+            return True
+        logger.warning("Rejecting synthetic 'testclient' peer outside pytest (fail closed)")
+        return False
     if host is None:
         # No client info at all (e.g. stripped by a misconfigured proxy) —
         # fail closed instead of trusting the request.
@@ -125,22 +138,39 @@ def password_is_set() -> bool:
     return PASSWORD_FILE.exists() and PASSWORD_FILE.stat().st_size > 0
 
 
+_LAN_ENABLED_TOKENS = frozenset({"1", "true", "yes", "on"})
+_LAN_DISABLED_TOKENS = frozenset({"0", "false", "no", "off"})
+
+
 def lan_enabled() -> bool:
     """Runtime LAN switch (persisted in records/.lan_enabled).
 
-    Default is enabled — matching the historical behavior where a LAN
-    client with a valid Bearer token is allowed. Turning it off refuses
-    ALL non-loopback requests, even with a valid token; loopback is never
-    affected. This gates the login gate itself — it does not change which
-    interface uvicorn is bound to (that stays a startup decision).
+    Default is enabled ONLY when the flag file does not exist yet (first
+    run). An unreadable or corrupt flag fails CLOSED (LAN disabled) with a
+    warning — a broken security switch must never silently widen access.
+    Turning LAN off refuses ALL non-loopback requests, even with a valid
+    token; loopback is never affected. This gates the login gate itself —
+    it does not change which interface uvicorn is bound to.
     """
     try:
-        return LAN_FLAG_FILE.read_text(encoding="utf-8").strip().lower() not in ("0", "false", "off", "no")
+        value = LAN_FLAG_FILE.read_text(encoding="utf-8").strip().lower()
     except FileNotFoundError:
+        return True  # first run: no flag file yet, keep the historical default
+    except Exception as exc:
+        logger.warning(
+            "LAN flag unreadable (%s): %s — failing closed (LAN disabled)",
+            LAN_FLAG_FILE, exc,
+        )
+        return False
+    if value in _LAN_ENABLED_TOKENS:
         return True
-    except Exception:
-        logger.warning("LAN flag unreadable (%s) — defaulting to enabled", LAN_FLAG_FILE)
-        return True
+    if value in _LAN_DISABLED_TOKENS:
+        return False
+    logger.warning(
+        "LAN flag has invalid content %r (%s) — failing closed (LAN disabled)",
+        value, LAN_FLAG_FILE,
+    )
+    return False
 
 
 def set_lan_enabled(enabled: bool) -> None:

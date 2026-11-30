@@ -23,6 +23,7 @@ import logging
 import threading
 import time
 from abc import abstractmethod
+from dataclasses import dataclass
 from typing import Any, Dict, List, Optional
 
 from backend.benchmarks.base import BaseBenchmark
@@ -83,6 +84,54 @@ def _clear_live_turn(run_id: int | None = None) -> None:
 # Default limits for multi-turn conversations
 _DEFAULT_MAX_CONTEXT_TOKENS = 32768  # Fallback if model metadata unavailable
 
+# Sentinel: distinguishes "no tool_calls key in this turn detail" from a
+# legitimate ``tool_calls=None`` value that must be persisted.
+_NO_TOOL_CALLS = object()
+
+
+@dataclass
+class _TurnRunState:
+    """Mutable accumulators for one multi-turn sample (shared by the helpers)."""
+
+    total_tokens: Dict[str, int]
+    total_elapsed: float = 0.0
+    last_tps: float = 0.0
+    last_ttft: float = 0.0
+    empty_error: Optional[str] = None
+    empty_stop_reason: str = ""
+    stopped_done: bool = False
+    repetition_hit: bool = False
+
+    def add_gen(self, gen: Optional[Dict[str, Any]], keep_last: bool = False) -> None:
+        """Fold one generation dict into the totals. ``keep_last`` preserves the
+        previous tps/ttft when the closing turn omits them (same as the caller)."""
+        if not gen and not keep_last:
+            return
+        gen = gen or {}
+        self.total_tokens["thinking"] += gen.get("thinking_tokens", 0)
+        self.total_tokens["response"] += gen.get("response_tokens", 0)
+        self.total_tokens["prompt"] += gen.get("prompt_tokens", 0)
+        self.total_elapsed += gen.get("elapsed_time", 0.0)
+        if keep_last:
+            self.last_tps = gen.get("tps", self.last_tps)
+            self.last_ttft = gen.get("ttft", self.last_ttft)
+        else:
+            self.last_tps = gen.get("tps", 0.0)
+            self.last_ttft = gen.get("ttft", 0.0)
+
+    def stats(self, raw_response: Optional[str] = None) -> Dict[str, Any]:
+        """Shape consumed by ``_result`` (and identical to the old inline dict)."""
+        out: Dict[str, Any] = {
+            "elapsed_time": self.total_elapsed,
+            "tps": self.last_tps,
+            "ttft": self.last_ttft,
+            "thinking_tokens": self.total_tokens["thinking"],
+            "response_tokens": self.total_tokens["response"],
+            "prompt_tokens": self.total_tokens["prompt"],
+        }
+        if raw_response is not None:
+            out["raw_response"] = raw_response
+        return out
 
 
 class MultiTurnBenchmark(BaseBenchmark):
@@ -309,6 +358,162 @@ class MultiTurnBenchmark(BaseBenchmark):
             conversation[:] = ([conversation[0]] if keep_system else []) + rest
         return conversation
 
+    @staticmethod
+    def _initial_conversation(turns: List[Dict[str, Any]]) -> List[Dict[str, str]]:
+        """Build the mutable conversation from the sample's seeded turns."""
+        conversation: List[Dict[str, str]] = []
+        for turn in turns:
+            conversation.append({
+                "role": turn.get("role", "user"),
+                "content": turn.get("content", ""),
+            })
+        return conversation
+
+    @staticmethod
+    def _seed_turn_details(turns: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """Seed scoring_details.turns with the initial (untimed) user turns."""
+        details: List[Dict[str, Any]] = []
+        for turn in turns:
+            details.append({
+                "turn": -1,
+                "role": turn.get("role", "user"),
+                "content": turn.get("content", "")[:4000],
+            })
+        return details
+
+    @staticmethod
+    def _turn_detail(
+        turn_idx: int,
+        role: str,
+        content: str,
+        gen: Optional[Dict[str, Any]],
+        *,
+        tool_calls=_NO_TOOL_CALLS,
+        **extra: Any,
+    ) -> Dict[str, Any]:
+        """Build one persisted per-turn record; extras override base fields."""
+        gen = gen or {}
+        detail: Dict[str, Any] = {
+            "turn": turn_idx,
+            "role": role,
+            "content": content[:4000],
+            "tps": gen.get("tps", 0.0),
+            "ttft": gen.get("ttft", 0.0),
+            "thinking_tokens": gen.get("thinking_tokens", 0),
+            "response_tokens": gen.get("response_tokens", 0),
+            "prompt_tokens": gen.get("prompt_tokens", 0),
+            "elapsed_time": gen.get("elapsed_time", 0.0),
+            "stop_reason": gen.get("stop_reason", ""),
+        }
+        detail.update(extra)
+        if tool_calls is not _NO_TOOL_CALLS:
+            detail["tool_calls"] = tool_calls
+        return detail
+
+    def _failure_result(
+        self,
+        initial_prompt: str,
+        turn_details: List[Dict[str, Any]],
+        state: _TurnRunState,
+        error_message: str,
+        **extra: Any,
+    ) -> Dict[str, Any]:
+        """Uniform early-exit result (halt / no-user / turn or score failure)."""
+        return self._result(
+            initial_prompt,
+            state.stats(),
+            correct=False,
+            error_message=error_message,
+            scoring_details={"turns": turn_details, **extra},
+        )
+
+    async def _try_evaluate_turn(
+        self,
+        turn_idx: int,
+        conversation: List[Dict[str, str]],
+        sample: Dict[str, Any],
+        params: Dict[str, Any],
+        model_name: str,
+    ) -> tuple[Optional[Dict[str, Any]], Optional[str]]:
+        """Call the (possibly overridden) evaluate_turn; return (result, error)."""
+        try:
+            return await self.evaluate_turn(
+                turn_idx, conversation, sample, params, model_name
+            ), None
+        except Exception as e:
+            logger.error(f"evaluate_turn failed at turn {turn_idx}: {e}")
+            return None, f"Turn {turn_idx} failed: {e}"
+
+    async def _execute_tool_calls(
+        self,
+        tool_calls: List[Dict[str, Any]],
+        sample: Dict[str, Any],
+        conversation: List[Dict[str, str]],
+        turn_details: List[Dict[str, Any]],
+        turn_idx: int,
+    ) -> None:
+        """Dispatch tools and record each tool result in scoring_details.turns."""
+        tool_results = await self.execute_tools(tool_calls, sample)
+        conversation.extend(tool_results)
+        for tr in tool_results:
+            turn_details.append({
+                "turn": turn_idx,
+                "role": tr.get("role", "tool"),
+                "content": tr.get("content", "")[:2000],
+                "tool": tr.get("tool", tr.get("name", "")),
+            })
+
+    async def _run_closing_turn(
+        self,
+        sample: Dict[str, Any],
+        params: Dict[str, Any],
+        model_name: str,
+        conversation: List[Dict[str, str]],
+        turn_details: List[Dict[str, Any]],
+        state: _TurnRunState,
+        max_turns: int,
+    ) -> None:
+        """Opt-in final turn with tools withdrawn (GAIA's reference-agent nudge)."""
+        if state.empty_error:
+            nudge = (
+                "You ran out of room to think. Do not reason further. "
+                "State your best answer now from what you already have, "
+                "in the requested format."
+            )
+            closing_reason = "empty_turn"
+        else:
+            nudge = (
+                "No further tool calls are possible. Answer now, using "
+                "only what you already have, and state your final answer "
+                "explicitly."
+            )
+            closing_reason = "turn_cap"
+        closing_conversation = list(conversation) + [
+            {"role": "user", "content": nudge}
+        ]
+        try:
+            result = await self.evaluate_turn(
+                max_turns,
+                closing_conversation,
+                {**sample, "_final_answer_turn": True, "tools": None},
+                params,
+                model_name,
+            )
+            response = (result.get("response") or "").strip()
+            gen = result.get("gen") or {}
+            state.add_gen(gen, keep_last=True)
+            if response:
+                # Any tool calls the model sneaks into the closing turn
+                # are not executed — the nudge says answer only.
+                conversation.append({"role": "assistant", "content": response})
+                turn_details.append(self._turn_detail(
+                    max_turns, "assistant", response, gen,
+                    closing=True, closing_reason=closing_reason,
+                ))
+                state.empty_error = None  # content exists now — grade it
+        except Exception as e:
+            logger.warning("Closing turn failed: %s", e)
+
     async def evaluate_sample(
         self, sample: Dict[str, Any], params: Dict[str, Any], model_name: str
     ) -> Dict[str, Any]:
@@ -331,35 +536,17 @@ class MultiTurnBenchmark(BaseBenchmark):
         max_context_tokens = await self._get_model_context_limit(model_name)
 
         # Build initial conversation from sample's turn list
-        conversation: List[Dict[str, str]] = []
-        for turn in turns:
-            role = turn.get("role", "user")
-            content = turn.get("content", "")
-            conversation.append({"role": role, "content": content})
+        conversation = self._initial_conversation(turns)
 
         # Extract the initial prompt for the result dict
         initial_prompt = conversation[0]["content"] if conversation else ""
 
-        total_tokens = {"thinking": 0, "response": 0, "prompt": 0}
-        empty_error: Optional[str] = None
-        empty_stop_reason: str = ""
-        stopped_done = False
-        repetition_hit = False
-        total_elapsed = 0.0
-        last_tps = 0.0
-        last_ttft = 0.0
+        state = _TurnRunState({"thinking": 0, "response": 0, "prompt": 0})
         sample_start = time.time()
         run_id = params.get("_run_id") or params.get("run_id")
 
         # Per-turn details for persistence (scoring_details.turns) and live progress
-        turn_details: List[Dict[str, Any]] = []
-        # Seed with initial user turns (no timing)
-        for _t in turns:
-            turn_details.append({
-                "turn": -1,
-                "role": _t.get("role", "user"),
-                "content": _t.get("content", "")[:4000],
-            })
+        turn_details = self._seed_turn_details(turns)
 
         for turn_idx in range(max_turns):
             _set_live_turn(run_id, turn_idx + 1, max_turns, time.time() - sample_start)
@@ -368,15 +555,8 @@ class MultiTurnBenchmark(BaseBenchmark):
             _halt_ev = getattr(self.client, "_halt_event", None)
             if _halt_ev is not None and _halt_ev.is_set() is True:
                 _clear_live_turn(run_id)
-                return self._result(
-                    initial_prompt,
-                    {"elapsed_time": total_elapsed, "tps": last_tps, "ttft": last_ttft,
-                     "thinking_tokens": total_tokens["thinking"], "response_tokens": total_tokens["response"],
-                     "prompt_tokens": total_tokens["prompt"]},
-                    correct=False,
-                    error_message="Halted",
-                    scoring_details={"turns": turn_details, "halted": True},
-                )
+                return self._failure_result(
+                    initial_prompt, turn_details, state, "Halted", halted=True)
             # Context overflow handling: truncate oldest turns if too long
             conversation = self._truncate_conversation(conversation, max_context_tokens)
             # Truncation can leave an assistant/tool-first history, which
@@ -387,32 +567,17 @@ class MultiTurnBenchmark(BaseBenchmark):
                        for m in conversation):
                 logger.error("No user message left after truncation at turn %d", turn_idx)
                 _clear_live_turn(run_id)
-                return self._result(
-                    initial_prompt,
-                    {"elapsed_time": total_elapsed, "tps": last_tps, "ttft": last_ttft,
-                     "thinking_tokens": total_tokens["thinking"], "response_tokens": total_tokens["response"],
-                     "prompt_tokens": total_tokens["prompt"]},
-                    correct=False,
-                    error_message="No user message left after context truncation",
-                    scoring_details={"turns": turn_details, "error_turn": turn_idx},
-                )
+                return self._failure_result(
+                    initial_prompt, turn_details, state,
+                    "No user message left after context truncation", error_turn=turn_idx)
 
-            try:
-                result = await self.evaluate_turn(
-                    turn_idx, conversation, sample, params, model_name
-                )
-            except Exception as e:
-                logger.error(f"evaluate_turn failed at turn {turn_idx}: {e}")
+            result, error_message = await self._try_evaluate_turn(
+                turn_idx, conversation, sample, params, model_name
+            )
+            if error_message is not None:
                 _clear_live_turn(run_id)
-                return self._result(
-                    initial_prompt,
-                    {"elapsed_time": total_elapsed, "tps": last_tps, "ttft": last_ttft,
-                     "thinking_tokens": total_tokens["thinking"], "response_tokens": total_tokens["response"],
-                     "prompt_tokens": total_tokens["prompt"]},
-                    correct=False,
-                    error_message=f"Turn {turn_idx} failed: {e}",
-                    scoring_details={"turns": turn_details, "error_turn": turn_idx},
-                )
+                return self._failure_result(
+                    initial_prompt, turn_details, state, error_message, error_turn=turn_idx)
 
             response = result.get("response") or ""
             tool_calls = result.get("tool_calls")
@@ -420,13 +585,7 @@ class MultiTurnBenchmark(BaseBenchmark):
 
             # Accumulate token counts from this turn's generation call
             gen = result.get("gen")
-            if gen:
-                total_tokens["thinking"] += gen.get("thinking_tokens", 0)
-                total_tokens["response"] += gen.get("response_tokens", 0)
-                total_tokens["prompt"] += gen.get("prompt_tokens", 0)
-                total_elapsed += gen.get("elapsed_time", 0.0)
-                last_tps = gen.get("tps", 0.0)
-                last_ttft = gen.get("ttft", 0.0)
+            state.add_gen(gen)
 
             # The loop detector cut this generation off. Stop the conversation
             # here: every turn calls _reset_rep_state(), so if we continued the
@@ -434,25 +593,15 @@ class MultiTurnBenchmark(BaseBenchmark):
             # a normal partial answer (base.run_evaluation only sees the flag
             # left by the final generation call).
             if gen and gen.get("stop_reason") == "repetition":
-                repetition_hit = True
+                state.repetition_hit = True
                 logger.warning(
                     "Repetition detected at turn %d — ending conversation.", turn_idx)
                 if response:
                     conversation.append({"role": "assistant", "content": response})
-                turn_details.append({
-                    "turn": turn_idx,
-                    "role": "assistant",
-                    "content": response[:4000],
-                    "tps": gen.get("tps", 0.0),
-                    "ttft": gen.get("ttft", 0.0),
-                    "thinking_tokens": gen.get("thinking_tokens", 0),
-                    "response_tokens": gen.get("response_tokens", 0),
-                    "prompt_tokens": gen.get("prompt_tokens", 0),
-                    "elapsed_time": gen.get("elapsed_time", 0.0),
-                    "stop_reason": "repetition",
-                    "repetition": True,
-                    "tool_calls": tool_calls,
-                })
+                turn_details.append(self._turn_detail(
+                    turn_idx, "assistant", response, gen,
+                    stop_reason="repetition", repetition=True, tool_calls=tool_calls,
+                ))
                 break
 
             # Early stop: if response is empty and no tool calls, model is done.
@@ -463,9 +612,8 @@ class MultiTurnBenchmark(BaseBenchmark):
                 # answer_content empty, stop_reason == "length") from a model that
                 # genuinely produced nothing — the former is a max_tokens problem,
                 # not a capability signal, and should not read as a silent failure.
-                empty_gen = gen or {}
-                stop_reason = empty_gen.get("stop_reason", "")
-                empty_stop_reason = stop_reason
+                stop_reason = (gen or {}).get("stop_reason", "")
+                state.empty_stop_reason = stop_reason
                 no_answer = False
                 if gen:
                     try:
@@ -473,30 +621,22 @@ class MultiTurnBenchmark(BaseBenchmark):
                     except Exception:
                         no_answer = False
                 if no_answer:
-                    empty_error = (
+                    state.empty_error = (
                         NO_ANSWER_ERROR +
                         (f" (stop_reason={stop_reason})" if stop_reason else "")
                     )
                 else:
-                    empty_error = (
+                    state.empty_error = (
                         f"Model produced an empty response at turn {turn_idx}" +
                         (f" (stop_reason={stop_reason})" if stop_reason else "")
                     )
                 logger.info(
-                    "Empty response at turn %d, stopping — %s", turn_idx, empty_error)
+                    "Empty response at turn %d, stopping — %s", turn_idx, state.empty_error)
                 # Record empty turn for debugging (truncated)
-                turn_details.append({
-                    "turn": turn_idx,
-                    "role": "assistant",
-                    "content": "[empty response]",
-                    "tps": (gen or {}).get("tps", 0.0),
-                    "ttft": (gen or {}).get("ttft", 0.0),
-                    "thinking_tokens": (gen or {}).get("thinking_tokens", 0),
-                    "response_tokens": (gen or {}).get("response_tokens", 0),
-                    "prompt_tokens": (gen or {}).get("prompt_tokens", 0),
-                    "elapsed_time": (gen or {}).get("elapsed_time", 0.0),
-                    "stop_reason": stop_reason,
-                })
+                turn_details.append(self._turn_detail(
+                    turn_idx, "assistant", "[empty response]", gen,
+                    stop_reason=stop_reason,
+                ))
                 break
 
             # Append assistant response to conversation (only non-empty).
@@ -510,34 +650,16 @@ class MultiTurnBenchmark(BaseBenchmark):
             conversation.append(assistant_msg)
 
             # Record per-turn details for scoring_details.turns
-            turn_details.append({
-                "turn": turn_idx,
-                "role": "assistant",
-                "content": response[:4000],
-                "tps": gen.get("tps", 0.0) if gen else 0.0,
-                "ttft": gen.get("ttft", 0.0) if gen else 0.0,
-                "thinking_tokens": gen.get("thinking_tokens", 0) if gen else 0,
-                "response_tokens": gen.get("response_tokens", 0) if gen else 0,
-                "prompt_tokens": gen.get("prompt_tokens", 0) if gen else 0,
-                "elapsed_time": gen.get("elapsed_time", 0.0) if gen else 0.0,
-                "stop_reason": gen.get("stop_reason", "") if gen else "",
-                "tool_calls": tool_calls,
-            })
+            turn_details.append(self._turn_detail(
+                turn_idx, "assistant", response, gen, tool_calls=tool_calls))
 
             # Execute tools if present (before checking done, so score() can see results)
             if tool_calls:
-                tool_results = await self.execute_tools(tool_calls, sample)
-                conversation.extend(tool_results)
-                for tr in tool_results:
-                    turn_details.append({
-                        "turn": turn_idx,
-                        "role": tr.get("role", "tool"),
-                        "content": tr.get("content", "")[:2000],
-                        "tool": tr.get("tool", tr.get("name", "")),
-                    })
+                await self._execute_tool_calls(
+                    tool_calls, sample, conversation, turn_details, turn_idx)
 
             if done:
-                stopped_done = True
+                state.stopped_done = True
                 break
 
         # Closing turn (gbench/reference-agent pattern, opt-in via sample
@@ -546,61 +668,9 @@ class MultiTurnBenchmark(BaseBenchmark):
         # now" instruction — either after the tool-turn cap is reached, or
         # when the model ended inside reasoning with no content and no calls.
         # The closing turn is scored like any other; it can never call tools.
-        if sample.get("final_answer_nudge") and not stopped_done and not repetition_hit:
-            if empty_error:
-                nudge = (
-                    "You ran out of room to think. Do not reason further. "
-                    "State your best answer now from what you already have, "
-                    "in the requested format."
-                )
-                closing_reason = "empty_turn"
-            else:
-                nudge = (
-                    "No further tool calls are possible. Answer now, using "
-                    "only what you already have, and state your final answer "
-                    "explicitly."
-                )
-                closing_reason = "turn_cap"
-            closing_conversation = list(conversation) + [
-                {"role": "user", "content": nudge}
-            ]
-            try:
-                result = await self.evaluate_turn(
-                    max_turns,
-                    closing_conversation,
-                    {**sample, "_final_answer_turn": True, "tools": None},
-                    params,
-                    model_name,
-                )
-                response = (result.get("response") or "").strip()
-                gen = result.get("gen") or {}
-                total_elapsed += gen.get("elapsed_time", 0.0)
-                total_tokens["thinking"] += gen.get("thinking_tokens", 0)
-                total_tokens["response"] += gen.get("response_tokens", 0)
-                total_tokens["prompt"] += gen.get("prompt_tokens", 0)
-                last_tps = gen.get("tps", last_tps)
-                last_ttft = gen.get("ttft", last_ttft)
-                if response:
-                    # Any tool calls the model sneaks into the closing turn
-                    # are not executed — the nudge says answer only.
-                    conversation.append({"role": "assistant", "content": response})
-                    turn_details.append({
-                        "turn": max_turns,
-                        "role": "assistant",
-                        "content": response[:4000],
-                        "tps": gen.get("tps", 0.0),
-                        "ttft": gen.get("ttft", 0.0),
-                        "thinking_tokens": gen.get("thinking_tokens", 0),
-                        "response_tokens": gen.get("response_tokens", 0),
-                        "prompt_tokens": gen.get("prompt_tokens", 0),
-                        "elapsed_time": gen.get("elapsed_time", 0.0),
-                        "stop_reason": gen.get("stop_reason", ""),
-                        "closing": True,
-                        "closing_reason": closing_reason,
-                    })
-                    empty_error = None  # content exists now — grade it
-            except Exception as e:
-                logger.warning("Closing turn failed: %s", e)
+        if sample.get("final_answer_nudge") and not state.stopped_done and not state.repetition_hit:
+            await self._run_closing_turn(
+                sample, params, model_name, conversation, turn_details, state, max_turns)
 
         _clear_live_turn(run_id)
 
@@ -609,15 +679,8 @@ class MultiTurnBenchmark(BaseBenchmark):
             score_result = self.score(sample, conversation, conversation[-1]["content"] if conversation else "")
         except Exception as e:
             logger.error(f"score() failed: {e}")
-            return self._result(
-                initial_prompt,
-                {"elapsed_time": total_elapsed, "tps": last_tps, "ttft": last_ttft,
-                 "thinking_tokens": total_tokens["thinking"], "response_tokens": total_tokens["response"],
-                 "prompt_tokens": total_tokens["prompt"]},
-                correct=False,
-                error_message=f"Scoring failed: {e}",
-                scoring_details={"turns": turn_details},
-            )
+            return self._failure_result(
+                initial_prompt, turn_details, state, f"Scoring failed: {e}")
 
         # Build the prompt summary (all user turns concatenated)
         prompt_summary = "\n".join(
@@ -631,24 +694,16 @@ class MultiTurnBenchmark(BaseBenchmark):
 
         return self._result(
             prompt_summary,
-            {
-                "elapsed_time": total_elapsed,
-                "tps": last_tps,
-                "ttft": last_ttft,
-                "thinking_tokens": total_tokens["thinking"],
-                "response_tokens": total_tokens["response"],
-                "prompt_tokens": total_tokens["prompt"],
-                "raw_response": raw_response,
-            },
+            state.stats(raw_response),
             correct=score_result.get("correct", False),
-            error_message=empty_error or (None if score_result.get("correct") else score_result.get("details", {}).get("error")),
+            error_message=state.empty_error or (None if score_result.get("correct") else score_result.get("details", {}).get("error")),
             scoring_details={
                 "score": score_result.get("score", 0.0),
                 "turns_used": len([m for m in conversation if m["role"] == "assistant"]),
                 "conversation_length": len(conversation),
                 "turns": turn_details,
                 "max_turns": max_turns,
-                "stop_reason": empty_stop_reason,
+                "stop_reason": state.empty_stop_reason,
                 **score_result.get("details", {}),
             },
         )

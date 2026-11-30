@@ -3,6 +3,7 @@ import asyncio
 import hashlib
 import json
 import re
+import threading
 import orjson as _orjson
 import logging
 from difflib import SequenceMatcher
@@ -118,17 +119,28 @@ async def _iter_sse_lines(response, stats: Optional[Dict[str, Any]] = None):
 
 class LMStudioClient:
     async def aclose(self):
-        """Close the underlying HTTP client session."""
-        if self._client is not None:
-            try:
-                await self._client.aclose()
-            except RuntimeError:
-                # Event loop already closed — httpx client was created on a
-                # different loop (e.g. _run_async creates fresh loops per call).
-                # The connection pool is abandoned; no cleanup needed.
-                pass
+        """Close every pooled client this instance created (idempotent).
+
+        A client object is reused across several fresh event loops (each
+        ``_run_async`` call builds its own), so closing only ``_client`` used
+        to leak pools bound to earlier loops. Closing from the *current*
+        running loop is safe even for a client created on a now-dead loop —
+        the socket is loop-agnostic once the transport close is awaited.
+        """
+        with self._client_lock:
+            clients = list(self._all_clients)
             self._client = None
             self._client_loop = None
+            self._closing_clients.clear()
+        for client, _loop in clients:
+            if client.is_closed:
+                continue
+            try:
+                await client.aclose()
+            except RuntimeError:
+                # No live loop to drive the transport close (sync caller).
+                # The pool is detached from self, so nothing else uses it.
+                pass
 
     def __init__(self, base_url: str = "http://127.0.0.1:1234", api_key: Optional[str] = None):
         base_url = base_url.rstrip("/")
@@ -139,6 +151,13 @@ class LMStudioClient:
             self._headers["Authorization"] = f"Bearer {api_key}"
         self._client: Optional[httpx.AsyncClient] = None
         self._client_loop = None  # Event loop the pooled client is bound to
+        # Every pool ever created by this instance, paired with the loop that
+        # created it. Kept so a loop switch can close the abandoned pool
+        # instead of leaving its sockets to accumulate. Closed entries are
+        # pruned once the registry grows past a small bound.
+        self._all_clients: List[Tuple[httpx.AsyncClient, Any]] = []
+        self._closing_clients: set = set()  # id() of pools with a close scheduled
+        self._client_lock = threading.Lock()
         # Set by the run thread: checked inside the SSE loop so a halt stops an
         # in-flight generation immediately instead of after the full token
         # budget (minutes for reasoning models at ~20-60 tps).
@@ -162,6 +181,10 @@ class LMStudioClient:
         self._rep_grace_content = 150     # Chars of answer skipped before content-phase checks begin
         self._rep_content_seen = 0        # Total content chars ingested (drives the grace window)
         self._rep_chars_since_check = {"reasoning": 0, "content": 0, "tool": 0}
+        # Caches for the hot per-check path: normalized view keyed by exact
+        # buffer, and the split word list keyed by exact normalized text.
+        self._rep_view = None
+        self._rep_words = None
         # Check every N characters ingested per phase, not every N stream
         # chunks: SSE chunk size varies wildly between providers, so a
         # chunk-based cadence made detection latency depend on the server.
@@ -195,6 +218,40 @@ class LMStudioClient:
 
         logger.debug(f"[DEBUG] LMStudioClient.__init__: received={base_url} -> stored as '{self.base_url}'")
 
+    def _schedule_stale_close(self, stale: httpx.AsyncClient) -> None:
+        """Close a pool left behind by a previous event loop.
+
+        Called from sync code, so ``aclose()`` cannot be awaited directly.
+        The *caller's* loop is running and can drive the transport close even
+        when the pool was created on a loop that has since been closed;
+        scheduling there is what stops sockets piling up across the many
+        fresh loops ``_run_async`` creates. The task must be created while a
+        loop is running so it completes before that loop is torn down.
+        """
+        if stale.is_closed:
+            return
+        key = id(stale)
+        with self._client_lock:
+            if key in self._closing_clients:
+                return
+            self._closing_clients.add(key)
+        try:
+            running_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            self._closing_clients.discard(key)
+            return  # No loop to close on; aclose() will pick it up later.
+
+        async def _close() -> None:
+            try:
+                await stale.aclose()
+            except RuntimeError:
+                pass
+
+        try:
+            running_loop.create_task(_close())
+        except RuntimeError:
+            self._closing_clients.discard(key)
+
     def _get_client(self) -> httpx.AsyncClient:
         """Lazily create httpx.AsyncClient bound to the current event loop.
 
@@ -203,27 +260,38 @@ class LMStudioClient:
         httpx.AsyncClient's connection pool is bound to the loop that created
         it, so reusing it on a new loop crashes on Windows with
         "Event loop is closed" (proactor transport.close → call_soon on the
-        dead loop). Detect the loop switch and abandon the stale pool.
+        dead loop). Detect the loop switch and close the stale pool on the
+        new (running) loop, then create a fresh one.
         """
         try:
             running_loop = asyncio.get_running_loop()
         except RuntimeError:
             running_loop = None
-        if self._client is None:
-            self._client = httpx.AsyncClient(timeout=None, headers=self._headers)
+        stale: List[httpx.AsyncClient] = []
+        with self._client_lock:
+            client = self._client
+            if client is not None and (
+                client.is_closed
+                or (running_loop is not None and self._client_loop is not None
+                    and self._client_loop is not running_loop)
+            ):
+                stale.append(client)
+                client = None
+            if client is None:
+                client = httpx.AsyncClient(timeout=None, headers=self._headers)
+                self._all_clients.append((client, running_loop))
+                # Bound the audit registry: once closed, old pools are pure
+                # bookkeeping and can be dropped (never drop an open pool).
+                if len(self._all_clients) > 256:
+                    self._all_clients = [
+                        (c, loop) for c, loop in self._all_clients if not c.is_closed
+                    ][-256:] or self._all_clients[-256:]
+            self._client = client
             self._client_loop = running_loop
-        elif (
-            running_loop is not None
-            and self._client_loop is not None
-            and self._client_loop is not running_loop
-        ):
-            # Stale pool from a previous (now closed) loop — cannot await
-            # aclose() from this sync method, so abandon it. Its sockets
-            # belong to the dead loop; the new pool replaces it.
-            logger.debug("Discarding stale httpx client from a closed event loop")
-            self._client = httpx.AsyncClient(timeout=None, headers=self._headers)
-            self._client_loop = running_loop
-        return self._client
+        for old in stale:
+            logger.debug("Closing stale httpx client from a previous event loop")
+            self._schedule_stale_close(old)
+        return client
 
     # Lines that carry no signal for loop detection — excluding them stops
     # boilerplate (braces, imports, bare JSON scaffolding) from tripping the
@@ -254,16 +322,45 @@ class LMStudioClient:
 
     @staticmethod
     def _shingle_repeat(norm_words: List[str], size: int = 8) -> bool:
-        """True when an exact `size`-word shingle occurs 5+ times."""
-        if len(norm_words) < size * 5:
+        """True when an exact `size`-word shingle occurs 5+ times.
+
+        Cheap necessary condition first: a shingle seen 5+ times must start
+        with a word that itself appears at 5+ shingle positions. Normal prose
+        has almost no such words, so the (allocating) tuple keys are only
+        built for actual repetition candidates. The decision is unchanged.
+        """
+        n_shingles = len(norm_words) - size + 1
+        if n_shingles < 5:
             return False
+        starts: Dict[str, int] = {}
+        for i in range(n_shingles):
+            w = norm_words[i]
+            starts[w] = starts.get(w, 0) + 1
         counts: Dict[Tuple[str, ...], int] = {}
-        for i in range(len(norm_words) - size + 1):
+        for i in range(n_shingles):
+            if starts[norm_words[i]] < 5:
+                continue
             key = tuple(norm_words[i:i + size])
             counts[key] = counts.get(key, 0) + 1
             if counts[key] >= 5:
                 return True
         return False
+
+    @staticmethod
+    def _similar(a: str, b: str, threshold: float) -> bool:
+        """SequenceMatcher ratio >= threshold, with cheap upper-bound guards.
+
+        ``real_quick_ratio``/``quick_ratio`` are guaranteed upper bounds on
+        ``ratio`` (length- and character-multiset based), so rejecting a pair
+        on either bound cannot change a detection decision — it only avoids
+        the expensive longest-match walk for pairs that cannot possibly pass.
+        """
+        matcher = SequenceMatcher(None, a, b, autojunk=False)
+        if matcher.real_quick_ratio() < threshold:
+            return False
+        if matcher.quick_ratio() < threshold:
+            return False
+        return matcher.ratio() >= threshold
 
     def _period_repeat(self, work: str) -> bool:
         """Detect ≥3 consecutive near-identical repeats of a 300–800 char block
@@ -276,8 +373,14 @@ class LMStudioClient:
             b3, b2, b1 = work[n - p:n], work[n - 2 * p:n - p], work[n - 3 * p:n - 2 * p]
             if len(b1) < p or not b3.strip():
                 continue
-            if (SequenceMatcher(None, b3, b2, autojunk=False).ratio() >= self._rep_sim_threshold
-                    and SequenceMatcher(None, b3, b1, autojunk=False).ratio() >= self._rep_sim_threshold):
+            # Verbatim triples are the common case — skip both matchers.
+            if b3 == b2 == b1:
+                return True
+            # Two ~300-800 char SequenceMatcher.ratio() calls per period used
+            # to dominate the detector's cost; the bounded pre-check rejects
+            # dissimilar blocks with an O(n) multiset pass instead.
+            if (self._similar(b3, b2, self._rep_sim_threshold)
+                    and self._similar(b3, b1, self._rep_sim_threshold)):
                 return True
         return False
 
@@ -308,12 +411,20 @@ class LMStudioClient:
             consecutive[phase] = 0
             return False
 
-        is_multiline = buf.count('\n') > 5
-        work = self._strip_noise_lines(buf) if is_multiline else buf
-        norm = self._ws_norm(work)
-        # In multi-line output the repeated fragment must still carry a newline
-        # (guard against single-line boilerplate loops in otherwise-varied code).
-        newline_ok = (not is_multiline) or ('\n' in work[-400:])
+        # Reuse the normalized view when the buffer has not changed: repeated
+        # checks on the same buffer (confirmation windows, replay fixtures)
+        # otherwise re-ran the regex and noise-line scan every time.
+        view = self._rep_view
+        if view is not None and view[0] == phase and view[1] == buf:
+            work, norm, newline_ok = view[2], view[3], view[4]
+        else:
+            is_multiline = buf.count('\n') > 5
+            work = self._strip_noise_lines(buf) if is_multiline else buf
+            norm = self._ws_norm(work)
+            # In multi-line output the repeated fragment must still carry a
+            # newline (guard against single-line boilerplate loops).
+            newline_ok = (not is_multiline) or ('\n' in work[-400:])
+            self._rep_view = (phase, buf, work, norm, newline_ok)
 
         tail = norm[-self._rep_check_len:]
         body = norm[:-self._rep_check_len]
@@ -335,8 +446,7 @@ class LMStudioClient:
                 and len(norm) >= self._rep_check_len * 2:
             preceding = norm[-self._rep_check_len * 2:-self._rep_check_len]
             if len(preceding) == len(tail) and newline_ok:
-                ratio = SequenceMatcher(None, tail, preceding, autojunk=False).ratio()
-                if ratio >= self._rep_sim_threshold:
+                if self._similar(tail, preceding, self._rep_sim_threshold):
                     strategy = "B"
 
         # Strategy C: 150-char fragment appearing 3+ times (handles alignment issues)
@@ -355,9 +465,13 @@ class LMStudioClient:
         # genuine). Strategy A still covers genuine reasoning loops; D and
         # B-style checks stay active in the content phase.
         # _rep_shingle_reasoning lets tests replay the pre-fix behaviour.
-        if strategy is None and (phase != "reasoning" or self._rep_shingle_reasoning) \
-                and self._shingle_repeat(norm.split()) and newline_ok:
-            strategy = "D"
+        if strategy is None and (phase != "reasoning" or self._rep_shingle_reasoning):
+            words = self._rep_words
+            if words is None or words[0] != norm:
+                words = (norm, norm.split())
+                self._rep_words = words
+            if self._shingle_repeat(words[1]) and newline_ok:
+                strategy = "D"
 
         # Strategy P: ≥3 consecutive near-identical 300–800 char blocks at the tail
         if strategy is None and self._period_repeat(work):
@@ -505,6 +619,8 @@ class LMStudioClient:
         self._rep_buffers = {"reasoning": "", "content": "", "tool": ""}
         self._rep_consecutive = {"reasoning": 0, "content": 0, "tool": 0}
         self._rep_chars_since_check = {"reasoning": 0, "content": 0, "tool": 0}
+        self._rep_view = None
+        self._rep_words = None
         self._rep_content_seen = 0
         self._repetition_detected = False
         self._rep_trigger = None
@@ -656,6 +772,11 @@ class LMStudioClient:
                 continue
             self._rep_chars_since_check[phase] = 0
             if phase == "content" and self._rep_content_seen < self._rep_grace_content:
+                continue
+            # Short buffer is the common case at stream start: mirror the
+            # guard inside _check_repetition without paying for a full call.
+            if len(buf) < self._rep_min_buf:
+                self._rep_consecutive[phase] = 0
                 continue
             if self._check_repetition(phase):
                 trigger = self._rep_trigger or {}

@@ -1,0 +1,49 @@
+# Build context for backend/docker/Dockerfile (docker build -f ... .).
+# Keep the sandbox image small and avoid leaking local state into layers.
+
+# Local Python environment and caches
+.venv/
+venv/
+ENV/
+env/
+__pycache__/
+*.pyc
+.pytest_cache/
+.mypy_cache/
+
+# Runtime data, secrets, exports, DBs
+records/
+*.db
+*.db-wal
+*.db-shm
+.env
+.env.*
+*.pem
+*.key
+
+# Node / frontend build artifacts
+node_modules/
+**/node_modules/
+frontend/dist/
+site/node_modules/
+site/.next/
+site/out/
+
+# Large / regeneratable datasets (mini datasets stay in the context for tests)
+data/*_full.json
+data/*_images/
+data/gaia_attachments/
+
+# Logs, VCS, scratch
+*.log
+logs/
+.git/
+.gitignore
+tmp/
+.tmp_*
+Testing-*/
+
+# Explicitly REQUIRED by the Dockerfile COPY lines — never exclude these.
+!backend/sandbox/container_runner.py
+!backend/benchmarks/evalplus_official/
+!backend/benchmarks/evalplus_official/**

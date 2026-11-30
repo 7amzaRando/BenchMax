@@ -200,6 +200,21 @@ def test_response_tokens_exclusive_of_thinking():
     assert out["thinking_tokens"] >= 1 and out["response_tokens"] >= 1
 
 
+def test_source_canaries_have_behavioural_twins():
+    """Rules 32/33: the source-text checks above are canaries, not evidence.
+
+    The behavioural proof lives in test_think_mock_parity.py (cross-family
+    evaluate_sample shape parity) and test_think_scoring.py (all scorer types).
+    Assert here that those behavioural tests are actually collected so the
+    canaries can never be mistaken for the verification itself.
+    """
+    twins = ROOT / "tests"
+    parity = (twins / "test_think_mock_parity.py").read_text(encoding="utf-8")
+    scoring = (twins / "test_think_scoring.py").read_text(encoding="utf-8")
+    assert "test_cross_family_shape_parity" in parity
+    assert "test_scorer_type_shape_parity" in scoring
+
+
 def _source_lines(path, anchor, count):
     """The `count` lines starting at the first line containing `anchor`."""
     lines = (ROOT / path).read_text(encoding="utf-8").splitlines()

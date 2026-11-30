@@ -29,7 +29,6 @@ if not exist ".venv\Scripts\python.exe" (
 
 :: 2. Install dependencies
 echo [2/5] Installing dependencies...
-".venv\Scripts\python.exe" -m pip install --upgrade pip -q
 ".venv\Scripts\python.exe" -m pip install --require-hashes -r backend\requirements.lock -q
 if %errorlevel% neq 0 (
     echo ERROR: Failed to install dependencies.
@@ -47,16 +46,13 @@ if %errorlevel% neq 0 (
 )
 cd /d "%~dp0frontend"
 call npm ci --silent
-if %errorlevel% neq 0 (
-    echo WARNING: npm ci failed — falling back to npm install; dependency drift possible
-    call npm install --silent
-    rem NOTE: same early-expansion rule as step 1, use IF ERRORLEVEL here.
-    if errorlevel 1 (
-        echo ERROR: npm install failed. Check your network and Node.js install.
-        cd /d "%~dp0"
-        pause
-        exit /b 1
-    )
+rem NOTE: same early-expansion rule as step 1, use IF ERRORLEVEL here.
+if errorlevel 1 (
+    echo ERROR: npm ci failed. The lockfile is authoritative; fix frontend/package-lock.json
+    echo        (or run npm install manually) instead of silently drifting dependencies.
+    cd /d "%~dp0"
+    pause
+    exit /b 1
 )
 call npm run build
 if %errorlevel% neq 0 (

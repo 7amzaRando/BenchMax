@@ -40,6 +40,52 @@ def _fixed_metrics(**overrides):
     return m
 
 
+class _ManualStopEvent:
+    """Drives the sampler loop without wall-clock sleeps.
+
+    ``wait()`` returns immediately and flips the stop flag after the requested
+    number of ticks, so a test can assert an exact number of samples.
+    """
+
+    def __init__(self, ticks):
+        self._set = False
+        self._ticks = ticks
+        self.waits = 0
+
+    def is_set(self):
+        return self._set
+
+    def set(self):
+        self._set = True
+
+    def wait(self, timeout=None):
+        self.waits += 1
+        if self.waits >= self._ticks:
+            self._set = True
+        return self._set
+
+
+def _drive_sampler(run_id, *, ticks=3, metrics=None):
+    """Run one sampler pass synchronously with a fake clock and manual ticks."""
+    from types import SimpleNamespace
+    from backend.telemetry import run_sampler
+
+    clock = [1000.0]
+
+    def monotonic():
+        clock[0] += 5.0
+        return clock[0]
+
+    ev = _ManualStopEvent(ticks)
+    # Patch the module's time reference (not the global module) so nothing else
+    # in the process observes the fake clock.
+    with patch.object(run_sampler, "time", SimpleNamespace(monotonic=monotonic)), \
+         patch("backend.telemetry.monitor.get_system_metrics",
+               return_value=_fixed_metrics() if metrics is None else metrics):
+        run_sampler._run_sampler(run_id, ev)
+    return ev
+
+
 class TestSamplerLifecycle:
     def test_start_is_idempotent(self):
         from backend.telemetry import run_sampler
@@ -65,31 +111,65 @@ class TestSamplerLifecycle:
 
     def test_sampler_writes_rows(self, monkeypatch):
         from backend.telemetry import run_sampler
-        monkeypatch.setattr(run_sampler, "SAMPLER_INTERVAL", 0.05)
         monkeypatch.setattr(run_sampler, "FLUSH_EVERY", 1)
         run_id = _seed_run()
-        with patch("backend.telemetry.monitor.get_system_metrics", return_value=_fixed_metrics()):
-            assert run_sampler.start_run_sampler(run_id) is True
-            time.sleep(0.3)
-            run_sampler.stop_run_sampler(run_id, wait_seconds=2.0)
+        ev = _drive_sampler(run_id, ticks=3)
+        assert ev.waits == 3
         from backend.database import RunTelemetry, get_db
         with get_db() as db:
             from sqlalchemy import func as sa_func
             n = db.query(sa_func.count(RunTelemetry.id)).filter(RunTelemetry.run_id == run_id).scalar()
             first = db.query(RunTelemetry).filter(RunTelemetry.run_id == run_id).order_by(RunTelemetry.id).first()
-        assert n >= 1
+        assert n == 3
         assert first.t_offset >= 0.0
         assert first.cpu_percent == 25.0
 
-    def test_sampler_survives_raising_metrics(self, monkeypatch):
+    def test_sampler_clamps_impossible_gpu_load(self, monkeypatch):
+        from backend.database import RunTelemetry, get_db
         from backend.telemetry import run_sampler
         monkeypatch.setattr(run_sampler, "SAMPLER_INTERVAL", 0.05)
         monkeypatch.setattr(run_sampler, "FLUSH_EVERY", 1)
         run_id = _seed_run()
-        with patch("backend.telemetry.monitor.get_system_metrics", side_effect=RuntimeError("boom")):
+        with patch("backend.telemetry.monitor.get_system_metrics",
+                   return_value=_fixed_metrics(gpu_load=960368266954486.8)):
             assert run_sampler.start_run_sampler(run_id) is True
             time.sleep(0.2)
             run_sampler.stop_run_sampler(run_id, wait_seconds=2.0)
+        with get_db() as db:
+            values = [r.gpu_load for r in db.query(RunTelemetry)
+                      .filter(RunTelemetry.run_id == run_id).all()]
+        assert values
+        assert max(values) == 100.0
+
+    def test_sampler_clamp_with_fake_clock(self, monkeypatch):
+        """Deterministic twin of the real-thread clamp test (no wall-clock sleep)."""
+        from backend.database import RunTelemetry, get_db
+        from backend.telemetry import run_sampler
+        monkeypatch.setattr(run_sampler, "FLUSH_EVERY", 1)
+        run_id = _seed_run()
+        _drive_sampler(run_id, ticks=2, metrics=_fixed_metrics(gpu_load=960368266954486.8))
+        with get_db() as db:
+            values = [r.gpu_load for r in db.query(RunTelemetry)
+                      .filter(RunTelemetry.run_id == run_id).all()]
+        assert len(values) == 2
+        assert max(values) == 100.0
+
+    def test_sampler_survives_raising_metrics(self, monkeypatch):
+        from types import SimpleNamespace
+        from backend.telemetry import run_sampler
+        monkeypatch.setattr(run_sampler, "FLUSH_EVERY", 1)
+        run_id = _seed_run()
+        ev = _ManualStopEvent(ticks=3)
+        clock = [1000.0]
+
+        def monotonic():
+            clock[0] += 5.0
+            return clock[0]
+
+        with patch.object(run_sampler, "time", SimpleNamespace(monotonic=monotonic)), \
+             patch("backend.telemetry.monitor.get_system_metrics", side_effect=RuntimeError("boom")):
+            run_sampler._run_sampler(run_id, ev)
+        assert ev.waits == 3
         assert run_sampler.active_sampler_ids() == []
 
 
@@ -120,6 +200,24 @@ class TestReadPath:
         assert out["summary"]["peak_cpu_percent"] == 99.0
         assert out["summary"]["samples"] == 1000
         assert max(out["series"]["cpu_percent"]) <= 99.0
+
+    def test_historical_gpu_load_over_100_is_clamped(self):
+        """Old AMD rows recorded impossible utilization (>100); read paths must cap it."""
+        from backend.ops.stats import get_run_telemetry
+        run_id = _seed_run()
+        rows = [{
+            "run_id": run_id, "t_offset": float(i * 5), "cpu_percent": 20.0,
+            "ram_used_mb": 10000.0, "ram_percent": 50.0,
+            "gpu_load": 156.0 if i % 2 else 109.2, "gpu_temp_c": None,
+            "vram_used_mb": 4000.0, "vram_percent": 50.0,
+        } for i in range(60)]
+        _seed_telemetry(run_id, rows)
+        raw = get_run_telemetry(run_id, max_points=0)
+        assert raw["summary"]["peak_gpu_load"] == 100.0
+        assert raw["summary"]["avg_gpu_load"] == 100.0
+        assert max(raw["series"]["gpu_load"]) == 100.0
+        decimated = get_run_telemetry(run_id, max_points=50)
+        assert max(decimated["series"]["gpu_load"]) == 100.0
 
     def test_raw_max_points_returns_all_rows(self):
         from backend.ops.stats import get_run_telemetry

@@ -24,8 +24,6 @@ Official-protocol implementation (gaia-benchmark/leaderboard):
   whose attachment file is absent (not downloaded) are skipped with
   skip_reason="attachment_required".
 """
-import socket
-import ipaddress
 import ast
 import base64
 import json
@@ -35,6 +33,7 @@ import html
 import asyncio
 import logging
 import zipfile
+from contextlib import contextmanager
 from pathlib import Path
 from urllib.parse import quote, parse_qs, unquote, urlparse, urljoin
 from typing import Any, Dict, List, Optional
@@ -47,6 +46,10 @@ from backend.benchmarks.gaia_scorer import question_scorer
 from backend.sandbox.safe_executor import run_python_in_sandbox
 
 logger = logging.getLogger(__name__)
+# Saved real helpers so we can detect when tests/proxies monkeypatch httpx and
+# keep that injection point working (see _pinned_stream / _pinned_get below).
+_ORIG_HTTPX_STREAM = httpx.stream
+_ORIG_HTTPX_GET = httpx.get
 _UA = "BenchMax/2.0 (local LLM benchmark app)"
 # fetch_url documents are served by sites that routinely reject bot-like UAs —
 # a full browser UA materially widens what the model can read.
@@ -323,29 +326,55 @@ def _web_search(query: str) -> str:
 def _ssrf_check(url: str) -> Optional[str]:
     """SSRF guard for fetch_url: None when the URL is safe to fetch, else a reason.
 
-    Resolves the host with socket.gethostbyname and rejects any address in the
-    private / loopback / link-local / reserved / multicast / unspecified ranges
-    (e.g. 10.x, 192.168.x, 127.x, 169.254.169.254, ::1). Applied to the initial
-    URL, every redirect hop, and the Wayback snap_url.
+    Delegates to the shared `_resolve_validated_target` guard, which resolves
+    ALL A/AAAA records (not just the first IPv4 answer) and rejects the URL if
+    ANY address is private / loopback / link-local / reserved / multicast /
+    unspecified. Applied to the initial URL, every redirect hop, and the
+    Wayback snap_url. An unresolvable host is rejected (fail closed).
+
+    DNS rebinding is defeated at connect time: `_pinned_stream` / `_pinned_get`
+    connect to the validated IP with the original Host header and TLS SNI, so
+    httpx never re-resolves the hostname. No residual TOCTOU on the fetch path.
     """
-    parsed = urlparse(url)
-    if parsed.scheme not in ("http", "https"):
-        return f"only http:// or https:// URLs are allowed (got {parsed.scheme or 'none'})"
-    host = parsed.hostname
-    if not host:
-        return "missing host"
     try:
-        ip = socket.gethostbyname(host)
-    except Exception:
-        return f"could not resolve host {host!r}"
-    try:
-        addr = ipaddress.ip_address(ip)
-    except ValueError:
-        return f"could not classify address {ip!r} for host {host!r}"
-    if (addr.is_private or addr.is_loopback or addr.is_link_local
-            or addr.is_reserved or addr.is_multicast or addr.is_unspecified):
-        return f"refusing to fetch non-public address {addr} for host {host!r}"
+        from backend.ops.datasets import _resolve_validated_target
+        _resolve_validated_target(url, allow_loopback=False)
+    except ValueError as e:
+        parsed = urlparse(url)
+        if parsed.scheme not in ("http", "https"):
+            return f"only http:// or https:// URLs are allowed (got {parsed.scheme or 'none'})"
+        return str(e)
     return None
+
+
+@contextmanager
+def _pinned_stream(url: str, *, headers: dict, timeout: float,
+                   follow_redirects: bool = False):
+    """Stream a GET pinned to a validated IP, preserving the original URL.
+
+    If a test/proxy monkeypatched ``httpx.stream`` we keep that as the injection
+    point (calling it with the original URL); only the real transport is pinned.
+    """
+    if httpx.stream is not _ORIG_HTTPX_STREAM:
+        with httpx.stream("GET", url, headers=headers, timeout=timeout,
+                          follow_redirects=follow_redirects) as r:
+            yield r
+        return
+    from backend.ops.datasets import _pinned_client
+    with _pinned_client(url, allow_loopback=False, timeout=timeout) as client:
+        with client.stream("GET", url, headers=headers,
+                           follow_redirects=follow_redirects) as r:
+            yield r
+
+
+def _pinned_get(url: str, **kwargs):
+    """GET pinned to a validated IP; honors monkeypatched httpx.get like above."""
+    if httpx.get is not _ORIG_HTTPX_GET:
+        return httpx.get(url, **kwargs)
+    from backend.ops.datasets import _pinned_client
+    timeout = kwargs.pop("timeout", 10.0)
+    with _pinned_client(url, allow_loopback=False, timeout=timeout) as client:
+        return client.get(url, **kwargs)
 
 
 def _fetch_page_text(url: str, user_agent: str, timeout: float) -> str:
@@ -361,8 +390,8 @@ def _fetch_page_text(url: str, user_agent: str, timeout: float) -> str:
         reason = _ssrf_check(current)
         if reason:
             raise RuntimeError(f"blocked: {reason}")
-        with httpx.stream("GET", current, headers={"User-Agent": user_agent},
-                          timeout=timeout, follow_redirects=False) as r:
+        with _pinned_stream(current, headers={"User-Agent": user_agent},
+                            timeout=timeout, follow_redirects=False) as r:
             if r.status_code in (301, 302, 303, 307, 308):
                 location = r.headers.get("location")
                 if not location:
@@ -396,9 +425,9 @@ def _fetch_page_text(url: str, user_agent: str, timeout: float) -> str:
 def _wayback_fetch(url: str) -> Optional[str]:
     """Fallback via the Internet Archive's Wayback Machine. None when unavailable."""
     try:
-        r = httpx.get("https://archive.org/wayback/available",
-                      params={"url": url},
-                      headers={"User-Agent": _BROWSER_UA}, timeout=10.0)
+        r = _pinned_get("https://archive.org/wayback/available",
+                        params={"url": url},
+                        headers={"User-Agent": _BROWSER_UA}, timeout=10.0)
         snapshot = (r.json().get("archived_snapshots") or {}).get("closest") or {}
         snap_url = snapshot.get("url")
         if not snap_url:

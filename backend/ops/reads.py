@@ -7,15 +7,15 @@ import pandas as pd
 from sqlalchemy import func as sa_func
 from sqlalchemy.orm import joinedload, load_only as sa_load_only
 
+from backend.config import AGGREGATE_TASK_IDS
 from backend.database import Run, Result, get_db
 
-import backend.ops.state as _state  # noqa: E402
 from backend.ops.state import (  # noqa: E402
     _halt_events,
     _halt_events_lock,
     _active_threads,
     _active_threads_lock,
-    _batch_lock,
+    clear_active_batch,
 )
 
 from backend.ops.stats import (
@@ -74,10 +74,14 @@ def load_history(offset: int = 0, limit: int = 0) -> tuple[pd.DataFrame, int]:
         # flipped to PAUSED at startup by the main.py sweep.
         base = db.query(Run).order_by(Run.id.desc())
         total = db.query(sa_func.count(Run.id)).scalar()
+        # ``limit=0`` means unlimited (the historical default). An offset is
+        # still honored on its own so callers can page without a page size.
+        query = base
+        if offset > 0:
+            query = query.offset(offset)
         if limit > 0:
-            runs = base.offset(offset).limit(limit).all()
-        else:
-            runs = base.all()
+            query = query.limit(limit)
+        runs = query.all()
         run_ids = [r.id for r in runs]
         batch_stats = _compute_batch_stats_sql(db, run_ids) if run_ids else {}
         # Precompute per-needle stats for NIAHS (5 needles × 3 samples = 15 expanded points)
@@ -210,8 +214,19 @@ def load_history(offset: int = 0, limit: int = 0) -> tuple[pd.DataFrame, int]:
         return pd.DataFrame(rows) if rows else pd.DataFrame(), total
 
 
-def load_run_details(run_id_str: str) -> tuple[str, pd.DataFrame, list, pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame]:
-    """Loads Run + all Results via joinedload, computes summary metrics (avg_tps, ttft, accuracy, token breakdown) and chart data (per-category, token, histograms). Accuracy = correct/total with 0-division guard."""
+def load_run_details(
+    run_id_str: str, offset: int = 0, limit: int = 0,
+) -> tuple[str, pd.DataFrame, list, pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+    """Loads Run + all Results via joinedload, computes summary metrics (avg_tps, ttft, accuracy, token breakdown) and chart data (per-category, token, histograms). Accuracy = correct/total with 0-division guard.
+
+    ``offset``/``limit`` page the per-sample table only — the summary,
+    failure list and every chart are still computed from the full result set
+    (otherwise a single page would distort accuracy and histograms).
+    ``limit=0`` returns all remaining samples, preserving the old behavior.
+    The unpaginated sample count is exposed via ``samples_df.attrs`` so the
+    API can report ``samples_total`` without changing this function's
+    seven-value return contract.
+    """
     with get_db() as db:
         try:
             run_id = int(run_id_str)
@@ -243,7 +258,6 @@ def load_run_details(run_id_str: str) -> tuple[str, pd.DataFrame, list, pd.DataF
             resp_tk = stats["resp_tk"]
 
             params_dict = run.get_parameters()
-            _quick_test = params_dict.get("quick_test", False)
             ctx_len_val = params_dict.get("context_length")
             if ctx_len_val is None and run.benchmark_name == "NIAHS":
                 # legacy fallback
@@ -311,11 +325,10 @@ def load_run_details(run_id_str: str) -> tuple[str, pd.DataFrame, list, pd.DataF
                     )
             except Exception:
                 logger.debug("Category backfill failed for run %s", run.id, exc_info=True)
-            from backend.ops.lifecycle import RETRY_AGGREGATE_TASK_IDS
             for v in views:
                 # Aggregate BMS rollup rows are not graded samples — hide them
                 # from the table (they stay out of stats for the same reason).
-                if v["task_id"] in RETRY_AGGREGATE_TASK_IDS:
+                if v["task_id"] in AGGREGATE_TASK_IDS:
                     continue
                 row = {
                     "ID": v["id"],
@@ -337,10 +350,13 @@ def load_run_details(run_id_str: str) -> tuple[str, pd.DataFrame, list, pd.DataF
                 if "category" not in row and v["task_id"] in cat_backfill:
                     row["category"] = cat_backfill[v["task_id"]]
                 rows.append(row)
-                if not v["correct"] and v["task_id"] not in RETRY_AGGREGATE_TASK_IDS:
+                if not v["correct"] and v["task_id"] not in AGGREGATE_TASK_IDS:
                     failed_tasks.append(v["task_id"])
 
-            samples_df = pd.DataFrame(rows) if rows else pd.DataFrame()
+            total_samples = len(rows)
+            paged_rows = rows[offset:] if limit <= 0 else rows[offset:offset + limit]
+            samples_df = pd.DataFrame(paged_rows) if paged_rows else pd.DataFrame()
+            samples_df.attrs["total_samples"] = total_samples
             token_df = _build_aggregated_token_chart(views)
             ttft_hist = _build_ttft_histogram(views, stats=stats)
             tps_hist = _build_tps_histogram(views, stats=stats)
@@ -596,9 +612,7 @@ def clear_all_history(confirm_text: str) -> tuple[pd.DataFrame, pd.DataFrame, st
                 _halt_events.clear()
             with _active_threads_lock:
                 _active_threads.clear()
-            with _batch_lock:
-                _state._active_batch_id = None
-                _state._batch_start_time = None
+            clear_active_batch()
             h = pd.DataFrame()
             lb = pd.DataFrame()
             return h, lb, "All history cleared."

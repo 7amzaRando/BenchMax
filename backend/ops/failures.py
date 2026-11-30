@@ -13,6 +13,8 @@ The bucket names are stable API values: they are what
 
 import json
 
+from backend.config import AGGREGATE_TASK_IDS  # noqa: F401  (re-export: one literal set in config.py)
+
 # Stable, ordered bucket list (also the documented set of valid `failure_types`).
 FAILURE_TYPES = (
     "repetition",
@@ -23,6 +25,42 @@ FAILURE_TYPES = (
     "wrong_answer",
     "other",
 )
+
+# Public category values written to ``results.error_category``. The observability
+# surface predates the canonical taxonomy and has one extra bucket (``transport``)
+# while the canonical classifier has one extra (``skipped``). This is the
+# explicit, one-way mapping between them — surfaces must agree through it, not
+# by re-implementing the matching rules a second time.
+ERROR_CATEGORIES = frozenset({
+    "repetition", "skipped", "no_answer", "extraction",
+    "execution", "wrong_answer", "transport", "other",
+})
+
+# Canonical failure bucket -> stable public ``error_category`` value.
+# ``skipped`` maps to ``execution`` for legacy compatibility: older runs and
+# exports already use that value for Docker-unavailable samples, so changing it
+# would silently break filters. The canonical classifier keeps its own
+# ``skipped`` bucket for retry selection (see FAILURE_TYPES).
+ERROR_CATEGORY_BY_FAILURE = {
+    "repetition": "repetition",
+    "skipped": "execution",
+    "no_answer": "no_answer",
+    "extraction": "extraction",
+    "execution": "execution",
+    "wrong_answer": "wrong_answer",
+    "other": "other",
+}
+
+# Module-level invariant: every canonical bucket has exactly one stable public
+# value, and every mapped value is a declared public category. Importing this
+# module therefore fails loudly if a future taxonomy edit forgets a mapping.
+assert set(ERROR_CATEGORY_BY_FAILURE) == set(FAILURE_TYPES)
+assert set(ERROR_CATEGORY_BY_FAILURE.values()) <= ERROR_CATEGORIES
+
+
+def error_category_for_failure(bucket: str) -> str:
+    """Canonical failure bucket -> stable ``results.error_category`` value."""
+    return ERROR_CATEGORY_BY_FAILURE.get(bucket, "other")
 
 # Matching strings below are lowercased, substring matches on error_message.
 _REPETITION_MARKERS = ("repetition detected",)

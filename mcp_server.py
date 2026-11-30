@@ -214,10 +214,7 @@ def list_webhooks() -> dict:
 @mcp.tool()
 def delete_webhook(hook_id: str) -> dict:
     """Remove a run-completion webhook by id."""
-    with httpx.Client(base_url=BASE, timeout=30.0, headers=_headers()) as c:
-        r = c.delete(f"/api/webhooks/{hook_id}")
-        r.raise_for_status()
-        return r.json()
+    return _api("DELETE", f"/api/webhooks/{hook_id}")
 
 
 if __name__ == "__main__":

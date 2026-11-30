@@ -24,12 +24,12 @@ def _seed_run(status="PAUSED", benchmark="MMLU-Pro", model="m", total=5, index=0
         return run.id
 
 
-def _seed_results(run_id, thinking_tokens, correct=True, skipped=False):
+def _seed_results(run_id, thinking_tokens, correct=True, skipped=False, prefix="t"):
     from backend.database import Result, get_db
     with get_db() as db:
         for i, tk in enumerate(thinking_tokens):
             sd = json.dumps({"skipped": True, "skip_reason": "docker_unavailable"}) if skipped else "{}"
-            db.add(Result(run_id=run_id, task_id=f"t/{i}", prompt="p",
+            db.add(Result(run_id=run_id, task_id=f"{prefix}/{i}", prompt="p",
                           correct=correct, thinking_tokens=tk, response_tokens=0,
                           tps=10.0, ttft=0.5, scoring_details=sd))
         db.commit()
@@ -337,7 +337,7 @@ class TestMedianTokens:
         _seed_results(rid, [2, 4, 6, 100])
         # A skipped row with enormous tokens must not move the median — the
         # same rule the average follows.
-        _seed_results(rid, [10_000], skipped=True)
+        _seed_results(rid, [10_000], skipped=True, prefix="skip")
         with get_db() as db:
             stats = _compute_batch_stats_sql(db, [rid])[rid]
         assert stats["avg_tokens"] == 28.0

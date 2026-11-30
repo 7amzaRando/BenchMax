@@ -12,31 +12,23 @@ arc, toolcall, long_context_memory).
 import asyncio
 from unittest.mock import AsyncMock, MagicMock
 
+import pytest
+
+from tests.conftest import GEN_SHAPES, make_gen
+
 
 def _run_async(coro):
     return asyncio.run(coro)
 
 
-def _mock_gen(response="x"):
-    return {
-        "model_name": "test-model",
-        "raw_response": response,
-        "thinking_content": "",
-        "answer_content": response,
-        "elapsed_time": 1.5,
-        "ttft": 0.3,
-        "tps": 50.0,
-        "prompt_tokens": 100,
-        "response_tokens": 20,
-        "thinking_tokens": 0,
-        "answer_tokens": 20,
-        "stream_timed_out": False,
-    }
+def _mock_gen(response="x", shape="think"):
+    """Production-shaped generation by default; 'plain' keeps the legacy variant."""
+    return make_gen(response, shape=shape)
 
 
-def _bench(cls, response):
+def _bench(cls, response, shape="think"):
     client = MagicMock()
-    client.generate_completion = AsyncMock(return_value=_mock_gen(response))
+    client.generate_completion = AsyncMock(return_value=_mock_gen(response, shape=shape))
     return cls(MagicMock(), client, quick_test=True)
 
 
@@ -53,9 +45,10 @@ class TestPersonal:
         base.update(kw)
         return base
 
-    def test_correct(self):
+    @pytest.mark.parametrize("shape", GEN_SHAPES)
+    def test_correct(self, shape):
         from backend.benchmarks.personal import BenchMaxPersonalBenchmark
-        bench = _bench(BenchMaxPersonalBenchmark, "B")
+        bench = _bench(BenchMaxPersonalBenchmark, "B", shape=shape)
         res = _run_async(bench.evaluate_sample(self._sample(), _PARAMS, "t"))
         assert res["correct"] is True
 
@@ -172,9 +165,10 @@ class TestHellaSWAG:
         return {"task_id": "h/0", "question": "q?",
                 "options": ["a", "b", "c", "d"], "answer": "B"}
 
-    def test_correct(self):
+    @pytest.mark.parametrize("shape", GEN_SHAPES)
+    def test_correct(self, shape):
         from backend.benchmarks.hellaswag import HellaSWAGBenchmark
-        res = _run_async(_bench(HellaSWAGBenchmark, "B").evaluate_sample(
+        res = _run_async(_bench(HellaSWAGBenchmark, "B", shape=shape).evaluate_sample(
             self._sample(), _PARAMS, "t"))
         assert res["correct"] is True
 

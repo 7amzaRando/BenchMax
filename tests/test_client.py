@@ -234,22 +234,17 @@ class TestRepetitionCadence:
 
 class TestReasoningBDisabled:
     def _load_b_row(self):
-        import sqlite3
+        """Committed fixture replacing the gitignored DB row 37361 dependency.
+
+        Step-by-step enumeration text whose adjacent 200-char blocks are
+        >=95% similar (Strategy B) but whose state advances, so A/C/D/P stay
+        silent. Small and offline: works in a fresh checkout.
+        """
+        import json
         from pathlib import Path
-        db = Path(__file__).resolve().parents[1] / "records" / "benchmax.db"
-        if not db.exists():
-            pytest.skip("records/benchmax.db not present")
-        con = sqlite3.connect(f"file:{db.as_posix()}?mode=ro", uri=True)
-        got = con.execute(
-            "select raw_response from results where id = 37361"
-        ).fetchone()
-        con.close()
-        if not got:
-            pytest.skip("B fixture row 37361 not present")
-        from backend.lm_studio.client import LMStudioClient
-        c = LMStudioClient(base_url="http://127.0.0.1:1234/v1")
-        thinking, _ = c._parse_reasoning_and_answer(got[0])
-        return thinking or got[0]
+        fixture = Path(__file__).parent / "fixtures" / "reasoning_b_enumeration.json"
+        data = json.loads(fixture.read_text(encoding="utf-8"))
+        return data["reasoning_enumeration"]
 
     def test_enumeration_not_flagged(self):
         """Step-by-step enumeration must not be read as a loop in reasoning."""

@@ -9,6 +9,7 @@ from typing import Dict, Any, List
 from backend.benchmarks.base import BaseBenchmark, resolve_data_file
 from backend.benchmarks.scoring import answer_text, NO_ANSWER_ERROR
 from backend.sandbox.safe_executor import check_correctness_aider
+from backend.sandbox.docker_executor import aider_sample_needs_network
 
 logger = logging.getLogger(__name__)
 
@@ -188,6 +189,29 @@ class AiderPolyglotBenchmark(BaseBenchmark):
                               model_name: str) -> Dict[str, Any]:
         prompt = self._build_prompt(sample)
 
+        # Security policy: ALL grading runs with --network none. Three Rust
+        # samples ship manifests with external crates.io dependencies; we skip
+        # them cleanly (before spending model tokens) instead of granting the
+        # container egress to the host/LAN. Skipped samples are excluded from
+        # accuracy/token averages by the stats layer.
+        if aider_sample_needs_network(sample):
+            logger.warning(
+                "Aider %s: skipping sample — requires network_dependency "
+                "(external crates) but grading is fully offline",
+                sample.get("source_path", sample.get("task_id", "?")),
+            )
+            return {
+                "prompt": prompt, "raw_response": "", "extracted_code": "",
+                "correct": False,
+                "error_message": "Skipped: network_dependency (external crates require network; grading is offline)",
+                "elapsed_time": 0.0, "tps": 0.0, "ttft": 0.0,
+                "thinking_tokens": 0, "response_tokens": 0, "prompt_tokens": 0,
+                "scoring_details": {
+                    "category": sample.get("language", "unknown"), "attempts": 0,
+                    "skipped": True, "skip_reason": "network_dependency",
+                },
+            }
+
         gen = await self.client.generate_completion(
             prompt=prompt,
             system_prompt=params.get("system_prompt"),
@@ -283,7 +307,7 @@ class AiderPolyglotBenchmark(BaseBenchmark):
             raw_response = gen2["raw_response"]
 
         # Same answer-only extraction as attempt 1 (never the reasoning stream).
-        answer2, _no_answer2 = answer_text(gen2)
+        answer2, _ = answer_text(gen2)
         edited_code2 = self._extract_edited_code(answer2)
         if not edited_code2 or len(edited_code2) <= 10:
             edited_code2 = edited_code

@@ -20,6 +20,7 @@ Build: docker build -t benchmax-sandbox -f backend/docker/Dockerfile .
 import json
 import logging
 import os
+import stat
 import subprocess
 import threading
 import time
@@ -31,6 +32,49 @@ logger = logging.getLogger(__name__)
 IMAGE_NAME = "benchmax-sandbox"
 DOCKERFILE_DIR = str(Path(__file__).parents[2] / "backend" / "docker")
 CONTAINER_RUNNER = "/opt/benchmax/container_runner.py"
+
+# Container-shared tmpdirs are writable by the sandboxed process. A malicious
+# model can try to replace the result file with a symlink to a host file, a
+# FIFO (hang the host reader), or a huge/NaN payload. Cap and validate it.
+_MAX_RESULT_BYTES = 2 * 1024 * 1024
+
+
+def read_container_result(path: str) -> Any:
+    """Read a container-written result JSON safely; raise ValueError on abuse.
+
+    Rejects anything that is not a regular file (symlinks, FIFOs, devices) both
+    before and after opening, follows at most a hard-capped read, and reports
+    malformed JSON as a clear error instead of hanging or crashing the host.
+    """
+    try:
+        st = os.lstat(path)
+    except OSError as e:
+        raise ValueError(f"Container result file is unavailable: {e}") from e
+    if not stat.S_ISREG(st.st_mode):
+        raise ValueError(
+            "Container result file is not a regular file (symlink/FIFO/device "
+            "rejected) — treating the sample as failed"
+        )
+    if st.st_size > _MAX_RESULT_BYTES:
+        raise ValueError(f"Container result file is too large ({st.st_size} bytes)")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(path, flags)
+    try:
+        opened = os.fstat(fd)
+        if not stat.S_ISREG(opened.st_mode):
+            raise ValueError("Container result changed to a non-regular file during read")
+        with os.fdopen(fd, "r", encoding="utf-8") as f:
+            fd = -1  # fdopen now owns it
+            raw = f.read(_MAX_RESULT_BYTES + 1)
+    finally:
+        if fd != -1:
+            os.close(fd)
+    if len(raw) > _MAX_RESULT_BYTES:
+        raise ValueError("Container result exceeded the size cap while reading")
+    try:
+        return json.loads(raw)
+    except (ValueError, TypeError) as e:
+        raise ValueError(f"Container result is not valid JSON: {e}") from e
 
 
 def _docker_available() -> bool:
@@ -292,8 +336,12 @@ def run_in_container(
         elapsed = time.monotonic() - t0
 
         if os.path.exists(output_path):
-            with open(output_path, "r") as f:
-                result_list = json.load(f)
+            try:
+                result_list = read_container_result(output_path)
+            except ValueError as e:
+                return _with_meta([f"failed: invalid container result: {e}"],
+                                  elapsed=elapsed, stderr=result.stderr or "",
+                                  exit_code=result.returncode)
             first = result_list[0] if isinstance(result_list, list) and result_list else None
             logger.debug("Docker finished: elapsed=%.2fs status=%s", elapsed,
                          first if isinstance(first, str) else "complex")
@@ -358,12 +406,13 @@ def _cargo_toml_has_external_crates(cargo_toml: str) -> bool:
 
 
 def aider_sample_needs_network(sample: Dict[str, Any]) -> bool:
-    """True when the sample's bundled manifests require the network at grade time.
+    """True when the sample's bundled manifests require crates.io at grade time.
 
     Only Rust samples with external crates (gigasecond→time, grep→anyhow,
-    simple-cipher→rand) need crates.io; every Go module in the dataset is
-    stdlib-only and JS/Java deps are preinstalled in the sandbox image. All
-    other samples grade fully offline — no egress, no proxy, no exceptions.
+    simple-cipher→rand) are affected; every Go module is stdlib-only and
+    JS/Java deps are preinstalled in the sandbox image. This predicate is now
+    used to SKIP those samples, never to grant the container network access:
+    all grading runs with --network none.
     """
     extra_files = sample.get("extra_files") if isinstance(sample, dict) else None
     if not isinstance(extra_files, dict):
@@ -384,10 +433,14 @@ def run_aider_in_container(
 ) -> Dict[str, Any]:
     """Run Aider Polyglot test inside a Docker container.
 
-    Grading runs with NO network unless the sample's own bundled manifest requires
-    crates.io at test time (3 of 225 Rust samples — see `aider_sample_needs_network`).
-    Network-enabled samples additionally pin host.docker.internal to loopback so
-    model-graded code cannot reach the host's LM Studio or other services through it.
+    Grading ALWAYS runs with `--network none`. Previously 3 Rust samples whose
+    Cargo.toml pulls crates from crates.io were given bridge networking (with
+    host.docker.internal pinned to loopback); that still let untrusted,
+    model-authored code reach the host/LAN through the bridge and any proxy
+    routes. Those samples are now skipped upstream by the benchmark with a
+    `network_dependency` reason instead of being granted egress. See
+    `aider_sample_needs_network()` — it now identifies samples to skip, not
+    samples to exempt from the sandbox boundary.
     """
     config = {
         "func": "aider",
@@ -406,17 +459,10 @@ def run_aider_in_container(
         json.dump(config, f)
 
     name = _container_name_for_tmpdir(tmpdir)
-    # Offline by default: only the 3 Rust samples that must fetch crates from
-    # crates.io get bridge networking (with host.docker.internal pinned to
-    # loopback); everything else runs with --network none like every other
-    # sandboxed benchmark.
-    needs_network = aider_sample_needs_network(sample)
+    # No egress, no exceptions: every graded sample uses --network none, even
+    # the 3 with external crate manifests (the benchmark skips those cleanly).
     cmd = _build_docker_cmd(
-        tmpdir,
-        block_network=not needs_network,
-        memory="1g" if needs_network else "512m",
-        container_name=name,
-        extra_hosts=["host.docker.internal:127.0.0.1"] if needs_network else None,
+        tmpdir, block_network=True, memory="512m", container_name=name,
     )
 
     t0 = time.monotonic()
@@ -439,8 +485,13 @@ def run_aider_in_container(
         elapsed = time.monotonic() - t0
 
         if os.path.exists(output_path):
-            with open(output_path, "r") as f:
-                result_data = json.load(f)
+            try:
+                result_data = read_container_result(output_path)
+            except ValueError as e:
+                return _with_meta({"success": False, "stdout": "", "stderr": "",
+                                   "error": f"Invalid container result: {e}"},
+                                  elapsed=elapsed, stderr=result.stderr or "",
+                                  exit_code=result.returncode)
             logger.debug("Aider Docker finished: elapsed=%.2fs", elapsed)
             # Container may return a dict or a single-element list (backward compat)
             if isinstance(result_data, dict):

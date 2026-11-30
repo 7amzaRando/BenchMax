@@ -45,6 +45,9 @@ from backend.operations import (  # noqa: E402
     register_webhook, list_webhooks, delete_webhook,
 )
 from backend.config import BENCHMARKS  # noqa: E402
+from backend.ops.datasets import mask_secret  # noqa: E402
+from backend.ops.webhooks import mask_webhook_url  # noqa: E402
+from backend.ops.errors import normalize_run_control_result  # noqa: E402
 logger = logging.getLogger(__name__)
 
 
@@ -177,6 +180,33 @@ def _map_service_error(exc: Exception):
     return None
 
 
+def _provider_url_or_400(explicit: str = "") -> str:
+    """Resolve + SSRF-check a caller-supplied provider URL for an endpoint.
+
+    ``resolve_api_url`` raises ValueError only from URL normalization/SSRF
+    validation. Map just that class to 400 here; unrelated ValueErrors raised
+    by service code still take the generic 500 path in ``handle_api_errors``.
+    """
+    try:
+        return resolve_api_url(explicit)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+def _page_params_or_400(offset: int, limit: int, max_limit: int = 0) -> tuple[int, int]:
+    """Validate list/detail pagination and map bad input to HTTP 400.
+
+    FastAPI's ``Query(ge=0)`` would answer 422; the API contract for these
+    endpoints is 400. ``limit=0`` means unlimited, so only a positive limit
+    is subject to the per-page cap.
+    """
+    if offset < 0 or limit < 0:
+        raise HTTPException(status_code=400, detail="offset and limit must be non-negative")
+    if max_limit and limit > max_limit:
+        raise HTTPException(status_code=400, detail=f"limit must be <= {max_limit}")
+    return offset, limit
+
+
 def handle_api_errors(_func=None, *, operation=None):
     """Decorator replacing per-endpoint try/except _handle_api_error blocks.
 
@@ -216,25 +246,6 @@ def handle_api_errors(_func=None, *, operation=None):
     return decorator
 
 
-def _run_control_error(status: str, run_id: int):
-    """Map legacy string-returning control-plane results to HTTP codes.
-
-    ``pause_run``/``halt_run``/``resume_run`` return status strings for
-    back-compat (tests + CLI pin them). "Run not found." → 404,
-    "Cannot …" refusals → 409 Conflict, success strings ("Run N …") pass
-    through, and anything else is an unexpected service failure → 500.
-    """
-    if status == "Run not found.":
-        raise HTTPException(status_code=404, detail=f"Run {run_id} not found")
-    if status.startswith("Cannot ") or "could not resume" in status:
-        raise HTTPException(status_code=409, detail=status)
-    if status.startswith("Run "):
-        return status
-    # Unrecognized text means the service hit an unexpected error — surface it
-    # as a failure instead of a silent HTTP 200.
-    raise HTTPException(status_code=500, detail=status)
-
-
 def _queue_control_error(status: str):
     """Map no-op model-queue commands to 409 instead of a cheerful HTTP 200."""
     if status.startswith("No active model queue") or status.startswith("Model queue is already halting"):
@@ -259,7 +270,9 @@ def _export_file_or_404(file_path, status: str, export_format: str, markdown: bo
 @handle_api_errors
 async def api_connect(req: ConnectRequest):
     """Connect to an LM Studio instance and list available models."""
-    status_str, models_df, model_choices, metadata = await connect_lm_studio(req.api_url, req.api_key)
+    status_str, models_df, model_choices, metadata = await connect_lm_studio(
+        _provider_url_or_400(req.api_url), req.api_key
+    )
     models = _df_to_dict(models_df)
     choices = model_choices if isinstance(model_choices, list) else []
     selected = choices[0] if choices else None
@@ -302,14 +315,14 @@ async def api_set_provider(body: ProviderBody):
 async def api_provider_health(api_url: str = ""):
     """Is the LLM backend serving? Times GET <url>/models (explicit URL or
     saved default) and counts loaded models. Never 500s."""
-    return await check_provider_health(api_url)
+    return await check_provider_health(_provider_url_or_400(api_url))
 
 
 @router.get("/models")
 @handle_api_errors
 async def api_list_models(api_url: str = ""):
     """Model IDs currently loaded at the provider (explicit URL or default)."""
-    return await list_provider_models(api_url)
+    return await list_provider_models(_provider_url_or_400(api_url))
 
 
 @router.get("/datasets")
@@ -337,9 +350,9 @@ async def api_install_all(req: InstallRequest = Body(default=InstallRequest())):
 @handle_api_errors
 def api_get_hf_token():
     """Return the stored HuggingFace API token (masked for UI display)."""
-    token = _load_hf_token()
-    masked = token[:2] + "****" if len(token) > 2 else "****" if token else ""
-    return {"token": masked}
+    masked = mask_secret(_load_hf_token())
+    # Keep the historical shape: empty string when no token is stored.
+    return {"token": masked["token"] if masked["set"] else ""}
 
 
 @router.post("/hf-token")
@@ -364,7 +377,7 @@ def api_trigger_run(req: RunRequest):
         HTTPException: 500 if the run cannot be started.
     """
     run_id, msg = trigger_run(
-        req.model, req.benchmark, resolve_api_url(req.api_url), req.api_key,
+        req.model, req.benchmark, _provider_url_or_400(req.api_url), req.api_key,
         req.temperature, req.max_tokens, req.system_prompt, req.quick_test,
         req.disable_repetition_detection, req.context_length,
         req.stream_timeout, req.stream_retries,
@@ -381,7 +394,7 @@ def api_trigger_run(req: RunRequest):
 def api_start_batch(req: BatchRequest):
     """Start a batch of benchmarks (multiple benchmarks, single model)."""
     first_run_id, batch_id, msg, summary_df, batch_id_display = start_batch(
-        req.model, req.benchmarks, resolve_api_url(req.api_url), req.api_key,
+        req.model, req.benchmarks, _provider_url_or_400(req.api_url), req.api_key,
         req.temperature, req.max_tokens, req.system_prompt, req.quick_test,
         req.disable_repetition_detection, req.context_length,
         req.stream_timeout, req.stream_retries,
@@ -404,7 +417,7 @@ def api_start_model_queue(req: ModelQueueRequest):
     """Start a model queue run (multiple models, multiple benchmarks, sequential)."""
     model_benchmarks = [(m, req.benchmarks) for m in req.models]
     queue_id, msg = start_model_queue(
-        model_benchmarks, resolve_api_url(req.api_url), req.api_key,
+        model_benchmarks, _provider_url_or_400(req.api_url), req.api_key,
         req.temperature, req.max_tokens, req.system_prompt, req.quick_test,
         req.disable_repetition_detection, req.context_length,
         req.stream_timeout, req.stream_retries,
@@ -459,24 +472,22 @@ def api_skip_model_queue():
 @handle_api_errors
 def api_pause_run(run_id: int):
     """Pause an active benchmark run. Can be resumed later."""
-    status = pause_run(run_id)
-    return {"status": _run_control_error(status, run_id)}
+    return {"status": normalize_run_control_result(pause_run(run_id), run_id)}
 
 
 @router.post("/run/{run_id}/resume")
 @handle_api_errors
 def api_resume_run(run_id: int, req: ResumeRequest):
     """Resume a paused/halted/failed (or shutdown-interrupted) benchmark run from its saved position. Uses the run's stored settings when present."""
-    status = resume_run(run_id, resolve_api_url(req.api_url), req.api_key, req.temperature, req.max_tokens, req.system_prompt, req.quick_test, req.disable_repetition_detection, req.context_length, req.stream_timeout, req.stream_retries)
-    return {"status": _run_control_error(status, run_id)}
+    status = resume_run(run_id, _provider_url_or_400(req.api_url), req.api_key, req.temperature, req.max_tokens, req.system_prompt, req.quick_test, req.disable_repetition_detection, req.context_length, req.stream_timeout, req.stream_retries)
+    return {"status": normalize_run_control_result(status, run_id)}
 
 
 @router.post("/run/{run_id}/halt")
 @handle_api_errors
 def api_halt_run(run_id: int):
     """Halt (terminate) a benchmark run. Cannot be resumed."""
-    status = halt_run(run_id)
-    return {"status": _run_control_error(status, run_id)}
+    return {"status": normalize_run_control_result(halt_run(run_id), run_id)}
 
 
 @router.get("/resume-queue")
@@ -524,8 +535,10 @@ def api_retry_failed_samples(run_id: int, req: Optional[RetryFailedRequest] = No
     run / no failures / unknown failure type / runtime-generated benchmark).
     """
     req = req or RetryFailedRequest()
+    # A caller-supplied URL must pass the same SSRF gate as run/start before
+    # an api_key is attached to it (lifecycle re-validates as defense in depth).
     return retry_failed_samples(
-        run_id, api_url=req.api_url, api_key=req.api_key,
+        run_id, api_url=_provider_url_or_400(req.api_url), api_key=req.api_key,
         only_skipped=req.only_skipped, failure_types=req.failure_types,
     )
 
@@ -547,8 +560,9 @@ def api_run_status(run_id: int):
 
 @router.get("/runs")
 @handle_api_errors
-def api_load_history(offset: int = Query(0, ge=0), limit: int = Query(0, ge=0, le=500)):
+def api_load_history(offset: int = Query(0), limit: int = Query(0)):
     """Load the run history (paginated; ``limit=0`` returns all, capped at 500 per page)."""
+    offset, limit = _page_params_or_400(offset, limit, max_limit=500)
     df, total = load_history(offset=offset, limit=limit)
     return {"runs": _df_to_dict(df), "total": total, "offset": offset, "limit": limit}
 
@@ -557,22 +571,32 @@ def api_load_history(offset: int = Query(0, ge=0), limit: int = Query(0, ge=0, l
 @handle_api_errors
 def api_load_run_details(
     run_id: int,
-    sample_offset: int = Query(0, ge=0),
-    sample_limit: int = Query(0, ge=0, le=2000),
+    offset: int = Query(0),
+    limit: int = Query(0),
+    sample_offset: Optional[int] = Query(None),
+    sample_limit: Optional[int] = Query(None),
 ):
     """Load detailed results, token charts, and histograms for a single run.
 
-    ``sample_offset``/``sample_limit`` paginate the per-sample table only
-    (``sample_limit=0`` returns all samples — the previous default, kept for
-    back-compat with the History tab and CLI).
+    ``offset``/``limit`` paginate the per-sample table only (``limit=0``
+    returns all samples — the previous default). The historical
+    ``sample_offset``/``sample_limit`` spellings are kept as aliases so the
+    existing History tab and CLI keep working; when both are given, the
+    legacy names win. Summary, failure list and charts still cover every
+    sample in the run.
     """
-    summary, samples_df, failed_choices, token_df, ttft_hist, tps_hist, cat_chart = load_run_details(str(run_id))
+    if sample_offset is not None:
+        offset = sample_offset
+    if sample_limit is not None:
+        limit = sample_limit
+    offset, limit = _page_params_or_400(offset, limit, max_limit=2000)
+    summary, samples_df, failed_choices, token_df, ttft_hist, tps_hist, cat_chart = load_run_details(
+        str(run_id), offset=offset, limit=limit
+    )
     meta = get_run_meta(run_id)
     retry = get_retry_summary(run_id)
     samples = _df_to_dict(samples_df)
-    total_samples = len(samples)
-    if sample_limit > 0:
-        samples = samples[sample_offset:sample_offset + sample_limit]
+    total_samples = samples_df.attrs.get("total_samples", len(samples))
     return {
         "summary": summary,
         "benchmark_name": meta["benchmark_name"],
@@ -586,8 +610,8 @@ def api_load_run_details(
         "run_meta": meta.get("run_meta", {}),
         "samples": samples,
         "samples_total": total_samples,
-        "sample_offset": sample_offset,
-        "sample_limit": sample_limit,
+        "sample_offset": offset,
+        "sample_limit": limit,
         "failed_tasks": failed_choices if isinstance(failed_choices, list) else [],
         "selected_failed": failed_choices[0] if (isinstance(failed_choices, list) and failed_choices) else None,
         "token_chart": _df_to_dict(token_df),
@@ -802,9 +826,9 @@ def api_clear_leaderboard(req: ConfirmClear):
 @handle_api_errors
 def api_lb_settings():
     """Get the stored online leaderboard sync API key (masked for UI display)."""
-    key = load_lb_settings()
-    masked = key[:2] + "****" if len(key) > 2 else "****" if key else ""
-    return {"api_key": masked}
+    masked = mask_secret(load_lb_settings())
+    # Keep the historical shape: empty string when no key is stored.
+    return {"api_key": masked["token"] if masked["set"] else ""}
 
 
 @router.post("/leaderboard/settings")
@@ -857,7 +881,9 @@ async def api_poll_stream(active_run_id: int = Query(default=0)):
             try:
                 result = await asyncio.to_thread(poll, active_run_id or None)
                 payload = build_poll_payload(result)
-                data = orjson.dumps(payload).decode()
+                # Match GET /api/poll: NaN/Inf from external telemetry must
+                # become 0.0 before serialization (orjson emits null otherwise).
+                data = orjson.dumps(sanitize_for_json(payload)).decode()
                 yield f"data: {data}\n\n"
             except asyncio.CancelledError:
                 break
@@ -1067,8 +1093,13 @@ def api_register_webhook(body: WebhookBody):
 @router.get("/webhooks")
 @handle_api_errors
 def api_list_webhooks():
-    """List registered completion webhooks."""
-    return {"webhooks": list_webhooks()}
+    """List registered completion webhooks (URLs display-masked)."""
+    # list_webhooks() already masks; re-apply at the response boundary so a
+    # future change in the storage layer cannot accidentally leak a secret.
+    return {"webhooks": [
+        {**hook, "url": mask_webhook_url(hook.get("url", ""))}
+        for hook in list_webhooks()
+    ]}
 
 
 @router.delete("/webhooks/{hook_id}")

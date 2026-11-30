@@ -1,15 +1,21 @@
 """Dataset scan/install, provider connect, secrets, Docker status."""
 
+import base64
+import ctypes
+import getpass
 import json
 import logging
 import os
+import socket
 import subprocess
 import sys
 import time
 import secrets
 import asyncio
+import ipaddress
 from pathlib import Path
 from typing import List
+from urllib.parse import urlparse, urlsplit, urlunsplit
 
 import pandas as pd
 import httpx
@@ -23,7 +29,6 @@ from backend.ops.state import (  # noqa: E402
     _docker_daemon_running,
     _LB_API_URL,
 )
-from backend.ops.bench import _make_client
 from backend.ops.stats import _compute_result_stats
 
 
@@ -47,6 +52,233 @@ _DATASET_SCAN_CACHE_TTL = 30.0  # seconds
 
 HF_TOKEN_FILE = ROOT / "records" / ".hf_token"
 LB_SETTINGS_FILE = ROOT / "records" / ".lb_settings"
+
+
+# ── Windows DPAPI at-rest protection (stdlib + ctypes only) ──────────────────
+# chmod(0o600) is largely ineffective on NTFS, so on Windows we wrap app-owned
+# secrets with DPAPI (CryptProtectData) — the ciphertext is tied to the current
+# user/machine. Where crypt32 is unavailable (or fails) we fall back to
+# plaintext and emit a clear WARNING; we never claim protection we don't have.
+# On-disk format is backward compatible: a wrapped value carries a magic
+# prefix, any other value is treated as legacy plaintext. Secret values are
+# never logged — only exception type names.
+_DPAPI_PREFIX = "BMDPAPI1:"
+_CRYPTPROTECT_UI_FORBIDDEN = 0x1
+
+
+class _DATA_BLOB(ctypes.Structure):
+    _fields_ = [("cbData", ctypes.c_ulong),
+                ("pbData", ctypes.POINTER(ctypes.c_char))]
+
+
+def _crypt32():
+    """Return crypt32 on Windows, else None. Guarded; stdlib only."""
+    if os.name != "nt":
+        return None
+    try:
+        return ctypes.WinDLL("crypt32", use_last_error=True)
+    except Exception:
+        return None
+
+
+def _local_free(ptr) -> None:
+    """Free a DPAPI output buffer (LocalFree lives in kernel32, not crypt32)."""
+    try:
+        ctypes.WinDLL("kernel32", use_last_error=True).LocalFree(ptr)
+    except Exception:
+        pass
+
+
+def _dpapi_protect(text: str) -> str | None:
+    """Return a DPAPI-wrapped base64 value, or None when unavailable/failed."""
+    dll = _crypt32()
+    if dll is None:
+        return None
+    try:
+        data = text.encode("utf-8")
+        buf = ctypes.create_string_buffer(data)
+        src = _DATA_BLOB(len(data), ctypes.cast(buf, ctypes.POINTER(ctypes.c_char)))
+        dst = _DATA_BLOB()
+        ok = dll.CryptProtectData(ctypes.byref(src), None, None, None, None,
+                                  _CRYPTPROTECT_UI_FORBIDDEN, ctypes.byref(dst))
+        if not ok:
+            raise ctypes.WinError(ctypes.get_last_error())
+        try:
+            raw = ctypes.string_at(dst.pbData, dst.cbData)
+        finally:
+            _local_free(dst.pbData)
+        return _DPAPI_PREFIX + base64.b64encode(raw).decode("ascii")
+    except Exception as e:
+        logger.warning("DPAPI protection unavailable (%s); falling back to plaintext at rest",
+                       type(e).__name__)
+        return None
+
+
+def _dpapi_unprotect(stored: str) -> str:
+    """Unwrap a DPAPI value; '' on failure. Only called for prefixed values."""
+    dll = _crypt32()
+    if dll is None:
+        return ""
+    try:
+        raw = base64.b64decode(stored[len(_DPAPI_PREFIX):])
+        buf = ctypes.create_string_buffer(raw)
+        src = _DATA_BLOB(len(raw), ctypes.cast(buf, ctypes.POINTER(ctypes.c_char)))
+        dst = _DATA_BLOB()
+        ok = dll.CryptUnprotectData(ctypes.byref(src), None, None, None, None,
+                                    _CRYPTPROTECT_UI_FORBIDDEN, ctypes.byref(dst))
+        if not ok:
+            raise ctypes.WinError(ctypes.get_last_error())
+        try:
+            return ctypes.string_at(dst.pbData, dst.cbData).decode("utf-8")
+        finally:
+            _local_free(dst.pbData)
+    except Exception as e:
+        logger.warning("Could not decrypt DPAPI-wrapped secret (%s); value unavailable",
+                       type(e).__name__)
+        return ""
+
+
+def _protect_secret(value: str) -> tuple[str, bool]:
+    """Return (stored_value, protected). Falls back to plaintext with a WARNING."""
+    if not value:
+        return value, False
+    wrapped = _dpapi_protect(value)
+    if wrapped is not None:
+        return wrapped, True
+    logger.warning(
+        "Secret cannot be DPAPI-protected on this platform — writing PLAINTEXT "
+        "to an app-owned records/ file; secure the directory manually"
+    )
+    return value, False
+
+
+def _read_secret(stored: str) -> str:
+    """Read a value written by _protect_secret; legacy plaintext stays readable."""
+    if not stored:
+        return ""
+    if not stored.startswith(_DPAPI_PREFIX):
+        return stored
+    return _dpapi_unprotect(stored)
+
+
+# ── DNS-rebinding-resistant transport ────────────────────────────────────────
+# validate_provider_url / _ssrf_check resolve every A/AAAA record and reject
+# non-public answers, but httpx/httpcore re-resolves at connect time — a hostile
+# DNS server could answer public here and private there. We eliminate the
+# second resolution by connecting to a validated IP directly. The transport
+# below swaps only the *connection* host; the HTTP Host header and TLS SNI
+# (httpcore 1.x `sni_hostname` extension, also used for certificate checks)
+# stay the original hostname, so virtual-hosting and TLS cert verification
+# keep working. IMPORTANT: the URL/authority seen by callers is unchanged.
+def _is_public_address(addr) -> bool:
+    return not (addr.is_private or addr.is_loopback or addr.is_link_local
+                or addr.is_reserved or addr.is_multicast or addr.is_unspecified)
+
+
+def _resolve_validated_target(url: str, *, allow_loopback: bool = False) -> tuple[str, str]:
+    """Resolve ALL A/AAAA records of url's host, validate every address, and
+    return (chosen_ip, original_host). Raises ValueError on any violation.
+
+    allow_loopback=True keeps the narrow local-LM-Studio exception: only the
+    literal name 'localhost' or a loopback literal, and only when every
+    resolved address is loopback. Everything else is public-only.
+    """
+    parsed = urlsplit(url)
+    if parsed.scheme not in ("http", "https"):
+        raise ValueError(f"Unsupported URL scheme {parsed.scheme!r}")
+    if parsed.username or parsed.password:
+        raise ValueError("URLs must not embed credentials in userinfo")
+    host = parsed.hostname or ""
+    if not host:
+        raise ValueError("URL has no host")
+    try:
+        infos = socket.getaddrinfo(host, parsed.port, type=socket.SOCK_STREAM)
+    except (socket.gaierror, ValueError, OSError) as e:
+        raise ValueError(f"Cannot resolve host {host!r} for pinned connection: {e}") from e
+    addrs = []
+    for info in infos:
+        try:
+            addrs.append(ipaddress.ip_address(info[4][0]))
+        except (ValueError, IndexError) as e:
+            raise ValueError(f"Unclassifiable address for host {host!r}") from e
+    if not addrs:
+        raise ValueError(f"Host {host!r} has no addresses")
+    loopback_ok = allow_loopback and (
+        host.lower() in _LOOPBACK_HOST_ALLOWLIST or _is_loopback_literal(host)
+    )
+    for addr in addrs:
+        if loopback_ok:
+            if not addr.is_loopback:
+                raise ValueError(f"Host {host!r} resolves to a non-loopback address {addr}")
+        elif not _is_public_address(addr):
+            raise ValueError(
+                f"Refusing non-public address {addr} for host {host!r} "
+                "(private/loopback/link-local/reserved/metadata targets are blocked)"
+            )
+    chosen = next((a for a in addrs if a.version == 4), addrs[0])
+    return str(chosen), host
+
+
+class _PinnedTransportMixin:
+    """Rewrite only the connect target of an httpx.Request to a validated IP."""
+    _pinned_ip: str = ""
+    _sni_host: str = ""
+
+    def _pinned_request(self, request):
+        host_header = request.headers.get("host") or request.url.netloc.decode("ascii")
+        headers = [(k, v) for k, v in request.headers.raw if k.lower() != b"host"]
+        headers.append((b"host", host_header.encode("ascii")))
+        ext = dict(request.extensions)
+        ext["sni_hostname"] = self._sni_host  # TLS SNI + certificate host (httpcore 1.x)
+        return httpx.Request(
+            request.method,
+            request.url.copy_with(host=self._pinned_ip),
+            headers=headers,
+            content=request.read(),
+            extensions=ext,
+        )
+
+
+class _PinnedHTTPTransport(_PinnedTransportMixin, httpx.HTTPTransport):
+    def __init__(self, pinned_ip: str, sni_host: str, **kwargs):
+        super().__init__(**kwargs)
+        self._pinned_ip, self._sni_host = pinned_ip, sni_host
+
+    def handle_request(self, request):
+        return super().handle_request(self._pinned_request(request))
+
+
+class _PinnedAsyncHTTPTransport(_PinnedTransportMixin, httpx.AsyncHTTPTransport):
+    def __init__(self, pinned_ip: str, sni_host: str, **kwargs):
+        super().__init__(**kwargs)
+        self._pinned_ip, self._sni_host = pinned_ip, sni_host
+
+    async def handle_async_request(self, request):
+        return await super().handle_async_request(self._pinned_request(request))
+
+
+def _pinned_client(url: str, *, allow_loopback: bool = False,
+                   timeout=None, headers=None, **kwargs) -> httpx.Client:
+    ip, host = _resolve_validated_target(url, allow_loopback=allow_loopback)
+    return httpx.Client(transport=_PinnedHTTPTransport(ip, host),
+                        timeout=timeout, headers=headers, **kwargs)
+
+
+def _pinned_async_client(url: str, *, allow_loopback: bool = False,
+                         timeout=None, headers=None, **kwargs) -> httpx.AsyncClient:
+    ip, host = _resolve_validated_target(url, allow_loopback=allow_loopback)
+    return httpx.AsyncClient(transport=_PinnedAsyncHTTPTransport(ip, host),
+                             timeout=timeout, headers=headers, **kwargs)
+
+
+def _safe_url_for_log(url: str) -> str:
+    """Strip anything secret-bearing before echoing a URL in an error/log."""
+    try:
+        p = urlsplit(url)
+        netloc = p.netloc.rsplit("@", 1)[-1] if "@" in p.netloc else p.netloc
+        return urlunsplit((p.scheme, netloc, p.path, "****" if p.query else "", ""))
+    except Exception:
+        return "****"
 
 
 def _dataset_files(rel_path) -> list:
@@ -202,15 +434,62 @@ def _scan_datasets() -> pd.DataFrame:
     return result
 
 
+async def _pinned_loaded_models(client: httpx.AsyncClient, url: str) -> list:
+    """Pinned equivalent of LMStudioClient.get_loaded_models (GET /v1/models)."""
+    r = await client.get(f"{url.rstrip('/')}/models", timeout=10)
+    if r.status_code != 200:
+        return []
+    data = r.json()
+    models = data.get("data", []) if isinstance(data, dict) else []
+    if not models and isinstance(data, dict) and "models" in data:
+        models = data["models"]
+    if not models and isinstance(data, list):
+        models = data
+    out = []
+    for m in models:
+        if isinstance(m, dict):
+            if "id" not in m:
+                m["id"] = m.get("name") or m.get("model") or str(m)
+            out.append(m)
+        else:
+            out.append({"id": m})
+    return out
+
+
+async def _pinned_models_metadata(client: httpx.AsyncClient, url: str) -> dict:
+    """Pinned equivalent of LMStudioClient.get_models_metadata (GET /api/v0/models)."""
+    base = url.rsplit('/v1', 1)[0] if '/v1' in url else url
+    try:
+        r = await client.get(f"{base}/api/v0/models")
+        if r.status_code == 200:
+            data = r.json()
+            entries = data.get("data", []) if isinstance(data, dict) else []
+            return {m["id"]: m for m in entries if isinstance(m, dict) and "id" in m}
+    except Exception:
+        logger.debug("Could not fetch pinned provider model metadata", exc_info=True)
+    return {}
+
+
 async def connect_lm_studio(api_url: str, api_key: str = "") -> tuple[str, pd.DataFrame, list, dict]:
-    """Hits /v1/models (simple list) and /api/v0/models (metadata: context length) and merges them."""
+    """Hits /v1/models (simple list) and /api/v0/models (metadata: context length) and merges them.
+
+    Both probes use a DNS-pinned client: addresses are validated once and the
+    TCP connection goes to that IP (Host header / TLS SNI keep the hostname),
+    so a rebinding answer cannot redirect the api_key-bearing request.
+    """
     metadata = {}
     try:
-        client = _make_client(api_url, api_key)
+        # Validate BEFORE constructing the client: an unsafe host must never
+        # receive the caller's api_key (even for a one-shot probe).
+        url = validate_provider_url(api_url)
+        headers = {"Content-Type": "application/json"}
+        if api_key:
+            headers["Authorization"] = f"Bearer {api_key}"
+        client = _pinned_async_client(url, allow_loopback=True, timeout=None, headers=headers)
         try:
             models_raw, meta = await asyncio.gather(
-                client.get_loaded_models(),
-                client.get_models_metadata(),
+                _pinned_loaded_models(client, url),
+                _pinned_models_metadata(client, url),
             )
         finally:
             await client.aclose()
@@ -252,28 +531,75 @@ def normalize_provider_url(raw: str) -> str:
         ValueError: when the result still has no http(s) scheme or no host.
     """
     from urllib.parse import urlparse
-    url = (raw or "").strip().rstrip("/")
+    raw_url = (raw or "").strip()
+    if "://" in raw_url and not urlparse(raw_url).netloc:
+        # e.g. "http://" — rstrip('/') would otherwise turn it into "http:"
+        # and the naive scheme-prepend below would invent a host named "http".
+        raise ValueError(f"Bad provider URL {_safe_url_for_log(raw)!r} — missing host")
+    url = raw_url.rstrip("/")
     if url and "://" not in url:
         url = "http://" + url
     host = urlparse(url).hostname or ""
 
+    # Any non-empty host is syntactically fine here (single-label LAN names
+    # included); the SSRF guard in validate_provider_url decides whether its
+    # addresses may actually be contacted.
     def _host_ok(h: str) -> bool:
-        if h in ("localhost",):
-            return True
-        if "." in h or h.startswith("["):
-            return True
-        try:
-            import ipaddress
-            ipaddress.ip_address(h)
-            return True
-        except ValueError:
-            return False
+        return bool(h)
 
     if urlparse(url).scheme not in ("http", "https") or not _host_ok(host):
         raise ValueError(
-            f"Bad provider URL {raw!r} — use http(s)://host[:port][/v1] "
+            f"Bad provider URL {_safe_url_for_log(raw)!r} — use http(s)://host[:port][/v1] "
             "(e.g. http://127.0.0.1:1234/v1)."
         )
+    return url
+
+
+# Narrow SSRF allowlist for this *local* app: LM Studio normally listens on
+# loopback, so 127.0.0.1/8 and ::1 (plus the literal name "localhost" when it
+# resolves only to loopback) are explicitly permitted. Everything else must
+# resolve to public addresses only. Private LAN addresses are deliberately NOT
+# allowed: the API accepts a URL from an untrusted agent/UI request and attaches
+# the caller's api_key to it, so an internal host would be an SSRF credential
+# exfiltration target. Operators wanting a LAN provider can put a public DNS
+# name / reverse proxy in front of it.
+_LOOPBACK_HOST_ALLOWLIST = frozenset({"localhost"})
+
+
+def _is_loopback_literal(host: str) -> bool:
+    try:
+        return ipaddress.ip_address(host.strip("[]")).is_loopback
+    except ValueError:
+        return False
+
+
+def validate_provider_url(raw: str) -> str:
+    """normalize_provider_url + SSRF guard. Returns the normalized URL or raises
+    ValueError. Every explicit api_url reaching the provider is routed here so
+    the per-run api_key can never be attached to an internal/metadata host.
+
+    Resolves ALL A/AAAA records (`gethostbyname` would check only the first IPv4
+    answer and let a private AAAA or second A record through) via the shared
+    `_resolve_validated_target` guard. If a host has no DNS answer at all there
+    is no internal address to vet, so it is allowed to fail naturally at connect
+    time (this preserves back-compat with saved placeholder URLs).
+
+    DNS rebinding between validation and connect is defeated at the transport
+    layer: provider requests use `_pinned_async_client`, which connects to the
+    validated IP (Host header + TLS SNI keep the original hostname). This
+    function stays URL-in/URL-out for compatibility with existing callers/tests.
+    """
+    url = normalize_provider_url(raw)
+    try:
+        _resolve_validated_target(url, allow_loopback=True)
+    except ValueError as e:
+        # Back-compat: unresolvable placeholders are allowed to fail at connect
+        # time; the pinned client itself still fails closed (it needs an IP).
+        if "Cannot resolve host" in str(e):
+            logger.warning("Provider host %r did not resolve during SSRF validation",
+                           urlparse(url).hostname)
+            return url
+        raise
     return url
 
 
@@ -291,7 +617,7 @@ def get_default_provider() -> dict:
 
 async def set_default_provider(url: str) -> dict:
     """Validate, probe, and persist the default provider URL (key never stored)."""
-    normalized = normalize_provider_url(url)
+    normalized = validate_provider_url(url)
     os.makedirs(PROVIDER_FILE.parent, exist_ok=True)
     PROVIDER_FILE.write_text(json.dumps({"url": normalized}), encoding="utf-8")
     _harden_secret_file(PROVIDER_FILE)
@@ -305,11 +631,19 @@ async def set_default_provider(url: str) -> dict:
 
 def resolve_api_url(explicit: str = "") -> str:
     """Run-time provider URL: explicit per-run override, else the saved
-    default, else the LM Studio default. Never returns a bare empty string,
-    so httpx never sees a schemeless URL."""
+    default, else the LM Studio default. Every branch is normalized and
+    SSRF-checked before the URL (and possibly an api_key) reaches the network;
+    an unsafe URL raises ValueError so no request is made at all.
+
+    Callers in api.py (connect, provider health, models, run/start, batch/start,
+    model-queue/start, resume, retry-failed) invoke this synchronously;
+    ValueError becomes an HTTP error there, which is the intended fail-closed
+    behavior.
+    """
     if (explicit or "").strip():
-        return explicit.strip()
-    return get_default_provider()["url"] or DEFAULT_API_URL
+        return validate_provider_url(explicit.strip())
+    saved = get_default_provider()["url"] or DEFAULT_API_URL
+    return validate_provider_url(saved)
 
 
 async def check_provider_health(api_url: str = "", timeout: float = 10.0) -> dict:
@@ -322,7 +656,9 @@ async def check_provider_health(api_url: str = "", timeout: float = 10.0) -> dic
     url = resolve_api_url(api_url)
     start = _time.monotonic()
     try:
-        async with httpx.AsyncClient(timeout=timeout) as c:
+        # Pin the validated IP at connect time so a DNS rebind cannot redirect
+        # this probe to an internal host after validate_provider_url checked it.
+        async with _pinned_async_client(url, allow_loopback=True, timeout=timeout) as c:
             r = await c.get(f"{url.rstrip('/')}/models")
             r.raise_for_status()
             data = r.json()
@@ -345,9 +681,9 @@ async def list_provider_models(api_url: str = "") -> dict:
     """
     url = resolve_api_url(api_url)
     try:
-        client = _make_client(url, "")
+        client = _pinned_async_client(url, allow_loopback=True, timeout=None)
         try:
-            models_raw = await client.get_loaded_models()
+            models_raw = await _pinned_loaded_models(client, url)
         finally:
             await client.aclose()
     except Exception as e:
@@ -484,25 +820,63 @@ async def get_docker_status() -> dict:
 def _load_hf_token() -> str:
     if HF_TOKEN_FILE.exists():
         try:
-            return HF_TOKEN_FILE.read_text(encoding="utf-8").strip()
+            return _read_secret(HF_TOKEN_FILE.read_text(encoding="utf-8").strip())
         except Exception:
             logger.warning(f"Failed to read HF token file {HF_TOKEN_FILE}", exc_info=True)
     return ""
 
 
-def _harden_secret_file(path) -> None:
-    """Best-effort 0600 on secret files (Windows ACLs: harmless no-op-ish)."""
+def mask_secret(secret: str) -> dict:
+    """Return only a constant mask + a boolean — never a prefix or a length.
+
+    Used at the API response boundary by the token and leaderboard-settings
+    endpoints so no secret characters leak to callers.
+    """
+    return {"token": "****", "set": bool(secret)}
+
+
+def _harden_secret_file(path, *, protected: bool = True) -> None:
+    """Best-effort file-permission restriction on an app-owned secret file.
+
+    `chmod(0o600)` is largely ineffective on NTFS; on Windows also try an icacls
+    grant to the current user only (guarded subprocess, no shell, no secret
+    values in args/logs). `protected=True` means the value itself was wrapped
+    with DPAPI, so plaintext exposure is already mitigated and no WARNING is
+    needed. When DPAPI was unavailable the caller passes False and we emit a
+    clear WARNING — we never claim protection we don't have.
+    """
     try:
         os.chmod(path, 0o600)
     except Exception:
         pass
+    if os.name == "nt":
+        try:
+            user = os.environ.get("USERDOMAIN", "") + "\\" + os.environ.get("USERNAME", "")
+            if not user.strip("\\"):
+                user = getpass.getuser()
+            subprocess.run(
+                ["icacls", str(path), "/inheritance:r", "/grant:r", f'"{user}":(R,W)'],
+                capture_output=True, timeout=10, check=False,
+            )
+        except Exception:
+            logger.warning(
+                "Could not restrict Windows ACL on %s; secure the records/ "
+                "directory manually", path,
+            )
+    if not protected:
+        logger.warning(
+            "Secret file %s stores credentials in PLAINTEXT (DPAPI unavailable "
+            "and chmod is ineffective on NTFS — best-effort ACL only; do not "
+            "share this directory)", path,
+        )
 
 
 def _save_hf_token(token: str) -> str:
     try:
         os.makedirs(HF_TOKEN_FILE.parent, exist_ok=True)
-        HF_TOKEN_FILE.write_text(token.strip(), encoding="utf-8")
-        _harden_secret_file(HF_TOKEN_FILE)
+        stored, protected = _protect_secret(token.strip())
+        HF_TOKEN_FILE.write_text(stored, encoding="utf-8")
+        _harden_secret_file(HF_TOKEN_FILE, protected=protected)
         return "Token saved."
     except Exception as e:
         return f"Failed to save token: {e}"
@@ -519,8 +893,9 @@ def save_lb_api_key(key: str) -> str:
     """
     try:
         os.makedirs(LB_SETTINGS_FILE.parent, exist_ok=True)
-        LB_SETTINGS_FILE.write_text(key, encoding="utf-8")
-        _harden_secret_file(LB_SETTINGS_FILE)
+        stored, protected = _protect_secret(key)
+        LB_SETTINGS_FILE.write_text(stored, encoding="utf-8")
+        _harden_secret_file(LB_SETTINGS_FILE, protected=protected)
         _state._LB_SUPABASE_KEY = key  # single-source mutation (operations.py re-exports the initial value)
         return "API key saved."
     except Exception as e:
@@ -538,7 +913,9 @@ def load_lb_settings() -> str:
     if not _state._LB_SUPABASE_KEY:
         if LB_SETTINGS_FILE.exists():
             try:
-                _state._LB_SUPABASE_KEY = LB_SETTINGS_FILE.read_text(encoding="utf-8").strip()
+                _state._LB_SUPABASE_KEY = _read_secret(
+                    LB_SETTINGS_FILE.read_text(encoding="utf-8").strip()
+                )
             except Exception:
                 logger.warning(f"Failed to read leaderboard settings {LB_SETTINGS_FILE}", exc_info=True)
     return _state._LB_SUPABASE_KEY

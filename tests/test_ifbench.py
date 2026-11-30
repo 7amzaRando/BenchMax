@@ -1,11 +1,17 @@
 """Tests for IFBenchBenchmark (held-out instruction-following constraints)."""
 import asyncio
 import json
+from pathlib import Path
 
 from unittest.mock import AsyncMock, MagicMock
 
+import pytest
+
 from backend.benchmarks.ifbench import IFBenchBenchmark
 from backend.benchmarks.ifbench_official import instructions_registry
+from tests.conftest import GEN_SHAPES, make_gen
+
+ROOT = Path(__file__).resolve().parents[1]
 
 KW_MULTI = {
     "keyword1": "alpha", "keyword2": "beta", "keyword3": "gamma",
@@ -18,25 +24,14 @@ FAIL_KW = "alpha beta beta gamma gamma gamma delta delta delta delta delta epsil
 PASS_COMBINED = PASS_KW + " and the end."  # all lowercase, English
 
 
-def _mock_gen(response=""):
-    return {
-        "model_name": "test",
-        "raw_response": response,
-        "thinking_content": "",
-        "answer_content": response,
-        "elapsed_time": 1.0,
-        "ttft": 0.2,
-        "tps": 50.0,
-        "prompt_tokens": 100,
-        "response_tokens": 20,
-        "thinking_tokens": 0,
-        "stream_timed_out": False,
-    }
+def _mock_gen(response="", shape="think"):
+    """Production-shaped generation by default; 'plain' for explicit variants."""
+    return make_gen(response, shape=shape)
 
 
-def _run_with_response(response, instruction_id_list, kwargs_list, prompt="Write about it."):
+def _run_with_response(response, instruction_id_list, kwargs_list, prompt="Write about it.", shape="think"):
     db, client = MagicMock(), MagicMock()
-    client.generate_completion = AsyncMock(return_value=_mock_gen(response))
+    client.generate_completion = AsyncMock(return_value=_mock_gen(response, shape=shape))
     bench = IFBenchBenchmark(db, client, quick_test=True)
     sample = {
         "task_id": "ifbench/test",
@@ -48,11 +43,13 @@ def _run_with_response(response, instruction_id_list, kwargs_list, prompt="Write
 
 
 class TestScoring:
-    def test_passing_response_single_instruction(self):
+    @pytest.mark.parametrize("shape", GEN_SHAPES)
+    def test_passing_response_single_instruction(self, shape):
         result = _run_with_response(
             PASS_KW,
             ["count:keywords_multiple"],
             [KW_MULTI],
+            shape=shape,
         )
         assert result["correct"] is True
         assert result["scoring_details"]["strict_correct"] is True
@@ -116,7 +113,7 @@ class TestScoring:
 
 class TestDatasets:
     def test_full_dataset_300_rows_resolvable_ids(self):
-        with open("data/ifbench_full.json", encoding="utf-8") as f:
+        with open(ROOT / "data" / "ifbench_full.json", encoding="utf-8") as f:
             data = json.load(f)
         assert len(data) == 300
         for s in data:
@@ -125,7 +122,7 @@ class TestDatasets:
                 assert instr_id in instructions_registry.INSTRUCTION_DICT, instr_id
 
     def test_mini_dataset_mixed_and_resolvable(self):
-        with open("data/ifbench_mini.json", encoding="utf-8") as f:
+        with open(ROOT / "data" / "ifbench_mini.json", encoding="utf-8") as f:
             mini = json.load(f)
         assert len(mini) == 5
         singles = [s for s in mini if len(s["instruction_id_list"]) == 1]

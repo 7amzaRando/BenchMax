@@ -47,6 +47,8 @@ try:
     from backend.sandbox.docker_executor import (
         run_in_container,
         run_aider_in_container,
+        read_container_result,
+        aider_sample_needs_network,
         ensure_image,
         _build_docker_cmd,
         _kill_container,
@@ -264,8 +266,10 @@ def check_correctness_humaneval_plus(
                           "(vendored EvalPlus files were added to it)")
             raise RuntimeError(f"HumanEval+ container produced no result: {detail or proc.returncode}")
 
-        with open(output_path, "r", encoding="utf-8") as f:
-            payload = json.load(f)
+        try:
+            payload = read_container_result(output_path)
+        except ValueError as e:
+            raise RuntimeError(f"HumanEval+ container result rejected: {e}") from e
         if not isinstance(payload, list) or not payload:
             raise RuntimeError(f"HumanEval+ container returned an empty/invalid result: {payload!r}")
         entry = payload[0]
@@ -374,7 +378,23 @@ def check_correctness_aider(sample, edited_code, timeout=300) -> Dict[str, Any]:
     Docker-only: all code execution runs in the benchmax-sandbox container.
     If Docker is unavailable or the daemon is not running, the benchmark fails
     with a clear error.
+
+    Samples whose bundled Cargo.toml needs crates.io are skipped (never given
+    network egress): granting a bridge interface to model-generated code would
+    expose the host/LAN. The benchmark also checks this before spending model
+    tokens; this guard covers any other caller of this function.
     """
+    if aider_sample_needs_network(sample):
+        logger.warning(
+            "Aider %s: skipped — grading needs external crates but all grading "
+            "runs with --network none", sample.get("source_path", "?"),
+        )
+        return {
+            "success": False, "stdout": "", "stderr": "",
+            "error": ("Skipped: network_dependency — sample requires crates.io "
+                      "but grading runs with --network none"),
+            "skipped": True, "skip_reason": "network_dependency",
+        }
     tmpdir = tempfile.mkdtemp(prefix=f"bm_aider_{secrets.token_hex(4)}_")
 
     if not (SANDBOX_USE_DOCKER and DOCKER_AVAILABLE):

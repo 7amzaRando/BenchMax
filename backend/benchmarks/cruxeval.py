@@ -135,7 +135,7 @@ class CRUXEvalBenchmark(BaseBenchmark):
     def _extract_input_args(answer: str) -> str:
         """Keep only the argument list of the f(...) call."""
         s = (answer or "").strip()
-        args, rest = CRUXEvalBenchmark._split_f_call(s)
+        args, _ = CRUXEvalBenchmark._split_f_call(s)
         if args is not None:
             return args.strip()
         # Model answered with the bare argument list — use as-is; the

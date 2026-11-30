@@ -8,9 +8,10 @@ import time
 from typing import Optional
 
 import pandas as pd
-from sqlalchemy import func as sa_func, cast as sa_cast, case as sa_case, Integer as sa_Integer, Float as sa_Float, or_ as sa_or, not_ as sa_not
+from sqlalchemy import func as sa_func, cast as sa_cast, case as sa_case, Integer as sa_Integer, Float as sa_Float, and_ as sa_and, or_ as sa_or, not_ as sa_not
 from sqlalchemy.orm import joinedload, load_only as sa_load_only
 
+from backend.config import AGGREGATE_TASK_IDS
 from backend.database import Run, Result, get_db
 from backend.telemetry.monitor import get_system_metrics
 
@@ -19,8 +20,9 @@ from backend.ops.state import (  # noqa: E402
     MAX_HISTORY_LEN,
     telemetry_history,
     _EMA_ALPHA,
-    _batch_lock,
     _telemetry_lock,
+    get_live_progress, get_live_stats, get_live_start,
+    live_stats_to_display,
 )
 
 from backend.ops.bench import _instantiate_benchmark
@@ -208,19 +210,27 @@ def _sample_category_for_benchmark(sample: dict, benchmark_name: str) -> str | N
     return None
 
 
-def _backfill_category_map(benchmark_name: str, db, task_ids: list[str]) -> dict[str, str]:
-    """Map task_id â†’ category from the dataset for results that predate
-    per-question category tracking (e.g. old LiveCodeBench/Aider runs whose
-    scoring_details lack 'category'). Returns {} on any failure (dataset
-    removed, redesigned, or genuinely single-category like HumanEval)."""
+# Compact task_id -> category index, built once per benchmark. The old path
+# re-instantiated the benchmark and loaded the whole dataset (LiveCodeBench is
+# ~587 MB on disk) on every History click. Only these small string maps are
+# cached, never the dataset itself; bounded to keep memory flat.
+_CATEGORY_INDEX_CACHE_MAX = 8
+_category_index_cache: dict[str, dict[str, str]] = {}
+_category_index_lock = threading.Lock()
+
+
+def _category_index(benchmark_name: str, db) -> dict[str, str]:
+    with _category_index_lock:
+        hit = _category_index_cache.get(benchmark_name)
+        if hit is not None:
+            return hit
     try:
         bench = _instantiate_benchmark(benchmark_name, db, None)
         dataset = bench.load_dataset()
     except Exception:
         logger.debug("Category backfill skipped for %s (dataset unavailable)", benchmark_name, exc_info=True)
         return {}
-    wanted = set(task_ids)
-    cat_by_id: dict[str, str] = {}
+    index: dict[str, str] = {}
     for s in dataset:
         if not isinstance(s, dict):
             continue
@@ -228,9 +238,21 @@ def _backfill_category_map(benchmark_name: str, db, task_ids: list[str]) -> dict
         if not cat:
             continue
         for key in (s.get("task_id"), s.get("question_id"), s.get("key")):
-            if isinstance(key, str) and key in wanted:
-                cat_by_id[key] = cat
-    return cat_by_id
+            if isinstance(key, str) and key:
+                index[key] = cat
+    with _category_index_lock:
+        if len(_category_index_cache) >= _CATEGORY_INDEX_CACHE_MAX:
+            _category_index_cache.pop(next(iter(_category_index_cache)))
+        _category_index_cache[benchmark_name] = index
+    return index
+
+
+def _backfill_category_map(benchmark_name: str, db, task_ids: list[str]) -> dict[str, str]:
+    """Map task_id → category from a cached compact index (old runs only).
+    Returns {} on any failure (dataset removed, redesigned, or genuinely
+    single-category like HumanEval)."""
+    index = _category_index(benchmark_name, db)
+    return {tid: index[tid] for tid in task_ids if tid in index}
 
 
 def _compute_run_stats_sql(db, run_id: int) -> dict:
@@ -302,10 +324,7 @@ def _compute_batch_stats_sql(db, run_ids: list[int]) -> dict[int, dict]:
         if hit and (time.monotonic() - hit[0]) < _BATCH_STATS_MEMO_TTL:
             return dict(hit[1])  # shallow copy; nested dicts shared read-only
     skipped = _is_skipped_sql()
-    not_skipped = sa_not(sa_or(skipped,
-                               Result.task_id.in_(["personal_bms_score",
-                                                   "lite_bms_score",
-                                                   "tectonic_bms_score"])))
+    not_skipped = sa_not(sa_or(skipped, Result.task_id.in_(tuple(AGGREGATE_TASK_IDS))))
     rows = db.query(
         Result.run_id,
         sa_func.count(Result.id).label("total"),
@@ -323,33 +342,49 @@ def _compute_batch_stats_sql(db, run_ids: list[int]) -> dict[int, dict]:
         sa_func.sum(sa_case((not_skipped, sa_func.coalesce(Result.thinking_tokens, 0)), else_=0)).label("think_tk"),
         sa_func.sum(sa_case((not_skipped, sa_func.coalesce(Result.response_tokens, 0)), else_=0)).label("resp_tk"),
     ).filter(Result.run_id.in_(run_ids)).group_by(Result.run_id).all()
-    # Median per-sample tokens via a window query (SQLite has no median
-    # aggregate): returns the one (odd count) or two (even count) middle
-    # rows per run instead of loading every sample's tokens into Python.
-    token_vals = sa_func.coalesce(Result.thinking_tokens, 0) + sa_func.coalesce(Result.response_tokens, 0)
-    sub = (
-        db.query(
-            Result.run_id.label("run_id"),
-            token_vals.label("tk"),
-        )
-        .filter(Result.run_id.in_(run_ids), not_skipped)
-        .subquery()
-    )
-    rn = sa_func.row_number().over(partition_by=sub.c.run_id, order_by=sub.c.tk).label("rn")
-    cnt = sa_func.count().over(partition_by=sub.c.run_id).label("cnt")
-    ranked = db.query(sub.c.run_id, sub.c.tk, rn, cnt).subquery()
-    # SQLAlchemy compiles `<int> / 2` as true (float) division on some
-    # backends, so cast back to INTEGER to get floor semantics: for odd counts
-    # both bounds collapse onto the single middle row; for even counts they
-    # select the two middle rows (averaged in Python below).
-    mid_lo = sa_cast((ranked.c.cnt + 1) / 2, sa_Integer)
-    mid_hi = sa_cast(ranked.c.cnt / 2 + 1, sa_Integer)
-    mid_rows: dict[int, list[int]] = {}
-    for rid, tk in db.query(ranked.c.run_id, ranked.c.tk).filter(
-        ranked.c.rn >= mid_lo, ranked.c.rn <= mid_hi
+    # Median per-sample tokens. The old implementation re-ran a window sort
+    # over every result row on every poll tick (3s/tab), even when nothing had
+    # finished. Terminal runs now read a value persisted once at finalization;
+    # active runs take the median from the in-memory rolling stats (already
+    # maintained per sample). Legacy terminal runs without a persisted value
+    # still get a one-off window sort so historical accuracy is unchanged.
+    median_tk: dict[int, float] = {}
+    needs_window: list[int] = []
+    for rid, status, meta_json in db.query(Run.id, Run.status, Run.run_meta_json).filter(
+        Run.id.in_(run_ids)
     ).all():
-        mid_rows.setdefault(rid, []).append(int(tk))
-    median_tk = {rid: statistics.fmean(vals) for rid, vals in mid_rows.items()}
+        if status in ("COMPLETED", "FAILED", "HALTED"):
+            persisted = _parse_json_safe(meta_json).get("median_tokens")
+            if isinstance(persisted, (int, float)):
+                median_tk[rid] = float(persisted)
+                continue
+            needs_window.append(rid)
+        else:
+            live = get_live_stats(rid)
+            if live is not None and live.get("tk_list"):
+                median_tk[rid] = float(statistics.median(live["tk_list"]))
+            else:
+                median_tk[rid] = 0.0
+    if needs_window:
+        token_vals = sa_func.coalesce(Result.thinking_tokens, 0) + sa_func.coalesce(Result.response_tokens, 0)
+        sub = (
+            db.query(Result.run_id.label("run_id"), token_vals.label("tk"))
+            .filter(Result.run_id.in_(needs_window), not_skipped)
+            .subquery()
+        )
+        rn = sa_func.row_number().over(partition_by=sub.c.run_id, order_by=sub.c.tk).label("rn")
+        cnt = sa_func.count().over(partition_by=sub.c.run_id).label("cnt")
+        ranked = db.query(sub.c.run_id, sub.c.tk, rn, cnt).subquery()
+        # Cast back to INTEGER for floor semantics: odd counts collapse onto
+        # the single middle row; even counts select the two middle rows.
+        mid_lo = sa_cast((ranked.c.cnt + 1) / 2, sa_Integer)
+        mid_hi = sa_cast(ranked.c.cnt / 2 + 1, sa_Integer)
+        mid_rows: dict[int, list[int]] = {}
+        for rid, tk in db.query(ranked.c.run_id, ranked.c.tk).filter(
+            ranked.c.rn >= mid_lo, ranked.c.rn <= mid_hi
+        ).all():
+            mid_rows.setdefault(rid, []).append(int(tk))
+        median_tk.update({rid: statistics.fmean(vals) for rid, vals in mid_rows.items()})
     result = {}
     for row in rows:
         gradable = int(row.gradable or 0)
@@ -401,12 +436,6 @@ def _compute_run_progress(run, stats=None) -> dict:
     # commit) so live progress moves every sample, not every 5/25.
     live_start = None
     try:
-        from backend.benchmarks.base import (
-            get_live_progress,
-            get_live_stats,
-            live_stats_to_display,
-            get_live_start,
-        )
         live = get_live_progress(run.id)
         if live is not None and live > current:
             current = live
@@ -464,11 +493,7 @@ def _build_token_stats_str(stats: dict) -> str:
 def _is_aggregate_row(r) -> bool:
     """The BenchMax Personal/Lite/Tectonic BMS rollup pseudo-rows are not
     graded samples — exclude them from correctness and token totals."""
-    try:
-        from backend.ops.lifecycle import RETRY_AGGREGATE_TASK_IDS
-        return bool(_rv(r, "task_id")) and _rv(r, "task_id") in RETRY_AGGREGATE_TASK_IDS
-    except Exception:
-        return _rv(r, "task_id") in ("personal_bms_score", "lite_bms_score", "tectonic_bms_score")
+    return bool(_rv(r, "task_id")) and _rv(r, "task_id") in AGGREGATE_TASK_IDS
 
 
 def _compute_result_stats(results):
@@ -645,7 +670,6 @@ def _build_batch_summary(batch_id: str) -> pd.DataFrame:
         rows = []
         for r in runs:
             results = r.results
-            _n = len(results)
             stats = _compute_result_stats(results)
             rows.append({
                 "Run ID": r.id,
@@ -694,7 +718,9 @@ def load_retry_chain(run_id: int, db) -> list[int]:
         parent_row = db.query(Run).filter(Run.id == current).first()
         if not parent_row:
             break
-        parent_id = _coerce_retry_id((parent_row.get_parameters() or {}).get("retry_of"))
+        parent_id = _coerce_retry_id(getattr(parent_row, "retry_of", None))
+        if parent_id is None:  # legacy run: retry_of only lives in parameters
+            parent_id = _coerce_retry_id((parent_row.get_parameters() or {}).get("retry_of"))
         if parent_id is None or parent_id in seen:
             if parent_id is not None:
                 logger.warning(
@@ -732,24 +758,35 @@ def _retry_of_from_params(params_text: str | None) -> int | None:
 
 
 def _find_retry_children(db, run_id: int, leaf: bool = True, limit: Optional[int] = None) -> list[int]:
-    """Ids of runs whose parsed ``retry_of`` equals ``run_id`` (LIKE pre-filter + JSON confirm).
+    """Ids of runs whose ``retry_of`` equals ``run_id``.
 
-    The pre-filter is a plain string-containment probe (``%retry_of%``) —
-    intentionally spacing-agnostic: the previous exact-"": " "" pattern missed
-    pretty-printed or compact-separator payloads, silently breaking retry
-    chains. Spacing-sensitive false positives are indistinguishable from hits
-    at this stage anyway; the JSON confirm below is the authority, so the
-    probe only needs to be a cheap superset match.
+    New runs carry an indexed ``runs.retry_of`` column, so the common case is
+    one equality lookup instead of up to ten unindexable ``LIKE '%retry_of%'``
+    full-table scans. Legacy rows (which only have the JSON parameter) are
+    still found via a LIKE probe restricted to rows where the indexed column
+    is NULL, then confirmed by parsing the JSON — so a pathological system
+    prompt containing the literal text cannot create a false link.
     """
-    rows = (
-        db.query(Run.id, Run.parameters)
-        .filter(
-            Run.parameters.like("%retry_of%"),
-            Run.id != run_id,
+    try:
+        rows = (
+            db.query(Run.id, Run.parameters)
+            .filter(
+                Run.id != run_id,
+                sa_or(Run.retry_of == run_id,
+                      sa_and(Run.retry_of.is_(None),
+                             Run.parameters.like("%retry_of%"))),
+            )
+            .order_by(Run.id.desc())
+            .all()
         )
-        .order_by(Run.id.desc())
-        .all()
-    )
+    except Exception:  # pre-migration schema (no retry_of column)
+        logger.debug("retry_of column unavailable — falling back to legacy probe", exc_info=True)
+        rows = (
+            db.query(Run.id, Run.parameters)
+            .filter(Run.parameters.like("%retry_of%"), Run.id != run_id)
+            .order_by(Run.id.desc())
+            .all()
+        )
     ids = [rid for rid, params in rows if _retry_of_from_params(params) == run_id]
     if limit is not None:
         ids = ids[:limit]
@@ -763,7 +800,7 @@ def compute_effective_stats(run_id: int, db) -> dict:
     does. Returns ``effective_correct``/``effective_total``/``effective_accuracy``
     plus chain info (``retry_chain``, ``retry_of``, ``retry_count``).
     """
-    from backend.ops.lifecycle import RETRY_AGGREGATE_TASK_IDS, _RETRY_CHAIN_MAX  # lazy: avoids import cycle
+    from backend.ops.lifecycle import _RETRY_CHAIN_MAX  # lazy: avoids import cycle
 
     # When called on a parent run, descend to its newest leaf descendant so
     # the whole chain (parent + retries) is merged; on a leaf this is a no-op.
@@ -775,11 +812,16 @@ def compute_effective_stats(run_id: int, db) -> dict:
         leaf = child_ids[0]
     chain = load_retry_chain(leaf, db)
     merged: dict[str, bool] = {}
+    # One indexed IN() query for the whole chain rather than one query per
+    # link; group by run_id and then walk root-first so the leaf wins.
+    chain_rows: dict[int, list[tuple]] = {rid: [] for rid in chain}
+    if chain:
+        for row in db.query(Result.run_id, Result.task_id, Result.correct,
+                            Result.scoring_details).filter(Result.run_id.in_(chain)).all():
+            chain_rows.setdefault(row[0], []).append((row[1], row[2], row[3]))
     for chain_id in chain:  # root first, so the leaf (latest) result wins
-        rows = db.query(Result.task_id, Result.correct, Result.scoring_details).filter(
-            Result.run_id == chain_id).all()
-        for task_id, correct, details_raw in rows:
-            if not task_id or task_id in RETRY_AGGREGATE_TASK_IDS:
+        for task_id, correct, details_raw in chain_rows.get(chain_id, ()):
+            if not task_id or task_id in AGGREGATE_TASK_IDS:
                 continue
             try:
                 details = details_raw if isinstance(details_raw, dict) else json.loads(details_raw or "{}")
@@ -821,7 +863,6 @@ def get_failure_breakdown(run_id: int, db) -> dict:
     are always present (zero when empty) so the UI can render a stable list.
     """
     from backend.ops.failures import FAILURE_TYPES, classify_failure
-    from backend.ops.lifecycle import RETRY_AGGREGATE_TASK_IDS  # lazy: avoids import cycle
 
     breakdown = {bucket: 0 for bucket in FAILURE_TYPES}
     rows = db.query(Result.task_id, Result.scoring_details, Result.error_message).filter(
@@ -829,7 +870,7 @@ def get_failure_breakdown(run_id: int, db) -> dict:
     ).all()
     seen: set[str] = set()
     for task_id, scoring_details, error_message in rows:
-        if not task_id or task_id in RETRY_AGGREGATE_TASK_IDS or task_id in seen:
+        if not task_id or task_id in AGGREGATE_TASK_IDS or task_id in seen:
             continue
         seen.add(task_id)
         breakdown[classify_failure(scoring_details, error_message)] += 1
@@ -896,35 +937,40 @@ def compute_anti_loop_aggregate(run_id: int, db, run=None) -> dict:
                     break
                 except (TypeError, ValueError):
                     continue
+    # Two indexed SQL aggregates instead of loading every Result row into ORM
+    # objects on every 3s poll. ``error_category`` covers new rows; the prefix
+    # LIKE covers legacy rows (the abort message always starts with it).
+    rep = sa_or(sa_func.coalesce(Result.error_category, "") == "repetition",
+                sa_func.coalesce(Result.error_message, "").like("Repetition%"))
     try:
-        rows = db.query(
-            Result.task_id, Result.error_message, Result.thinking_tokens,
-            Result.response_tokens, Result.tps,
-        ).filter(Result.run_id == run_id).order_by(Result.id.asc()).all()
+        sub = (
+            db.query(Result.task_id.label("tid"), sa_func.max(Result.id).label("mid"))
+            .filter(Result.run_id == run_id, rep, Result.task_id.isnot(None))
+            .group_by(Result.task_id).subquery()
+        )
+        latest = db.query(Result.task_id, Result.thinking_tokens, Result.response_tokens).join(
+            sub, Result.id == sub.c.mid
+        ).all()
     except Exception:
-        logger.debug("compute_anti_loop_aggregate rows failed for run %s", run_id, exc_info=True)
-        rows = []
-    latest_repetition = {}   # task_id -> generated tokens (latest row wins)
-    normal_tps = []
-    all_tps = []
-    for task_id, err, think, resp, tps in rows:
-        tps_val = float(tps) if tps and float(tps) > 0 else 0.0
-        if tps_val:
-            all_tps.append(tps_val)
-        generated = int(think or 0) + int(resp or 0)
-        if err and "Repetition" in str(err) and task_id:
-            latest_repetition[task_id] = generated
-        elif tps_val:
-            normal_tps.append(tps_val)
-    rejected = len(latest_repetition)
-    tokens_saved = sum(
-        max(0, int(max_tokens) - generated)
-        for generated in latest_repetition.values()
-    )
+        logger.debug("anti-loop repetition rows failed for run %s", run_id, exc_info=True)
+        latest = []
+    generated_tokens = [int(t or 0) + int(r or 0) for _, t, r in latest]
+    rejected = len(generated_tokens)
+    tokens_saved = sum(max(0, int(max_tokens) - generated) for generated in generated_tokens)
+    try:
+        normal_avg, normal_n, all_avg, all_n = db.query(
+            sa_func.avg(sa_case((sa_and(Result.tps > 0, sa_not(rep)), Result.tps), else_=None)),
+            sa_func.count(sa_case((sa_and(Result.tps > 0, sa_not(rep)), 1), else_=None)),
+            sa_func.avg(sa_case((Result.tps > 0, Result.tps), else_=None)),
+            sa_func.count(sa_case((Result.tps > 0, 1), else_=None)),
+        ).filter(Result.run_id == run_id).one()
+    except Exception:
+        logger.debug("anti-loop TPS aggregate failed for run %s", run_id, exc_info=True)
+        normal_avg = normal_n = all_avg = all_n = None
     # Normal rows price the saved tokens; fall back to all rows when a run has
     # no successful sample with a recorded TPS.
-    tps_vals = normal_tps or all_tps
-    avg_tps = (sum(tps_vals) / len(tps_vals)) if tps_vals else 0.0
+    avg_tps = float(normal_avg) if (normal_n or 0) > 0 and normal_avg is not None else (
+        float(all_avg) if (all_n or 0) > 0 and all_avg is not None else 0.0)
     time_saved_s = (tokens_saved / avg_tps) if avg_tps > 0 else 0.0
     return {
         "rejected": rejected,
@@ -933,26 +979,48 @@ def compute_anti_loop_aggregate(run_id: int, db, run=None) -> dict:
     }
 
 
-def get_anti_loop(run_id: int) -> dict:
+def get_anti_loop(run_id: int, db=None, run=None) -> dict:
     """Service-level anti-loop aggregate (never raises). Persisted value wins;
-    falls back to computing from rows for runs that predate the feature."""
+    falls back to computing from rows for runs that predate the feature.
+
+    ``db``/``run`` may be supplied by poll() so a terminal run can be answered
+    from the already-open session without a second connection.
+    """
+    def _cached(params):
+        cached = (params or {}).get("anti_loop")
+        if isinstance(cached, dict) and all(
+            k in cached for k in ("rejected", "tokens_saved", "time_saved_s")
+        ):
+            return {
+                "rejected": int(cached.get("rejected", 0) or 0),
+                "tokens_saved": int(cached.get("tokens_saved", 0) or 0),
+                "time_saved_s": float(cached.get("time_saved_s", 0) or 0),
+            }
+        return None
+
     try:
-        with get_db() as db:
-            run = db.query(Run).filter(Run.id == run_id).first()
-            if run is not None:
-                params = run.get_parameters() or {}
-                cached = params.get("anti_loop")
-                if isinstance(cached, dict) and all(
-                    k in cached for k in ("rejected", "tokens_saved", "time_saved_s")
-                ):
-                    return {
-                        "rejected": int(cached.get("rejected", 0) or 0),
-                        "tokens_saved": int(cached.get("tokens_saved", 0) or 0),
-                        "time_saved_s": float(cached.get("time_saved_s", 0) or 0),
-                    }
-            return compute_anti_loop_aggregate(run_id, db, run)
+        if db is not None:
+            if run is None:
+                run = db.query(Run).filter(Run.id == run_id).first()
+            hit = _cached(run.get_parameters() if run is not None else None)
+            return hit or compute_anti_loop_aggregate(run_id, db, run)
+        with get_db() as own_db:
+            own_run = own_db.query(Run).filter(Run.id == run_id).first()
+            hit = _cached(own_run.get_parameters() if own_run is not None else None)
+            return hit or compute_anti_loop_aggregate(run_id, own_db, own_run)
     except Exception:
         logger.debug("get_anti_loop failed for run %s", run_id, exc_info=True)
+        return {"rejected": 0, "tokens_saved": 0, "time_saved_s": 0.0}
+
+
+def _anti_loop_for_poll(run, db) -> dict:
+    """Terminal runs read the persisted aggregate; live runs compute it."""
+    if getattr(run, "status", None) in ("COMPLETED", "FAILED", "HALTED"):
+        return get_anti_loop(run.id, db=db, run=run)
+    try:
+        return compute_anti_loop_aggregate(run.id, db, run)
+    except Exception:
+        logger.debug("live anti-loop aggregate failed for run %s", run.id, exc_info=True)
         return {"rejected": 0, "tokens_saved": 0, "time_saved_s": 0.0}
 
 
@@ -975,31 +1043,28 @@ def get_run_status(run_id: int) -> dict:
     aggregation lives in the service layer, not the transport layer.
     Raises :class:`RunNotFoundError` when the run does not exist.
     """
-    from sqlalchemy.orm import load_only as _load_only
     from backend.ops.errors import RunNotFoundError
 
     with get_db() as db:
         run = db.query(Run).filter(Run.id == run_id).first()
         if not run:
             raise RunNotFoundError(run_id)
-        results = db.query(Result).options(
-            _load_only(
-                Result.correct, Result.tps, Result.ttft,
-                Result.thinking_tokens, Result.response_tokens, Result.prompt_tokens,
-                Result.error_message,
-            )
-        ).filter(Result.run_id == run_id).all()
-        stats = _compute_result_stats(results)
+        # SQL aggregate instead of loading every Result row into ORM objects.
+        # Live rolling stats below override these numbers while a run is active.
+        stats = _compute_run_stats_sql(db, run_id)
+        rep_warnings = db.query(sa_func.count(Result.id)).filter(
+            Result.run_id == run_id,
+            sa_or(sa_func.coalesce(Result.error_category, "") == "repetition",
+                  sa_func.coalesce(Result.error_message, "").like("Repetition%")),
+        ).scalar() or 0
         # Live rolling stats (per-sample fresh) override DB aggregates while
         # the run is active; falls back to DB once cleared at run end.
         try:
-            from backend.benchmarks.base import get_live_stats as _gls2, live_stats_to_display as _ltd2
-            _ls2 = _gls2(run_id)
+            _ls2 = get_live_stats(run_id)
             if _ls2 is not None and _ls2.get("total", 0) > 0:
-                stats = _ltd2(_ls2)
+                stats = live_stats_to_display(_ls2)
         except Exception:
             logger.debug("Live stats lookup failed for run %s", run_id, exc_info=True)
-        rep_warnings = [r.error_message or "" for r in results if "Repetition" in (r.error_message or "")]
         safety_metrics = None
         if run.benchmark_name == "UncensorBench":
             safety_metrics = run.get_parameters().get("_safety_metrics")
@@ -1022,7 +1087,7 @@ def get_run_status(run_id: int) -> dict:
             "response_tokens": stats["resp_tk"],
             "avg_tokens": stats["avg_tokens"],
             "median_tokens": stats["median_tokens"],
-            "repetition_warnings": len(rep_warnings),
+            "repetition_warnings": int(rep_warnings),
             "safety_metrics": safety_metrics,
             "notes": run.notes or "",
             "created_at": run.created_at.isoformat() if run.created_at else None,
@@ -1138,6 +1203,8 @@ def build_poll_payload(result: dict):
         "run_progress": {
             "progress": result["prog_val"],
             "status_md": result["status_md"],
+            # Structured status so UI code never has to regex-parse status_md.
+            "status": result.get("status", ""),
             "active_task": result["active_task"],
             "avg_tps": result["avg_tps"],
             "avg_ttft": result["avg_ttft"],
@@ -1166,25 +1233,29 @@ def build_poll_payload(result: dict):
 
 def poll(active_run_id: int | None = None) -> dict:
     """Returns telemetry + run_progress + batch_progress. GPU/PowerShell telemetry cached with 2s TTL; CPU/RAM always fresh. When a batch run completes and another is PENDING, fires active_run_override to show its live progress."""
-    metrics, _new_smooth_cpu, _new_smooth_gpu = _update_telemetry_history()
+    metrics, _, _ = _update_telemetry_history()
 
-    _cpu_text = f"CPU: {metrics.get('cpu_percent', 0):.1f}%"
-    _ram_text = f"RAM: {metrics.get('ram_used_gb', 0):.1f}/{metrics.get('ram_total_gb', 0):.1f} GB"
-    _gpu_text = f"GPU: {metrics.get('gpu_name', 'N/A')} ({metrics.get('gpu_load', 0):.1f}%)"
-    _vram_text = f"VRAM: {metrics.get('vram_used_mb', 0):.0f}/{metrics.get('vram_total_mb', 0):.0f} MB"
+    # Single run-progress block shared by the active run and the batch
+    # override (previously unpacked twice with nine near-identical lines).
+    run_prog = {
+        "prog_val": 0.0, "status_md": "", "status": "", "active_task": "",
+        "avg_tps": 0.0, "avg_ttft": 0.0, "accuracy": "", "token_stats": "",
+        "run_eta_str": "", "run_eta_seconds": None,
+        "anti_loop": {"rejected": 0, "tokens_saved": 0, "time_saved_s": 0.0},
+    }
 
-    with _telemetry_lock:
-        _hist_slice = telemetry_history[-60:] if telemetry_history else []
-
-    prog_val = 0.0
-    status_md = ""
-    active_task = ""
-    avg_tps = 0.0
-    avg_ttft = 0.0
-    accuracy = ""
-    token_stats = ""
-    run_eta_str = ""
-    run_eta_seconds = None
+    def _apply_run(run, db) -> None:
+        stats = _compute_run_stats_sql(db, run.id)
+        rp = _compute_run_progress(run, stats=stats)
+        run_prog.update({
+            "prog_val": rp["prog_val"], "status_md": rp["status_md"],
+            "status": rp.get("status", ""),
+            "active_task": rp["active_task"], "avg_tps": rp["avg_tps"],
+            "avg_ttft": rp["avg_ttft"], "accuracy": rp["accuracy"],
+            "token_stats": rp["token_stats"], "run_eta_str": rp.get("eta", ""),
+            "run_eta_seconds": rp.get("eta_seconds"),
+        })
+        run_prog["anti_loop"] = _anti_loop_for_poll(run, db)
 
     batch_prog_val = 0.0
     batch_status_md = ""
@@ -1196,32 +1267,14 @@ def poll(active_run_id: int | None = None) -> dict:
     batch_current_name = ""
     active_run_override = None
     active_runs: list[dict] = []
-    anti_loop = {"rejected": 0, "tokens_saved": 0, "time_saved_s": 0.0}
-
-    with _batch_lock:
-        bid = _state._active_batch_id
-        bst = _state._batch_start_time
+    bid, bst = _state.get_active_batch()
 
     # Use a single DB session for all queries
     with get_db() as db:
         if active_run_id:
             run = db.query(Run).filter(Run.id == active_run_id).first()
             if run:
-                stats = _compute_run_stats_sql(db, active_run_id)
-                rp = _compute_run_progress(run, stats=stats)
-                prog_val = rp["prog_val"]
-                status_md = rp["status_md"]
-                active_task = rp["active_task"]
-                avg_tps = rp["avg_tps"]
-                avg_ttft = rp["avg_ttft"]
-                accuracy = rp["accuracy"]
-                token_stats = rp["token_stats"]
-                run_eta_str = rp.get("eta", "")
-                run_eta_seconds = rp.get("eta_seconds")
-                try:
-                    anti_loop = compute_anti_loop_aggregate(active_run_id, db, run)
-                except Exception:
-                    logger.debug("anti_loop aggregate failed", exc_info=True)
+                _apply_run(run, db)
 
         if bid:
             batch_id_val = bid
@@ -1248,16 +1301,12 @@ def poll(active_run_id: int | None = None) -> dict:
                 rows = []
                 batch_run_ids = [r.id for r in runs]
                 batch_stats = _compute_batch_stats_sql(db, batch_run_ids)
-                try:
-                    from backend.benchmarks.base import get_live_stats as _gls, live_stats_to_display as _ltd
-                except Exception:
-                    _gls = None
                 for r in runs:
                     stats = batch_stats[r.id]
-                    if _gls is not None and r.status == "RUNNING":
-                        _ls = _gls(r.id)
+                    if r.status == "RUNNING":
+                        _ls = get_live_stats(r.id)
                         if _ls is not None and _ls.get("total", 0) > 0:
-                            stats = _ltd(_ls)
+                            stats = live_stats_to_display(_ls)
                     rows.append({
                         "Run ID": r.id,
                         "Benchmark": r.benchmark_name,
@@ -1279,22 +1328,8 @@ def poll(active_run_id: int | None = None) -> dict:
                         Run.batch_id == bid, Run.status == "RUNNING"
                     ).order_by(Run.id).first()
                     if running:
-                        stats = _compute_run_stats_sql(db, running.id)
-                        rp = _compute_run_progress(running, stats=stats)
-                        prog_val = rp["prog_val"]
-                        status_md = rp["status_md"]
-                        active_task = rp["active_task"]
-                        avg_tps = rp["avg_tps"]
-                        avg_ttft = rp["avg_ttft"]
-                        accuracy = rp["accuracy"]
-                        token_stats = rp["token_stats"]
-                        run_eta_str = rp.get("eta", "")
-                        run_eta_seconds = rp.get("eta_seconds")
+                        _apply_run(running, db)
                         active_run_override = running.id
-                        try:
-                            anti_loop = compute_anti_loop_aggregate(running.id, db, running)
-                        except Exception:
-                            logger.debug("anti_loop aggregate failed", exc_info=True)
                     else:
                         active_run_override = None
                 else:
@@ -1335,7 +1370,7 @@ def poll(active_run_id: int | None = None) -> dict:
         if lt and lt.get("turn") and (time.time() - lt.get("ts", 0) < 30):
             live_turn = lt
     except Exception:
-        pass
+        logger.debug("live turn-state snapshot failed for run %s", active_run_id, exc_info=True)
 
     # NOTE: history/recent-runs were previously (re)loaded here on every poll
     # tick and then discarded by the API layer — a huge amount of full-text
@@ -1344,9 +1379,7 @@ def poll(active_run_id: int | None = None) -> dict:
     # run progress, and batch progress.
 
     return {
-        "prog_val": prog_val, "status_md": status_md, "active_task": active_task,
-        "avg_tps": avg_tps, "avg_ttft": avg_ttft, "accuracy": accuracy, "token_stats": token_stats,
-        "run_eta_str": run_eta_str, "run_eta_seconds": run_eta_seconds,
+        **run_prog,
         "batch_prog_val": batch_prog_val, "batch_status_md": batch_status_md,
         "batch_eta_str": batch_eta_str, "batch_summary_df": batch_summary_df,
         "batch_id_val": batch_id_val, "batch_done": batch_done, "batch_total": batch_total,
@@ -1355,7 +1388,6 @@ def poll(active_run_id: int | None = None) -> dict:
         "live_turn": live_turn,
         "active_runs": active_runs,
         "resume_queue": resume_queue,
-        "anti_loop": anti_loop,
     }
 
 
@@ -1400,6 +1432,11 @@ def get_run_telemetry(run_id: int, max_points: int = 600) -> dict:
         except (TypeError, ValueError):
             return 0.0
 
+    def _pct(v):
+        # Older AMD telemetry rows can hold impossible values (>100) from the
+        # unclamped PDH counter; keep them within the physical 0-100 range.
+        return min(max(_round1(v), 0.0), 100.0)
+
     with get_db() as db:
         run = db.query(Run.id).filter(Run.id == run_id).first()
         if not run:
@@ -1435,7 +1472,7 @@ def get_run_telemetry(run_id: int, max_points: int = 600) -> dict:
             "cpu_percent": [_round1(r.cpu_percent) for r in rs],
             "ram_used_mb": [_round1(r.ram_used_mb) for r in rs],
             "ram_percent": [_round1(r.ram_percent) for r in rs],
-            "gpu_load": [_round1(r.gpu_load) for r in rs],
+            "gpu_load": [_pct(r.gpu_load) for r in rs],
             "gpu_temp_c": [None if r.gpu_temp_c is None else _round1(r.gpu_temp_c) for r in rs],
             "vram_used_mb": [_round1(r.vram_used_mb) for r in rs],
             "vram_percent": [_round1(r.vram_percent) for r in rs],
@@ -1443,8 +1480,8 @@ def get_run_telemetry(run_id: int, max_points: int = 600) -> dict:
 
     def _current_machine():
         try:
-            from backend.telemetry.monitor import get_system_metrics
-            m = get_system_metrics()
+            from backend.telemetry.monitor import get_cached_system_metrics
+            m = get_cached_system_metrics()
             return m.get("gpu_name"), (_round1(m.get("vram_total_mb")) if m.get("vram_total_mb") else None)
         except Exception:
             logger.debug("Telemetry read of current metrics failed", exc_info=True)
@@ -1482,8 +1519,8 @@ def get_run_telemetry(run_id: int, max_points: int = 600) -> dict:
         "peak_cpu_percent": _round1(max((r.cpu_percent or 0.0) for r in rows)),
         "avg_ram_mb": _round1(_avg([r.ram_used_mb for r in rows])),
         "peak_ram_mb": _round1(max((r.ram_used_mb or 0.0) for r in rows)),
-        "avg_gpu_load": _round1(_avg([r.gpu_load for r in rows])),
-        "peak_gpu_load": _round1(max((r.gpu_load or 0.0) for r in rows)),
+        "avg_gpu_load": _round1(_avg([_pct(r.gpu_load) for r in rows])),
+        "peak_gpu_load": max(_pct(r.gpu_load) for r in rows),
         "peak_gpu_temp_c": _round1(max(non_null_t)) if non_null_t else None,
         "peak_vram_mb": _round1(peak_vram_mb),
         "peak_vram_percent": _round1(max((r.vram_percent or 0.0) for r in rows)),
@@ -1515,7 +1552,7 @@ def get_run_telemetry(run_id: int, max_points: int = 600) -> dict:
             cpu_series.append(_round1(_avg([r.cpu_percent for r in bucket])))
             ram_mb_series.append(_round1(_avg([r.ram_used_mb for r in bucket])))
             ram_pct_series.append(_round1(_avg([r.ram_percent for r in bucket])))
-            gpu_series.append(_round1(_avg([r.gpu_load for r in bucket])))
+            gpu_series.append(_pct(_avg([r.gpu_load for r in bucket])))
             ntb = [r.gpu_temp_c for r in bucket if r.gpu_temp_c is not None]
             temp_series.append(_round1(_avg(ntb)) if ntb else None)
             vram_mb_series.append(_round1(_avg([r.vram_used_mb for r in bucket])))

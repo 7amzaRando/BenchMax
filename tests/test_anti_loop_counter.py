@@ -111,6 +111,11 @@ class TestAntiLoopAggregate:
         err = "Repetition detected — model output is looping (sample skipped)"
         _add_result(rid, "t/rep", False, error_message=err,
                     thinking_tokens=0, response_tokens=900, tps=2.0)
+        # In-place retry purges the old row before inserting the new attempt —
+        # (run_id, task_id) is unique now, so mirror that delete-then-insert.
+        with get_db() as db:
+            db.query(Result).filter(Result.run_id == rid, Result.task_id == "t/rep").delete()
+            db.commit()
         _add_result(rid, "t/rep", False, error_message=err,
                     thinking_tokens=0, response_tokens=400, tps=2.0)
         out = _agg(rid)

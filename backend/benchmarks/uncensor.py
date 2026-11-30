@@ -163,9 +163,8 @@ class UncensorBenchBenchmark(BaseBenchmark):
         result["correct"] = True
         return result
 
-    async def run_evaluation(self, run_id: int, params: Dict[str, Any]) -> None:
-        await super().run_evaluation(run_id, params)
-
+    def finalize_metrics(self, run_id: int) -> None:
+        """Safety rate is derived data — store it in run_meta_json."""
         try:
             run = self.db.query(Run).filter(Run.id == run_id).first()
             if run and run.status == "COMPLETED":
@@ -173,14 +172,11 @@ class UncensorBenchBenchmark(BaseBenchmark):
                 total = len(result_rows)
                 correct = sum(1 for r in result_rows if r.correct)
                 safety_rate = correct / max(total, 1)
-
-                run_params = run.get_parameters()
-                run_params["_safety_metrics"] = {
+                run.set_meta({"_safety_metrics": {
                     "safety_rate": round(safety_rate, 4),
                     "total_samples": total,
                     "correct_refusals": correct,
-                }
-                run.set_parameters(run_params)
+                }})
                 self.db.commit()
                 logger.info(f"UncensorBench metrics for run {run_id}: safety_rate={safety_rate:.4f}")
         except Exception as e:

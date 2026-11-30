@@ -9,9 +9,10 @@ seconds into the ``run_telemetry`` table while a benchmark run is active.
 - Self-stops after ``BENCHMAX_TELEMETRY_MAX_SECONDS`` (default 6 h) so a
   stuck run cannot fill the disk (~1.2 MB per 8 h run otherwise).
 - Never raises into the caller: sampling is best-effort observability and
-  must never break benchmark execution. DB write failures drop the batch
-  (WAL contention under heavy commits is the expected case) and are logged
-  at DEBUG; the next flush recovers.
+  must never break benchmark execution. A DB write failure (WAL contention
+  under heavy commits is expected) is retried once after a short pause; if
+  that also fails the rows are retained for the next flush, with a hard cap
+  so a permanently broken DB cannot grow the buffer without limit.
 
 Ownership: the run thread owns start/stop (see
 ``backend/ops/lifecycle.py::_start_benchmark_thread``); ``stop_run_sampler``
@@ -27,9 +28,46 @@ from backend.config import RUN_TELEMETRY_ENABLED
 
 logger = logging.getLogger(__name__)
 
-SAMPLER_INTERVAL = float(os.environ.get("BENCHMAX_TELEMETRY_INTERVAL", "5") or 5)
-MAX_RUN_SECONDS = float(os.environ.get("BENCHMAX_TELEMETRY_MAX_SECONDS", "21600") or 21600)  # 6 h
+def _env_float(name: str, default: float, *, minimum: float = 0.0) -> float:
+    """Read a positive numeric env var without breaking import on bad input.
+
+    A typo (or a GUI-set junk value) used to raise ValueError at import time
+    and take down the whole app. Now it warns and falls back to the documented
+    default; ``start_run_sampler`` additionally checks SAMPLER_INTERVAL > 0.
+    """
+    raw = os.environ.get(name)
+    if raw is None or not str(raw).strip():
+        return default
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        logger.warning("Invalid %s=%r — using default %s", name, raw, default)
+        return default
+    if value < minimum or value != value or value in (float("inf"), float("-inf")):
+        logger.warning("Out-of-range %s=%r — using default %s", name, raw, default)
+        return default
+    return value
+
+
+SAMPLER_INTERVAL = _env_float("BENCHMAX_TELEMETRY_INTERVAL", 5.0, minimum=0.0)
+MAX_RUN_SECONDS = _env_float("BENCHMAX_TELEMETRY_MAX_SECONDS", 21600.0, minimum=0.0)  # 6 h
 FLUSH_EVERY = 6  # one DB write per ~30 s at the default interval
+# A failed flush keeps at most this many batches worth of rows for the next
+# one — bounded so a permanently failing DB cannot grow the buffer forever.
+MAX_RETAINED_BATCHES = 5
+
+
+def _pct(v) -> float:
+    """Persist only physically possible utilization percentages.
+
+    AMD's PDH engine counter has been observed reporting values far above 100
+    (and even ~1e15 once), so never let a bad probe reading reach the DB.
+    """
+    try:
+        return min(max(float(v or 0.0), 0.0), 100.0)
+    except (TypeError, ValueError):
+        return 0.0
+
 
 _samplers: dict[int, threading.Event] = {}
 _sampler_threads: dict[int, threading.Thread] = {}
@@ -120,21 +158,42 @@ def _run_sampler(run_id: int, stop_ev: threading.Event) -> None:
     from backend.telemetry.monitor import get_system_metrics
 
     t0 = time.monotonic()
-    buffer: list = []
+    # Store plain row dicts, not ORM objects: a failed commit detaches the
+    # instances from their session, so rebuilding them on retry avoids any
+    # stale identity state leaking into the next attempt.
+    buffer: list[dict] = []
+    retained: list[dict] = []
 
     def flush() -> None:
-        if not buffer:
+        nonlocal retained
+        if not buffer and not retained:
             return
-        batch = list(buffer)
+        batch = retained + buffer
         buffer.clear()
+        retained = []
         try:
             with get_db() as db:
-                db.add_all(batch)
+                db.add_all([RunTelemetry(**row) for row in batch])
                 db.commit()
+            return
         except Exception:
-            # Expected under WAL contention with the benchmark's commits —
-            # drop this batch and keep sampling.
-            logger.debug("Run telemetry flush failed for run %s (dropping %d rows)", run_id, len(batch), exc_info=True)
+            # Expected under WAL contention with the benchmark's commits.
+            logger.debug("Run telemetry flush failed for run %s (%d rows) — retrying", run_id, len(batch), exc_info=True)
+        # One short, stop-aware backoff: a commit window is usually all the
+        # writer needs. Never block the sampler for a long time.
+        stop_ev.wait(0.05)
+        try:
+            with get_db() as db:
+                db.add_all([RunTelemetry(**row) for row in batch])
+                db.commit()
+            return
+        except Exception:
+            logger.debug("Run telemetry flush retry failed for run %s (%d rows) — retaining",
+                         run_id, len(batch), exc_info=True)
+        # Reserve room for one fresh batch so the next attempt stays within
+        # MAX_RETAINED_BATCHES worth of rows in total.
+        cap = FLUSH_EVERY * max(0, MAX_RETAINED_BATCHES - 1)
+        retained = batch[-cap:] if cap > 0 else []
 
     while not stop_ev.is_set():
         if (time.monotonic() - t0) >= MAX_RUN_SECONDS:
@@ -142,17 +201,17 @@ def _run_sampler(run_id: int, stop_ev: threading.Event) -> None:
             break
         try:
             m = get_system_metrics()
-            buffer.append(RunTelemetry(
-                run_id=run_id,
-                t_offset=round(time.monotonic() - t0, 2),
-                cpu_percent=float(m.get("cpu_percent", 0.0) or 0.0),
-                ram_used_mb=round(float(m.get("ram_used_gb", 0.0) or 0.0) * 1024, 1),
-                ram_percent=float(m.get("ram_percent", 0.0) or 0.0),
-                gpu_load=float(m.get("gpu_load", 0.0) or 0.0),
-                gpu_temp_c=m.get("gpu_temp_c"),
-                vram_used_mb=float(m.get("vram_used_mb", 0.0) or 0.0),
-                vram_percent=float(m.get("vram_percent", 0.0) or 0.0),
-            ))
+            buffer.append({
+                "run_id": run_id,
+                "t_offset": round(time.monotonic() - t0, 2),
+                "cpu_percent": float(m.get("cpu_percent", 0.0) or 0.0),
+                "ram_used_mb": round(float(m.get("ram_used_gb", 0.0) or 0.0) * 1024, 1),
+                "ram_percent": float(m.get("ram_percent", 0.0) or 0.0),
+                "gpu_load": _pct(m.get("gpu_load")),
+                "gpu_temp_c": m.get("gpu_temp_c"),
+                "vram_used_mb": float(m.get("vram_used_mb", 0.0) or 0.0),
+                "vram_percent": float(m.get("vram_percent", 0.0) or 0.0),
+            })
             if len(buffer) >= FLUSH_EVERY:
                 flush()
         except Exception:

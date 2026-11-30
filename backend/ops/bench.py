@@ -3,6 +3,7 @@
 import logging
 import asyncio
 
+from backend.config import BENCHMARKS, BENCHMARK_META, DATASETS, is_runtime_generated
 from backend.lm_studio.client import _clamp_stream_opts
 
 
@@ -47,6 +48,66 @@ BENCHMARK_CLASSES = {
     "XSTest": ("backend.benchmarks.xstest", "XSTestBenchmark"),
     "RULER": ("backend.benchmarks.ruler", "RULERBenchmark"),
 }
+
+
+def validate_registries() -> None:
+    """Fail fast when the four built-in benchmark registries drift apart.
+
+    ``BENCHMARKS`` (UI list), ``BENCHMARK_META`` (UI metadata), ``DATASETS``
+    (dataset paths/installers) and ``BENCHMARK_CLASSES`` (implementation
+    lookup) are keyed independently by benchmark name. A name added to one
+    but not the others silently yields a benchmark that cannot be configured
+    or run. This check does dict/set lookups only — no file I/O and no model
+    imports — so it is cheap enough to run once at import time.
+
+    Custom benchmarks are deliberately out of scope: they live in
+    ``records/custom_benchmarks`` and are resolved at call time, never in
+    these four static registries. Runtime-generated suites (NIAHS/RULER)
+    need no installed dataset, so they are exempt from the DATASETS check.
+    Variants such as ``HumanEval+`` and ``BigCodeBench-Hard`` are full
+    registry keys in their own right — never canonicalize them away.
+    """
+    names = [entry[1] for entry in BENCHMARKS]
+    name_set = set(names)
+    problems: list[str] = []
+
+    if len(name_set) != len(names):
+        duplicates = sorted({name for name in names if names.count(name) > 1})
+        problems.append(f"duplicate BENCHMARKS names: {duplicates}")
+
+    for label, registry in (("BENCHMARK_META", BENCHMARK_META),
+                            ("BENCHMARK_CLASSES", BENCHMARK_CLASSES)):
+        missing = sorted(name_set - set(registry))
+        if missing:
+            problems.append(f"missing {label}: {missing}")
+
+    dataset_names = {name for name in name_set if not is_runtime_generated(name)}
+    missing_datasets = sorted(dataset_names - set(DATASETS))
+    if missing_datasets:
+        problems.append(f"missing DATASETS: {missing_datasets}")
+    # An empty/malformed declaration is just as invisible a breakage as a
+    # missing key: the dataset installer/loader would have nothing to open.
+    malformed = []
+    for name in sorted(dataset_names & set(DATASETS)):
+        declaration = DATASETS[name]
+        paths = declaration[0] if isinstance(declaration, (tuple, list)) else declaration
+        if isinstance(paths, (tuple, list)):
+            valid = bool(paths) and all(isinstance(p, str) and p.strip() for p in paths)
+        else:
+            valid = isinstance(paths, str) and bool(paths.strip())
+        if not valid:
+            malformed.append(name)
+    if malformed:
+        problems.append(f"empty DATASETS paths: {malformed}")
+
+    if problems:
+        raise RuntimeError("Benchmark registry drift: " + "; ".join(problems))
+
+
+# Import-time invariant: catches a registry edit that forgot its siblings at
+# the earliest possible moment (before any run is started against a broken
+# benchmark). Tests can monkeypatch a registry and call this again.
+validate_registries()
 
 
 def _build_run_params(api_url, max_tokens, sys_prompt, temp, quick_test, disable_rep_detection, context_length=None,

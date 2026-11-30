@@ -4,12 +4,12 @@ import difflib
 import logging
 import statistics
 import sys
-import threading
 import time
 from abc import ABC, abstractmethod
 from pathlib import Path
 from typing import Dict, Any, List, Tuple
 from sqlalchemy.orm import Session
+from backend.config import AGGREGATE_TASK_IDS
 from backend.database import Run, Result
 from backend.lm_studio.client import LMStudioClient
 from backend.ops.observability import (SCORER_REV, classify_error,
@@ -38,6 +38,43 @@ def _hash_args(value: Any) -> str | None:
         text = str(value)
     import hashlib
     return hashlib.sha256(text.encode("utf-8", "replace")).hexdigest()[:16]
+
+
+def _sample_result_category(sample: Dict[str, Any]) -> str | None:
+    """Category persisted into scoring_details for new Result rows.
+
+    History's per-category chart used to re-load the entire dataset on click
+    just to recover this; storing it at write time makes that backfill lazy
+    and small. Benchmarks that already set ``category`` keep their value.
+    """
+    for key in ("category", "topic", "difficulty", "language", "subject", "domain"):
+        value = sample.get(key)
+        if isinstance(value, str) and value and value != "unknown":
+            return value
+    return None
+
+
+def _with_persisted_category(sample: Dict[str, Any], details: Any) -> Any:
+    """Add a derived category to a scoring_details dict/JSON string if absent."""
+    cat = _sample_result_category(sample)
+    if not cat:
+        return details
+    if details is None:
+        return {"category": cat}
+    if isinstance(details, str):
+        try:
+            parsed = json.loads(details)
+        except (TypeError, ValueError):
+            return details
+        if not isinstance(parsed, dict):
+            return details
+        details = parsed
+    if isinstance(details, dict):
+        out = dict(details)
+        if not out.get("category"):
+            out["category"] = cat
+        return out
+    return details
 
 
 def _replace_retry_stale_rows(db, run_id: int, task_ids) -> None:
@@ -90,145 +127,19 @@ def _restore_retry_pass(run, index_mode: str = "leave") -> None:
     elif index_mode == "original" and orig_index is not None:
         run.current_index = int(orig_index)
 
-# In-memory per-sample progress (run_id -> completed samples). The DB-backed
-# run.current_index only commits on batch flush (every 5, or 25 for huge
-# suites), so poll() reads this for live per-sample freshness with zero
-# extra DB writes. Cleared when the run ends (see run_evaluation finally).
-_live_progress: Dict[int, int] = {}
-_live_progress_lock = threading.Lock()
-
-
-def set_live_progress(run_id: int, completed: int) -> None:
-    with _live_progress_lock:
-        _live_progress[run_id] = completed
-
-
-def get_live_progress(run_id: int) -> int | None:
-    with _live_progress_lock:
-        return _live_progress.get(run_id)
-
-
-def clear_live_progress(run_id: int) -> None:
-    with _live_progress_lock:
-        _live_progress.pop(run_id, None)
-
-# In-memory start stamp for the single-run ETA shown in poll()'s run_progress
-# (the batch path has its own ETA off _batch_start_time). Records
-# (monotonic_start, index_at_start) when the run flips to RUNNING so
-# resume runs measure only the work done since the resume, not the whole
-# dataset. Cleared in the run_evaluation finally block.
-_live_started: Dict[int, tuple] = {}
-_live_started_lock = threading.Lock()
-
-
-def set_live_start(run_id: int, index_at_start: int) -> None:
-    with _live_started_lock:
-        _live_started[run_id] = (time.monotonic(), index_at_start)
-
-
-def get_live_start(run_id: int):
-    with _live_started_lock:
-        return _live_started.get(run_id)
-
-
-def clear_live_start(run_id: int) -> None:
-    with _live_started_lock:
-        _live_started.pop(run_id, None)
-
-# In-memory rolling display stats (run_id -> aggregates). Updated on every
-# sample next to set_live_progress() so poll() can show fresh accuracy /
-# avg_tps / token totals without waiting for the batched DB flush (every 5,
-# or 25 for huge suites) and without paying per-sample fsyncs. Display-only:
-# the DB stays the source of truth; this is cleared when the run ends and
-# poll falls back to DB stats. Seeded from existing Result rows in _open_run
-# so resume keeps absolute totals.
-_live_stats: Dict[int, Dict[str, Any]] = {}
-_live_stats_lock = threading.Lock()
-
-
-def _blank_live_stats() -> Dict[str, Any]:
-    return {
-        "total": 0, "correct": 0,
-        "tps_sum": 0.0, "tps_n": 0,
-        "ttft_sum": 0.0, "ttft_n": 0,
-        "prompt_tps_sum": 0.0, "prompt_tps_n": 0,
-        "think_tk": 0, "resp_tk": 0, "total_tk": 0,
-        # Per-sample token totals (ints) so live display can show a median
-        # like average is shown. Display-only, same as the rest of this dict.
-        "tk_list": [],
-    }
-
-
-def update_live_stats(run_id: int, result_data: Dict[str, Any]) -> None:
-    """Fold one sample's result into the in-memory rolling stats."""
-    sd = result_data.get("scoring_details") or {}
-    if isinstance(sd, dict) and sd.get("skipped"):
-        return  # skipped (no Docker) is not a graded sample
-    tps = float(result_data.get("tps", 0.0) or 0.0)
-    ttft = float(result_data.get("ttft", 0.0) or 0.0)
-    prompt_tokens = int(result_data.get("prompt_tokens", 0) or 0)
-    think = int(result_data.get("thinking_tokens", 0) or 0)
-    resp = int(result_data.get("response_tokens", 0) or 0)
-    with _live_stats_lock:
-        s = _live_stats.get(run_id)
-        if s is None:
-            s = _blank_live_stats()
-            _live_stats[run_id] = s
-        s["total"] += 1
-        if result_data.get("correct"):
-            s["correct"] += 1
-        if tps > 0:
-            s["tps_sum"] += tps
-            s["tps_n"] += 1
-        if ttft > 0:
-            s["ttft_sum"] += ttft
-            s["ttft_n"] += 1
-            if prompt_tokens > 0:
-                s["prompt_tps_sum"] += prompt_tokens / ttft
-                s["prompt_tps_n"] += 1
-        s["think_tk"] += think
-        s["resp_tk"] += resp
-        s["total_tk"] += think + resp
-        s["tk_list"].append(think + resp)
-
-
-def get_live_stats(run_id: int) -> Dict[str, Any] | None:
-    with _live_stats_lock:
-        s = _live_stats.get(run_id)
-        return dict(s) if s is not None else None
-
-
-def clear_live_stats(run_id: int) -> None:
-    with _live_stats_lock:
-        _live_stats.pop(run_id, None)
-
-
-def live_stats_to_display(s: Dict[str, Any]) -> Dict[str, Any]:
-    """Shape a live-stats snapshot like the stats dicts poll() renders."""
-    total = int(s["total"])
-    correct = int(s["correct"])
-    avg_tps = round(s["tps_sum"] / s["tps_n"], 1) if s["tps_n"] else 0.0
-    avg_ttft = round(s["ttft_sum"] / s["ttft_n"], 1) if s["ttft_n"] else 0.0
-    avg_prompt_tps = round(s["prompt_tps_sum"] / s["prompt_tps_n"], 1) if s["prompt_tps_n"] else 0.0
-    tk_list = s.get("tk_list") or []
-    return {
-        "avg_tps": avg_tps,
-        "avg_ttft": avg_ttft,
-        "avg_prompt_tps": avg_prompt_tps,
-        "accuracy": round(correct / total * 100, 1) if total else 0.0,
-        "correct": correct,
-        "total": total,
-        "total_tk": int(s["total_tk"]),
-        "think_tk": int(s["think_tk"]),
-        "resp_tk": int(s["resp_tk"]),
-        "avg_tokens": round(s["total_tk"] / total, 1) if total else 0,
-        "median_tokens": round(statistics.median(tk_list), 1) if tk_list else 0.0,
-        # Shape placeholders matching _compute_batch_stats_sql() (raw tps/ttft
-        # values are not retained in rolling form) so mixed-shape consumers can't KeyError.
-        "tps_vals": [],
-        "ttft_vals": [],
-        "prompt_tps_vals": [],
-    }
+# Live progress / ETA / rolling stats live in ops/state.py (single source of
+# truth for all ops modules). Re-exported here so benchmarks and existing
+# imports/tests keep working without a benchmarks -> ops -> benchmarks cycle.
+from backend.ops.state import (  # noqa: E402
+    _blank_live_stats,  # noqa: F401  (re-export)
+    _live_progress, _live_progress_lock,  # noqa: F401  (re-export)
+    _live_started, _live_started_lock,  # noqa: F401  (re-export)
+    _live_stats, _live_stats_lock,
+    clear_live_progress, clear_live_start, clear_live_stats,
+    get_live_progress, get_live_start, get_live_stats,  # noqa: F401  (re-export)
+    live_stats_to_display,  # noqa: F401  (re-export)
+    set_live_progress, set_live_start, set_live_stats, update_live_stats,  # noqa: F401  (re-export)
+)
 
 # Batch commit size — flush results to DB every N samples to balance
 # live-progress visibility against SQLite write amplification.
@@ -271,7 +182,10 @@ def resolve_data_file(caller_file: str, filename: str) -> str | None:
 
 class BaseBenchmark(ABC):
     _dataset_cache: Dict[str, Any] = {}
-    _dataset_cache_max = 10  # Max cached datasets before LRU eviction
+    _dataset_cache_max = 10  # kept for back-compat; bytes are the real bound
+    _dataset_cache_max_bytes = 64 * 1024 * 1024  # 64 MB of decoded JSON
+    _dataset_cache_bytes = 0
+    _dataset_cache_sizes: Dict[str, int] = {}
     _dataset_cache_lock = __import__("threading").Lock()
 
     def __init__(self, db: Session, client: LMStudioClient, quick_test: bool = False):
@@ -293,19 +207,34 @@ class BaseBenchmark(ABC):
         pass
 
     def _load_json_cached(self, path: str) -> Any:
-        """Load a JSON file with class-level caching (LRU eviction at 10 entries)."""
+        """Load JSON with a byte-bounded class-level LRU cache.
+
+        A 10-entry cap was meaningless when one dataset (LiveCodeBench) is
+        ~587 MB on disk: a few big datasets exhausted RAM. Oversized datasets
+        are simply not cached; smaller ones evict the oldest entries until the
+        total stays under ``_dataset_cache_max_bytes``.
+        """
         key = f"{self.__class__.__name__}:{path}"
         with self._dataset_cache_lock:
             if key in self._dataset_cache:
                 return self._dataset_cache[key]
             with open(path, "r", encoding="utf-8") as f:
                 data = json.load(f)
+            try:
+                size = Path(path).stat().st_size
+            except OSError:
+                size = 0
+            if size > self._dataset_cache_max_bytes:
+                return data  # never cache a huge dataset
+            while (self._dataset_cache and
+                   (self._dataset_cache_bytes + size > self._dataset_cache_max_bytes or
+                    len(self._dataset_cache) >= self._dataset_cache_max)):
+                oldest = next(iter(self._dataset_cache))
+                self._dataset_cache_bytes -= self._dataset_cache_sizes.pop(oldest, 0)
+                self._dataset_cache.pop(oldest, None)
             self._dataset_cache[key] = data
-            # LRU eviction: remove oldest entries when cache exceeds max
-            if len(self._dataset_cache) > self._dataset_cache_max:
-                oldest_keys = list(self._dataset_cache.keys())[:len(self._dataset_cache) - self._dataset_cache_max]
-                for k in oldest_keys:
-                    self._dataset_cache.pop(k, None)
+            self._dataset_cache_sizes[key] = size
+            self._dataset_cache_bytes += size
             return data
 
     def _result(
@@ -698,11 +627,13 @@ class BaseBenchmark(ABC):
         trigger = getattr(self.client, '_rep_trigger', None) or {}
         attempt, retry_ids_json = _retry_lineage(
             params, sample.get("task_id", f"sample_{i}"))
-        scoring_details = json.dumps({"repetition": {
+        rep_details = {"repetition": {
             "triggered_by": trigger.get("strategy"),
             "phase": trigger.get("phase"),
             "consecutive": trigger.get("consecutive"),
-        }}) if trigger else None
+        }} if trigger else {}
+        scoring_details = json.dumps(
+            _with_persisted_category(sample, rep_details)) if rep_details else None
         rep_result = Result(
             run_id=run_id,
             task_id=sample.get("task_id", f"sample_{i}"),
@@ -768,12 +699,14 @@ class BaseBenchmark(ABC):
                          "prompt_tokens", "stream_timed_out"}
         extra = {k: v for k, v in result_data.items() if k not in standard_keys}
         if "scoring_details" in result_data:
-            sd = result_data["scoring_details"]
+            sd = _with_persisted_category(sample, result_data["scoring_details"])
             scoring_details = json.dumps(sd) if not isinstance(sd, str) else sd
         elif extra:
+            extra = _with_persisted_category(sample, extra)
             scoring_details = json.dumps(extra)
         else:
-            scoring_details = None
+            persisted = _with_persisted_category(sample, None)
+            scoring_details = json.dumps(persisted) if persisted else None
         return Result(
             run_id=run_id,
             task_id=sample.get("task_id", f"sample_{i}"),
@@ -849,6 +782,50 @@ class BaseBenchmark(ABC):
         set_live_progress(run_id, i + 1)
         update_live_stats(run_id, {"correct": False})
         return "continue"
+
+    def finalize_metrics(self, run_id: int) -> None:
+        """Post-run hook for derived metrics (BMS, safety/XSTest rates, etc.).
+
+        Called once from ``run_evaluation``'s finally block for terminal runs.
+        Overrides must write to ``run.run_meta_json`` (never to ``parameters``,
+        which is a pure config snapshot for resume/retry) and are best-effort:
+        an exception here must never turn a completed run into a failed one.
+        """
+        return None
+
+    def _finalize_derived_metrics(self, run, run_id: int, run_logger) -> None:
+        """Persist the token median once, then call the subclass hook."""
+        try:
+            from sqlalchemy import func as _sa_func
+            live = get_live_stats(run_id) or {}
+            tk_list = list(live.get("tk_list") or [])
+            if not tk_list:
+                # Resume/cold path where rolling stats could not be seeded.
+                rows = self.db.query(
+                    _sa_func.coalesce(Result.thinking_tokens, 0)
+                    + _sa_func.coalesce(Result.response_tokens, 0)
+                ).filter(Result.run_id == run_id,
+                         Result.task_id.notin_(tuple(AGGREGATE_TASK_IDS))).all()
+                tk_list = [int(r[0] or 0) for r in rows]
+            if tk_list:
+                meta = run.get_meta()
+                meta["median_tokens"] = round(statistics.median(tk_list), 1)
+                run.set_meta(meta)
+                self.db.commit()
+        except Exception:
+            run_logger.debug("Token median persistence skipped for run %s", run_id, exc_info=True)
+            try:
+                self.db.rollback()
+            except Exception:
+                pass
+        try:
+            self.finalize_metrics(run_id)
+        except Exception:
+            run_logger.debug("Derived metric hook failed for run %s", run_id, exc_info=True)
+            try:
+                self.db.rollback()
+            except Exception:
+                pass
 
     async def run_evaluation(self, run_id: int, params: Dict[str, Any]) -> None:
         """
@@ -1072,6 +1049,8 @@ class BaseBenchmark(ABC):
                     self.db.commit()
             except Exception:
                 run_logger.debug("anti-loop aggregate persist skipped.", exc_info=True)
+            if run.status in ("COMPLETED", "FAILED", "HALTED"):
+                self._finalize_derived_metrics(run, run_id, run_logger)
             try:
                 if run.status in ("COMPLETED", "FAILED", "HALTED"):
                     from backend.ops.webhooks import fire_run_webhook

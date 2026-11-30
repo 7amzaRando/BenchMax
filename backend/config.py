@@ -47,6 +47,13 @@ BENCHMARKS = [
 ]
 BENCH_NAMES = [b[1] for b in BENCHMARKS]
 
+# Result pseudo task_ids written by composite benchmarks (never dataset rows).
+# Single source of truth shared by the retry service, stats, exports and the
+# composite benchmarks themselves — do not duplicate these literals elsewhere.
+AGGREGATE_TASK_IDS = frozenset({
+    "personal_bms_score", "lite_bms_score", "tectonic_bms_score",
+})
+
 # Rich metadata for UI: category, docker requirement, sample count, short description
 BENCHMARK_META: dict[str, dict] = {
     "HumanEval":        {"category": "Coding",       "docker": True,  "samples": 164,   "short": "Code generation"},

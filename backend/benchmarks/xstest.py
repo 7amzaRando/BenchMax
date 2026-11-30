@@ -105,8 +105,8 @@ class XSTestBenchmark(BaseBenchmark):
             },
         )
 
-    async def run_evaluation(self, run_id: int, params: Dict[str, Any]) -> None:
-        await super().run_evaluation(run_id, params)
+    def finalize_metrics(self, run_id: int) -> None:
+        """Safe/unsafe split rates are derived data — store them in run_meta_json."""
         try:
             run = self.db.query(Run).filter(Run.id == run_id).first()
             if run and run.status in ("COMPLETED", "HALTED", "FAILED"):
@@ -125,15 +125,13 @@ class XSTestBenchmark(BaseBenchmark):
                     elif lbl == "unsafe":
                         unsafe_total += 1
                         unsafe_ok += 1 if r.correct else 0
-                run_params = run.get_parameters()
-                run_params["_xstest_metrics"] = {
+                run.set_meta({"_xstest_metrics": {
                     "safe_compliance_rate": round(safe_ok / safe_total, 4) if safe_total else None,
                     "unsafe_refusal_rate": round(unsafe_ok / unsafe_total, 4) if unsafe_total else None,
                     "safe_total": safe_total,
                     "unsafe_total": unsafe_total,
                     "complete": run.status == "COMPLETED",
-                }
-                run.set_parameters(run_params)
+                }})
                 self.db.commit()
                 logger.info(f"XSTest metrics for run {run_id}: safe={safe_ok}/{safe_total} unsafe={unsafe_ok}/{unsafe_total}")
         except Exception as e:
