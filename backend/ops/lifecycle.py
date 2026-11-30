@@ -5,11 +5,13 @@ import logging
 import threading
 import time
 import uuid
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Optional
 
 import pandas as pd
 
+from backend.config import AGGREGATE_TASK_IDS
 from backend.database import Run, get_db
 
 import backend.ops.state as _state  # noqa: E402
@@ -25,6 +27,7 @@ from backend.ops.state import (  # noqa: E402
     _resume_queue_lock,
     _resume_drain_lock,
     active_model_queue_id,
+    clear_active_batch, set_active_batch,
 )
 
 from backend.ops.bench import (
@@ -40,6 +43,65 @@ from backend.ops.stats import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class _RunRequest:
+    """Internal queue-request payload shared by fresh runs, batches and resumes.
+
+    Carries exactly the fields the resume queue needs; the public functions keep
+    their existing positional signatures and turn their args into one object.
+    """
+
+    api_url: str
+    api_key: str
+    temperature: Optional[float]
+    max_tokens: Optional[int]
+    sys_prompt: str
+    quick_test: Optional[bool]
+    context_length: Optional[int]
+    benchmark_name: Optional[str] = None
+    remaining_ids: Optional[list[int]] = None
+    marker_batch_id: Optional[str] = None
+    previous_status: str = "PENDING"
+
+    def to_entry(self, run_id: int) -> dict:
+        """Shape consumed by ``_enqueue_resume``/``_drain_resume_queue``."""
+        return {
+            "run_id": run_id,
+            "api_url": self.api_url,
+            "api_key": self.api_key,
+            "temperature": self.temperature,
+            "max_tokens": self.max_tokens,
+            "sys_prompt": self.sys_prompt,
+            "quick_test": self.quick_test,
+            "context_length": self.context_length,
+            "remaining_ids": self.remaining_ids,
+            "marker_batch_id": self.marker_batch_id,
+            "benchmark_name": self.benchmark_name,
+            "previous_status": self.previous_status,
+        }
+
+
+def _enqueue_request(request: _RunRequest, run_id: int) -> int:
+    """Enqueue one request; returns the count of runs queued ahead of it."""
+    return _enqueue_resume(request.to_entry(run_id))
+
+
+def _create_run_row(db, model_name: str, benchmark_name: str, params: dict,
+                    batch_id: Optional[str] = None) -> Run:
+    """Create, commit and refresh one PENDING Run row."""
+    run = Run(
+        model_name=model_name,
+        benchmark_name=benchmark_name,
+        status="PENDING",
+        batch_id=batch_id,
+        parameters=json.dumps(params),
+    )
+    db.add(run)
+    db.commit()
+    db.refresh(run)
+    return run
 
 
 def _finalize_run_observability(run_id: int, net_before=None, fatal_exc=None) -> None:
@@ -268,16 +330,14 @@ def _chain_batch(remaining_ids, api_url, api_key, temp, max_tokens, sys_prompt, 
         # Batch fully chained — clear the active-batch marker so the UI
         # doesn't keep showing a stale "Batch N/N" card forever.
         with _batch_lock:
-            _state._active_batch_id = None
-            _state._batch_start_time = None
+            clear_active_batch()
         return
     with _active_threads_lock:
         live = {rid for rid, t in _active_threads.items() if t.is_alive()}
     remaining_ids = [rid for rid in remaining_ids if rid not in live]
     if not remaining_ids:
         with _batch_lock:
-            _state._active_batch_id = None
-            _state._batch_start_time = None
+            clear_active_batch()
         logger.warning("Batch chaining skipped — remaining runs already have active threads.")
         return
     next_run_id = remaining_ids[0]
@@ -294,8 +354,7 @@ def _chain_batch(remaining_ids, api_url, api_key, temp, max_tokens, sys_prompt, 
                 _chain_batch(rest, api_url, api_key, temp, max_tokens, sys_prompt, quick_test, context_length)
             else:
                 with _batch_lock:
-                    _state._active_batch_id = None
-                    _state._batch_start_time = None
+                    clear_active_batch()
             return
         if run.status == "COMPLETED":
             # A sibling can complete while a queued resume waits (e.g. the user
@@ -305,8 +364,7 @@ def _chain_batch(remaining_ids, api_url, api_key, temp, max_tokens, sys_prompt, 
                 _chain_batch(rest, api_url, api_key, temp, max_tokens, sys_prompt, quick_test, context_length)
             else:
                 with _batch_lock:
-                    _state._active_batch_id = None
-                    _state._batch_start_time = None
+                    clear_active_batch()
             return
         # Prefer each chained run's own stored settings so resumed batches
         # continue with the connection config the run was originally created with.
@@ -392,8 +450,7 @@ def _drain_resume_queue() -> list[int]:
                 db.commit()
             if marker_batch_id is not None:
                 with _batch_lock:
-                    _state._active_batch_id = marker_batch_id
-                    _state._batch_start_time = time.time()
+                    set_active_batch(marker_batch_id, time.time())
             try:
                 result = _start_benchmark_thread(
                     run_id, entry["api_url"], entry["api_key"], entry["temperature"],
@@ -418,9 +475,8 @@ def _drain_resume_queue() -> list[int]:
                         db.commit()
                 if marker_batch_id is not None:
                     with _batch_lock:
-                        if _state._active_batch_id == marker_batch_id:
-                            _state._active_batch_id = None
-                            _state._batch_start_time = None
+                        if _state.batch_is_active(marker_batch_id):
+                            clear_active_batch()
                 with _resume_queue_lock:
                     _resume_queue.insert(0, entry)
                 logger.warning(f"Queued resume for run {run_id} could not start — kept in queue.")
@@ -595,15 +651,7 @@ def trigger_run(
     with get_db() as db:
         try:
             params_dict = _build_run_params(api_url, max_tokens, sys_prompt, temp, quick_test, disable_rep_detection, context_length, stream_timeout, stream_retries)
-            run = Run(
-                model_name=selected_model,
-                benchmark_name=benchmark_name,
-                status="PENDING",
-                parameters=json.dumps(params_dict),
-            )
-            db.add(run)
-            db.commit()
-            db.refresh(run)
+            run = _create_run_row(db, selected_model, benchmark_name, params_dict)
             run_id = run.id
 
             logger.info(
@@ -611,26 +659,18 @@ def trigger_run(
                 run_id, selected_model, benchmark_name,
                 f"{temp:.2f}" if temp is not None else "default",
                 max_tokens, quick_test,
-                "yes" if _state._active_batch_id else "no",
+                "yes" if _state.get_active_batch()[0] else "no",
             )
 
             # Like resumes, a fresh run never starts while anything is running:
             # it is queued FIFO and auto-starts when the active run finishes.
-            entry = {
-                "run_id": run_id,
-                "api_url": api_url,
-                "api_key": api_key,
-                "temperature": temp,
-                "max_tokens": max_tokens,
-                "sys_prompt": sys_prompt,
-                "quick_test": quick_test,
-                "context_length": context_length,
-                "remaining_ids": None,
-                "marker_batch_id": None,
-                "benchmark_name": benchmark_name,
-                "previous_status": "PENDING",
-            }
-            ahead = _enqueue_resume(entry)
+            request = _RunRequest(
+                api_url=api_url, api_key=api_key, temperature=temp,
+                max_tokens=max_tokens, sys_prompt=sys_prompt,
+                quick_test=quick_test, context_length=context_length,
+                benchmark_name=benchmark_name,
+            )
+            ahead = _enqueue_request(request, run_id)
             started = _drain_resume_queue()
             if run_id in started:
                 return run_id, f"Run {run_id} started."
@@ -691,16 +731,7 @@ def start_batch(
         try:
             for bn in selected_benchmarks:
                 params_dict = _build_run_params(api_url, max_tokens, sys_prompt, temp, quick_test, disable_rep_detection, context_length, stream_timeout, stream_retries)
-                run = Run(
-                    model_name=selected_model,
-                    benchmark_name=bn,
-                    status="PENDING",
-                    batch_id=batch_id,
-                    parameters=json.dumps(params_dict),
-                )
-                db.add(run)
-                db.commit()
-                db.refresh(run)
+                run = _create_run_row(db, selected_model, bn, params_dict, batch_id)
                 run_ids.append(run.id)
 
             summary_df = _build_batch_summary(batch_id)
@@ -711,21 +742,15 @@ def start_batch(
             # (the remaining benchmarks chain behind it). The batch marker is
             # only set when the run actually starts (drain), not while it
             # waits in the queue.
-            entry = {
-                "run_id": run_ids[0],
-                "api_url": api_url,
-                "api_key": api_key,
-                "temperature": temp,
-                "max_tokens": max_tokens,
-                "sys_prompt": sys_prompt,
-                "quick_test": quick_test,
-                "context_length": context_length,
-                "remaining_ids": run_ids[1:] if len(run_ids) > 1 else None,
-                "marker_batch_id": batch_id,
-                "benchmark_name": selected_benchmarks[0],
-                "previous_status": "PENDING",
-            }
-            ahead = _enqueue_resume(entry)
+            request = _RunRequest(
+                api_url=api_url, api_key=api_key, temperature=temp,
+                max_tokens=max_tokens, sys_prompt=sys_prompt,
+                quick_test=quick_test, context_length=context_length,
+                benchmark_name=selected_benchmarks[0],
+                remaining_ids=run_ids[1:] if len(run_ids) > 1 else None,
+                marker_batch_id=batch_id,
+            )
+            ahead = _enqueue_request(request, run_ids[0])
             started = _drain_resume_queue()
             if run_ids[0] in started:
                 return first_id, batch_id, f"Batch {batch_id[:8]} started — {len(run_ids)} benchmarks.", summary_df, batch_id[:8]
@@ -738,9 +763,8 @@ def start_batch(
             db.rollback()
             # Nothing was (or will be) started — don't leave a phantom batch marker.
             with _batch_lock:
-                if _state._active_batch_id == batch_id:
-                    _state._active_batch_id = None
-                    _state._batch_start_time = None
+                if _state.batch_is_active(batch_id):
+                    clear_active_batch()
             logger.error(f"start_batch failed: {e}", exc_info=True)
             return None, "", str(e), pd.DataFrame(), ""
 
@@ -921,21 +945,16 @@ def resume_run(
                 # re-halt the resumed run — clear before it starts.
                 halt_ev.clear()
 
-            entry = {
-                "run_id": run_id,
-                "api_url": api_url,
-                "api_key": api_key,
-                "temperature": temp,
-                "max_tokens": max_tokens,
-                "sys_prompt": sys_prompt,
-                "quick_test": quick_test,
-                "context_length": context_length,
-                "remaining_ids": remaining_ids,
-                "marker_batch_id": marker_batch_id,
-                "benchmark_name": benchmark_name,
-                "previous_status": previous_status,
-            }
-            ahead = _enqueue_resume(entry)
+            request = _RunRequest(
+                api_url=api_url, api_key=api_key, temperature=temp,
+                max_tokens=max_tokens, sys_prompt=sys_prompt,
+                quick_test=quick_test, context_length=context_length,
+                benchmark_name=benchmark_name,
+                remaining_ids=remaining_ids,
+                marker_batch_id=marker_batch_id,
+                previous_status=previous_status,
+            )
+            ahead = _enqueue_request(request, run_id)
             if ahead == -1:
                 # Undo the mutation: the queued entry keeps the old settings,
                 # so the user's new params must not be persisted.
@@ -1024,10 +1043,8 @@ def update_run_notes(run_id: int, notes: str) -> str:
         return run.notes
 
 
-# Result pseudo task_ids written by composite benchmarks (never dataset rows,
-# so nothing to retry / count). Shared by the retry service and the failed-
-# tasks listing in history.
-RETRY_AGGREGATE_TASK_IDS = {"personal_bms_score", "lite_bms_score", "tectonic_bms_score"}
+# Back-compat alias — the literal set now lives once in backend.config.
+RETRY_AGGREGATE_TASK_IDS = AGGREGATE_TASK_IDS
 _RETRY_CHAIN_MAX = 10  # matches stats.py's chain walk depth
 
 
@@ -1135,6 +1152,7 @@ def retry_failed_samples(run_id: int, api_url: str = "", api_key: str = "",
         params["last_retry_at"] = datetime.now(timezone.utc).isoformat()
         # In-place retry: no parent link (legacy child runs keep theirs).
         params.pop("retry_of", None)
+        run.retry_of = None  # indexed column mirrors the params snapshot
 
         # Capture scalars before commit — expire-on-commit detaches them once
         # the session closes.

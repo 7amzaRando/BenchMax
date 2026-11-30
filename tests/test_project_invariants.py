@@ -208,6 +208,18 @@ def test_every_backend_route_is_called():
     )
 
 
+def test_client_route_probe_is_registered_on_app():
+    """Behavioural pair for the source-text route roster: real route objects."""
+    from backend.main import app
+    # This FastAPI version keeps included routers opaque in app.routes, so use
+    # the generated OpenAPI schema — the contract clients actually see.
+    paths = set(app.openapi()["paths"])
+    for path in ("/api/run/start", "/api/poll", "/api/poll/stream",
+                 "/api/model-queue/active", "/api/run/{run_id}/retry-failed",
+                 "/api/docker/build"):
+        assert path in paths, f"client-facing route absent from the live app: {path}"
+
+
 # ------------------------------------------------------- C: hygiene & safety
 
 def test_no_bare_except_in_backend():
@@ -338,4 +350,31 @@ def test_model_queue_state_never_leaks_credentials():
     from backend.ops.state import _model_queue_state
     assert "api_key" not in _model_queue_state
     assert "api_url" not in _model_queue_state
+
+
+def test_model_queue_active_response_has_no_credentials():
+    """Behavioural pair: poison the shared state and probe the real public API."""
+    import asyncio
+    from httpx import AsyncClient, ASGITransport
+    from backend.main import app
+    from backend.ops.state import _model_queue_state
+
+    saved = dict(_model_queue_state)
+    _model_queue_state.update({
+        "queue_id": "q1", "models": ["m"], "status": "active",
+        "api_key": "supersecret", "api_url": "http://secret.invalid/v1",
+    })
+    try:
+        async def go():
+            async with AsyncClient(transport=ASGITransport(app=app),
+                                   base_url="http://127.0.0.1") as c:
+                return (await c.get("/api/model-queue/active")).json()
+
+        body = asyncio.run(go())
+        assert body.get("queue_id") == "q1"
+        assert "api_key" not in body and "api_url" not in body
+        assert "supersecret" not in json.dumps(body)
+    finally:
+        _model_queue_state.clear()
+        _model_queue_state.update(saved)
 

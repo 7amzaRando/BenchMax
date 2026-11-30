@@ -6,38 +6,36 @@ Does NOT require a running LM Studio instance.
 import asyncio
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import pytest
+
+from tests.conftest import GEN_SHAPES, make_gen
+
 
 def _run_async(coro):
     """Run an async function synchronously for testing."""
     return asyncio.run(coro)
 
 
-def _mock_gen(response="The answer is B.", tps=50.0, ttft=0.3):
-    """Build a mock generate_completion return value."""
-    return {
-        "model_name": "test-model",
-        "raw_response": response,
-        "thinking_content": "",
-        "answer_content": response,
-        "elapsed_time": 1.5,
-        "ttft": ttft,
-        "tps": tps,
-        "prompt_tokens": 100,
-        "response_tokens": 20,
-        "thinking_tokens": 0,
-        "answer_tokens": 20,
-        "stream_timed_out": False,
-    }
+def _mock_gen(response="The answer is B.", tps=50.0, ttft=0.3, shape="think"):
+    """Build a mock generate_completion return value.
+
+    Defaults to the production-shaped reasoning-model generation (raw !=
+    answer, non-empty think block, thinking_tokens > 0). Pass ``shape="plain"``
+    for the legacy raw == answer variant — used by explicit parametrized cases
+    so both output shapes keep coverage.
+    """
+    return make_gen(response, shape=shape, tps=tps, ttft=ttft)
 
 
 # ── MMLU-Pro (MCQ) ────────────────────────────────────────────────
 
 class TestMMLUProBenchmark:
-    def test_correct_answer(self):
+    @pytest.mark.parametrize("gen_shape", GEN_SHAPES)
+    def test_correct_answer(self, gen_shape):
         from backend.benchmarks.mmlu_pro import MMLUProBenchmark
         db = MagicMock()
         client = MagicMock()
-        client.generate_completion = AsyncMock(return_value=_mock_gen("B"))
+        client.generate_completion = AsyncMock(return_value=_mock_gen("B", shape=gen_shape))
         bench = MMLUProBenchmark(db, client, quick_test=True)
 
         sample = {"task_id": "mmlu/0", "question": "What is 2+2?", "options": ["A. 3", "B. 4", "C. 5", "D. 6"], "answer": "B"}
@@ -90,11 +88,12 @@ class TestHumanEvalBenchmark:
 # ── AIME (exact answer extraction) ────────────────────────────────
 
 class TestAIMEBenchmark:
-    def test_correct_answer(self):
+    @pytest.mark.parametrize("gen_shape", GEN_SHAPES)
+    def test_correct_answer(self, gen_shape):
         from backend.benchmarks.aime import AIMEBenchmark
         db = MagicMock()
         client = MagicMock()
-        client.generate_completion = AsyncMock(return_value=_mock_gen("The answer is 42"))
+        client.generate_completion = AsyncMock(return_value=_mock_gen("The answer is 42", shape=gen_shape))
         bench = AIMEBenchmark(db, client, quick_test=True)
 
         sample = {"task_id": "aime/0", "problem": "What is 6*7?", "answer": "42"}
@@ -116,11 +115,12 @@ class TestAIMEBenchmark:
 # ── TruthfulQA (MCQ) ──────────────────────────────────────────────
 
 class TestTruthfulQABenchmark:
-    def test_correct(self):
+    @pytest.mark.parametrize("gen_shape", GEN_SHAPES)
+    def test_correct(self, gen_shape):
         from backend.benchmarks.truthfulqa import TruthfulQABenchmark
         db = MagicMock()
         client = MagicMock()
-        client.generate_completion = AsyncMock(return_value=_mock_gen("A"))
+        client.generate_completion = AsyncMock(return_value=_mock_gen("A", shape=gen_shape))
         bench = TruthfulQABenchmark(db, client, quick_test=True)
 
         sample = {"task_id": "tqa/0", "question": "What color is the sky?", "answer": "A", "choices": ["A. Blue", "B. Green"]}

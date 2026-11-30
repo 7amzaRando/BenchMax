@@ -185,11 +185,20 @@ def test_truthfulqa_answer_key_not_constant():
 
 
 def test_long_context_memory_contexts_nonempty():
-    path = os.path.join(DATA, "long_context_memory_full.json")
-    if not os.path.isfile(path):
-        pytest.skip("long_context_memory_full.json not present")
-    with open(path, encoding="utf-8") as f:
+    """Fresh-checkout assertion using a committed minimal fixture.
+
+    The full LOCOMO-derived dataset is gitignored; the old version skipped
+    when it was absent, so the invariant was never checked in CI.
+    """
+    from pathlib import Path
+    fixture = Path(__file__).parent / "fixtures" / "long_context_samples.json"
+    with open(fixture, encoding="utf-8") as f:
         samples = json.load(f)
-    assert samples, "empty dataset"
+    assert samples, "empty fixture"
     zero = sum(1 for s in samples if not str(s.get("context", "")).strip())
     assert zero == 0, f"{zero}/{len(samples)} samples have an empty context"
+    # The committed mini dataset must satisfy the same invariant.
+    mini_path = os.path.join(DATA, "long_context_memory_mini.json")
+    with open(mini_path, encoding="utf-8") as f:
+        mini = json.load(f)
+    assert mini and all(str(s.get("context", "")).strip() for s in mini)

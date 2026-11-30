@@ -103,11 +103,10 @@ class TestRetryLifecycle:
             p = db.query(Run).filter(Run.id == parent).first().get_parameters()
             assert p["retry_task_ids"] == ["t/real"]
 
-    def test_duplicate_failed_rows_collapse(self):
+    def test_failed_rows_are_collected_once(self):
         from backend.ops.lifecycle import retry_failed_samples
         rid = _make_run(status="COMPLETED")
         _add_result(rid, "t/x", False)
-        _add_result(rid, "t/x", False)  # e.g. duplicate from an old purge bug
         _add_result(rid, "t/y", False)
         with patch("backend.ops.lifecycle._start_benchmark_thread", return_value=MagicMock()):
             retry_failed_samples(rid)

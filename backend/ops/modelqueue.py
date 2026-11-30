@@ -5,6 +5,7 @@ import logging
 import threading
 import time
 import uuid
+from dataclasses import dataclass
 from typing import Optional
 
 from sqlalchemy.orm import joinedload
@@ -14,12 +15,12 @@ from backend.database import Run, get_db
 import backend.ops.state as _state  # noqa: E402
 from backend.ops.state import (  # noqa: E402
     _halt_events,
-    _batch_lock,
     _halt_events_lock,
     _pause_events,
     _pause_events_lock,
     _model_queue_state,
     _model_queue_lock,
+    clear_active_batch,
 )
 
 from backend.ops.bench import (
@@ -89,6 +90,273 @@ def _queue_halted() -> bool:
         return _model_queue_state["status"] == "halted"
 
 
+@dataclass(frozen=True)
+class _QueueConfig:
+    """Immutable config snapshot for one model-queue worker (avoids 12 positional args)."""
+
+    queue_id: str
+    model_benchmarks: list[tuple[str, list[str]]]
+    api_url: str
+    api_key: str
+    temp: float
+    max_tokens: int
+    sys_prompt: str
+    quick_test: bool
+    disable_rep_detection: bool = False
+    context_length: Optional[int] = None
+    stream_timeout: Optional[float] = None
+    stream_retries: Optional[int] = None
+
+
+def _queue_wait_for_idle() -> None:
+    """Wait until no benchmark thread is active; halting works while waiting."""
+    with _model_queue_lock:
+        _model_queue_state["status"] = "pending"
+        _model_queue_state["message"] = "Waiting for the active run to finish…"
+    while True:
+        with _state._active_threads_lock:
+            idle = not _state._active_threads
+        if idle or _queue_halted():
+            break
+        time.sleep(1)
+    if not _queue_halted():
+        with _model_queue_lock:
+            _model_queue_state["status"] = "running"
+            _model_queue_state["message"] = ""
+
+
+def _queue_load_model(client, model_id: str) -> bool:
+    """Load a model; on failure record the terminal failed state and return False."""
+    try:
+        load_result = _run_async(client.load_model(model_id))
+        if load_result.get("error") or load_result.get("status_code", 200) >= 400:
+            err = load_result.get("error") or f"HTTP {load_result.get('status_code')}: {load_result.get('body', '')}"
+            logger.error(f"Model load failed for {model_id}: {err}")
+            with _model_queue_lock:
+                _model_queue_state["status"] = "failed"
+                _model_queue_state["message"] = f"Failed to load {model_id}: {err}"
+            return False
+        time.sleep(2)
+    except Exception as e:
+        logger.error(f"Model load exception for {model_id}: {e}")
+        with _model_queue_lock:
+            _model_queue_state["status"] = "failed"
+            _model_queue_state["message"] = f"Failed to load {model_id}: {e}"
+        return False
+    return True
+
+
+def _stage_model_runs(cfg: _QueueConfig, model_id: str, benches: list[str]) -> list[int]:
+    """Create one PENDING Run row per benchmark on this model (batch_id = queue id)."""
+    with get_db() as db:
+        run_ids_for_model = []
+        for bn in benches:
+            mparams = _build_run_params(
+                cfg.api_url, cfg.max_tokens, cfg.sys_prompt, cfg.temp, cfg.quick_test,
+                cfg.disable_rep_detection, cfg.context_length, cfg.stream_timeout, cfg.stream_retries,
+            )
+            # Marks the row as model-queue-owned so a later standalone
+            # resume loads/unloads the right model (the queue itself
+            # is gone by then and cannot do it).
+            mparams["model_queue"] = True
+            run = Run(
+                model_name=model_id,
+                benchmark_name=bn,
+                status="PENDING",
+                batch_id=cfg.queue_id,
+                parameters=json.dumps(mparams),
+            )
+            db.add(run)
+            db.commit()
+            db.refresh(run)
+            run_ids_for_model.append(run.id)
+    return run_ids_for_model
+
+
+def _queue_wait_unpaused() -> None:
+    """Hold in the gap between benchmarks while the queue is paused."""
+    while not _queue_halted():
+        with _model_queue_lock:
+            paused = _model_queue_state.get("status") == "paused"
+        if not paused:
+            break
+        time.sleep(0.5)
+
+
+def _execute_queued_benchmark(
+    cfg: _QueueConfig, client, model_id: str, bn: str, run_id: int
+) -> None:
+    """Stage one queued Run row and execute its benchmark evaluation in-place."""
+    with get_db() as db2:
+        try:
+            run_rec = db2.query(Run).filter(Run.id == run_id).first()
+            if not run_rec:
+                logger.error(f"Run {run_id} not found")
+                return
+            params = run_rec.get_parameters()
+            from backend.ops.observability import net_snapshot, utcnow
+            staged_meta = params.pop("_run_meta", None) or {}
+            if staged_meta:
+                run_rec.set_meta(staged_meta)
+            run_rec.detection_off = bool(
+                params.get("disable_repetition_detection", False))
+            run_rec.queued_at = (run_rec.queued_at or run_rec.created_at or utcnow())
+            run_rec.started_at = utcnow()
+            net_before = net_snapshot()
+            if cfg.temp is not None:
+                params["temperature"] = cfg.temp
+            elif "temperature" in params:
+                del params["temperature"]
+            params["max_completion_tokens"] = cfg.max_tokens
+            params["system_prompt"] = cfg.sys_prompt
+            params.pop("api_key", None)  # never persist provider keys (see _start_benchmark_thread)
+            with _halt_events_lock:
+                halt_ev = _halt_events.get(run_rec.id)
+                if halt_ev is None:
+                    halt_ev = threading.Event()
+                    _halt_events[run_rec.id] = halt_ev
+                # A previous halt/skip must not kill this pass.
+                halt_ev.clear()
+            with _pause_events_lock:
+                pause_ev = _pause_events.get(run_rec.id)
+                if pause_ev is None:
+                    pause_ev = threading.Event()
+                    _pause_events[run_rec.id] = pause_ev
+                pause_ev.clear()
+            params["_halt_event"] = halt_ev
+            params["_pause_event"] = pause_ev
+            client._halt_event = halt_ev
+            params_for_db = {k: v for k, v in params.items()
+                             if k not in ("_halt_event", "_pause_event")}
+            run_rec.set_parameters(params_for_db)
+            db2.commit()
+
+            client._rep_disabled = params.get("disable_repetition_detection", False)
+            try:
+                from backend.ops.observability import model_meta
+                run_rec.set_meta(model_meta(
+                    client, run_rec.model_name,
+                    metadata=_run_async(client.get_models_metadata())))
+            except Exception:
+                logger.debug("Model queue model metadata capture failed", exc_info=True)
+            bench = _instantiate_benchmark(bn, db2, client, cfg.quick_test)
+            from backend.telemetry.run_sampler import start_run_sampler, stop_run_sampler
+            start_run_sampler(run_rec.id)
+
+            async def _run_and_close():
+                # Close the pool in the scope that used it; a
+                # fresh-loop aclose() only sees dead loops.
+                try:
+                    await bench.run_evaluation(run_rec.id, params)
+                finally:
+                    try:
+                        await client.aclose()
+                    except Exception:
+                        logger.warning("Model queue: error closing HTTP client", exc_info=True)
+
+            try:
+                _run_async(_run_and_close())
+            finally:
+                stop_run_sampler(run_rec.id)
+                try:
+                    from backend.ops.lifecycle import _finalize_run_observability
+                    _finalize_run_observability(run_rec.id, net_before)
+                except Exception:
+                    logger.debug("Model queue run observability failed", exc_info=True)
+        except Exception as e:
+            logger.error(f"Model queue benchmark error ({model_id} / {bn}): {e}", exc_info=True)
+            try:
+                run_rec_err = db2.query(Run).filter(Run.id == run_id).first()
+                if run_rec_err and run_rec_err.status not in ("COMPLETED", "HALTED", "FAILED"):
+                    run_rec_err.status = "FAILED"
+                    db2.commit()
+            except Exception as e3:
+                logger.warning(f"Error marking run {run_id} as FAILED: {e3}")
+
+
+def _cleanup_queue(cfg: _QueueConfig, client) -> None:
+    """Terminal cleanup: unload on halt, fail leftovers, drop events, drain resumes."""
+    queue_id = cfg.queue_id
+    # One consistent snapshot of the queue state for all cleanup branches
+    # (the worker may mutate it concurrently while we decide what to do).
+    with _model_queue_lock:
+        _final_state = dict(_model_queue_state)
+    # Halt cleanup: unload current model, reset global state
+    if _queue_halted():
+        model_to_unload = None
+        with _model_queue_lock:
+            idx = _model_queue_state.get("current_model_index", 0)
+            models = _model_queue_state["models"]
+            if idx < len(models):
+                model_to_unload = models[idx]
+        if model_to_unload:
+            try:
+                halt_client = _make_client(cfg.api_url, cfg.api_key)
+                _run_async(halt_client.unload_model(model_to_unload))
+                logger.info(f"Halt cleanup: unloaded model {model_to_unload}")
+            except Exception as e:
+                logger.warning(f"Halt cleanup: unload of {model_to_unload} failed: {e}")
+        with _model_queue_lock:
+            _model_queue_state["status"] = "idle"
+            _model_queue_state["queue_id"] = None
+            _model_queue_state.pop("run_id", None)
+        # Only clear the batch marker if it points at THIS queue (a
+        # queue run resumed via resume_run stores the queue's id as
+        # the batch marker) — never wipe an unrelated regular batch.
+        if _state.batch_is_active(queue_id):
+            clear_active_batch()
+    elif _final_state.get("status") == "failed":
+        # A load error killed the queue — mark leftover PENDING runs as
+        # FAILED so they're not stuck in limbo, then reset to idle so a
+        # new queue can start (previously the state stayed "failed" forever).
+        qid = _final_state.get("queue_id")
+        if qid:
+            with get_db() as db_f:
+                try:
+                    leftover = db_f.query(Run).filter(
+                        Run.batch_id == qid,
+                        Run.status == "PENDING",
+                    ).all()
+                    for lr in leftover:
+                        lr.status = "FAILED"
+                    if leftover:
+                        db_f.commit()
+                        logger.info(f"Model queue failed: marked {len(leftover)} leftover run(s) as FAILED.")
+                except Exception as e_f:
+                    logger.error(f"Model queue failed-cleanup DB error: {e_f}")
+        with _model_queue_lock:
+            _model_queue_state["status"] = "idle"
+            _model_queue_state["queue_id"] = None
+            _model_queue_state.pop("run_id", None)
+        if qid and _state.batch_is_active(qid):
+            clear_active_batch()
+    # Per-run control events are one-shot: drop them so a future run with
+    # a reused row id can't inherit a stale halt/pause signal.
+    try:
+        with get_db() as db_ev:
+            ids = [r[0] for r in db_ev.query(Run.id).filter(Run.batch_id == queue_id).all()]
+        with _halt_events_lock:
+            for rid in ids:
+                _halt_events.pop(rid, None)
+        with _pause_events_lock:
+            for rid in ids:
+                _pause_events.pop(rid, None)
+    except Exception as e_ev:
+        logger.debug("Model queue control-event cleanup failed: %s", e_ev, exc_info=True)
+    try:
+        _run_async(client.aclose())
+    except Exception as e_close:
+        logger.warning(f"Error closing HTTP client: {e_close}")
+    # Queue finished (completed/halted/failed) — start the next queued
+    # run if one is waiting. The resume drain only fires from benchmark
+    # threads, so the model queue triggers it explicitly.
+    try:
+        from backend.ops.lifecycle import _drain_resume_queue
+        _drain_resume_queue()
+    except Exception:
+        logger.warning("Model queue: resume-queue drain failed", exc_info=True)
+
+
 def _run_model_queue_in_thread(
     queue_id: str,
     model_benchmarks: list[tuple[str, list[str]]],
@@ -103,37 +371,28 @@ def _run_model_queue_in_thread(
     stream_timeout: Optional[float] = None,
     stream_retries: Optional[int] = None,
 ):
-    """
-    Loops through (model, benchmarks) pairs: loads model via LM Studio API, runs all benchmarks
-    sequentially, then unloads model. Checks halt at 3 points (between models, after load, between
-    benchmarks). Captures instance_id from load response for unload.
-    """
+    """Back-compat positional entry point (callers include tests + start_model_queue)."""
+    _run_model_queue_worker(_QueueConfig(
+        queue_id, model_benchmarks, api_url, api_key, temp, max_tokens, sys_prompt,
+        quick_test, disable_rep_detection, context_length, stream_timeout, stream_retries,
+    ))
 
-    client = _make_client(api_url, api_key)
+
+def _run_model_queue_worker(cfg: _QueueConfig) -> None:
+    """Load → run benchmarks → unload for every model, sequentially."""
+    client = _make_client(cfg.api_url, cfg.api_key)
 
     with _model_queue_lock:
         _model_queue_state.clear()
-        _model_queue_state.update(_fresh_model_queue_state(queue_id, model_benchmarks))
+        _model_queue_state.update(_fresh_model_queue_state(cfg.queue_id, cfg.model_benchmarks))
 
     # Never overlap with a running benchmark: wait for idle before touching
     # the GPU. The model queue loads/unloads models on demand, and a fresh
     # run starting concurrently would race the load (or hit LM Studio while
-    # the wrong model is loaded). Escape hatch: halting works while waiting.
-    with _model_queue_lock:
-        _model_queue_state["status"] = "pending"
-        _model_queue_state["message"] = "Waiting for the active run to finish…"
-    while True:
-        with _state._active_threads_lock:
-            idle = not _state._active_threads
-        if idle or _queue_halted():
-            break
-        time.sleep(1)
-    if not _queue_halted():
-        with _model_queue_lock:
-            _model_queue_state["status"] = "running"
-            _model_queue_state["message"] = ""
+    # the wrong model is loaded).
+    _queue_wait_for_idle()
     try:
-        for mi, (model_id, benches) in enumerate(model_benchmarks):
+        for mi, (model_id, benches) in enumerate(cfg.model_benchmarks):
             if _queue_halted():
                 break
             # A skip requested while the previous model was unloading should
@@ -148,22 +407,7 @@ def _run_model_queue_in_thread(
                 _model_queue_state["current_model_index"] = mi
                 _model_queue_state["current_benchmark"] = f"Loading {model_id}..."
 
-            # Load model
-            try:
-                load_result = _run_async(client.load_model(model_id))
-                if load_result.get("error") or load_result.get("status_code", 200) >= 400:
-                    err = load_result.get("error") or f"HTTP {load_result.get('status_code')}: {load_result.get('body', '')}"
-                    logger.error(f"Model load failed for {model_id}: {err}")
-                    with _model_queue_lock:
-                        _model_queue_state["status"] = "failed"
-                        _model_queue_state["message"] = f"Failed to load {model_id}: {err}"
-                    return
-                time.sleep(2)
-            except Exception as e:
-                logger.error(f"Model load exception for {model_id}: {e}")
-                with _model_queue_lock:
-                    _model_queue_state["status"] = "failed"
-                    _model_queue_state["message"] = f"Failed to load {model_id}: {e}"
+            if not _queue_load_model(client, model_id):
                 return
 
             if _queue_halted():
@@ -173,46 +417,18 @@ def _run_model_queue_in_thread(
                     logger.warning(f"Error unloading model {model_id}: {e2}")
                 break
 
-            # Create Run records for each benchmark on this model
-            with get_db() as db:
-                run_ids_for_model = []
-                for bn in benches:
-                    mparams = _build_run_params(
-                        api_url, max_tokens, sys_prompt, temp, quick_test,
-                        disable_rep_detection, context_length, stream_timeout, stream_retries,
-                    )
-                    # Marks the row as model-queue-owned so a later standalone
-                    # resume loads/unloads the right model (the queue itself
-                    # is gone by then and cannot do it).
-                    mparams["model_queue"] = True
-                    run = Run(
-                        model_name=model_id,
-                        benchmark_name=bn,
-                        status="PENDING",
-                        batch_id=queue_id,
-                        parameters=json.dumps(mparams),
-                    )
-                    db.add(run)
-                    db.commit()
-                    db.refresh(run)
-                    run_ids_for_model.append(run.id)
+            run_ids_for_model = _stage_model_runs(cfg, model_id, benches)
 
             with _model_queue_lock:
                 _model_queue_state["current_benchmark"] = f"Running on {model_id}"
                 _model_queue_state["benchmarks_per_model"][model_id] = benches
 
-            # Run benchmarks sequentially on this model
             for bi, bn in enumerate(benches):
                 if _queue_halted():
                     break
                 # Pause can arrive in the gap between benchmarks (no thread
                 # waiting inside run_evaluation) — hold here until resumed.
-                while not _queue_halted():
-                    with _model_queue_lock:
-                        _paused = _model_queue_state.get("status") == "paused"
-                    if not _paused:
-                        break
-                    time.sleep(0.5)
+                _queue_wait_unpaused()
                 if _queue_halted():
                     break
                 # NOTE: do NOT clear the skip flag here — clearing at iteration
@@ -224,94 +440,7 @@ def _run_model_queue_in_thread(
                     _model_queue_state["current_benchmark"] = f"{model_id} — {bn} ({bi+1}/{len(benches)})"
                     _model_queue_state["run_id"] = run_ids_for_model[bi]
 
-                with get_db() as db2:
-                    try:
-                        run_rec = db2.query(Run).filter(Run.id == run_ids_for_model[bi]).first()
-                        if not run_rec:
-                            logger.error(f"Run {run_ids_for_model[bi]} not found")
-                            continue
-                        params = run_rec.get_parameters()
-                        from backend.ops.observability import net_snapshot, utcnow
-                        staged_meta = params.pop("_run_meta", None) or {}
-                        if staged_meta:
-                            run_rec.set_meta(staged_meta)
-                        run_rec.detection_off = bool(
-                            params.get("disable_repetition_detection", False))
-                        run_rec.queued_at = (run_rec.queued_at or run_rec.created_at
-                                             or utcnow())
-                        run_rec.started_at = utcnow()
-                        net_before = net_snapshot()
-                        if temp is not None:
-                            params["temperature"] = temp
-                        elif "temperature" in params:
-                            del params["temperature"]
-                        params["max_completion_tokens"] = max_tokens
-                        params["system_prompt"] = sys_prompt
-                        params.pop("api_key", None)  # never persist provider keys (see _start_benchmark_thread)
-                        with _halt_events_lock:
-                            halt_ev = _halt_events.get(run_rec.id)
-                            if halt_ev is None:
-                                halt_ev = threading.Event()
-                                _halt_events[run_rec.id] = halt_ev
-                            # A previous halt/skip must not kill this pass.
-                            halt_ev.clear()
-                        with _pause_events_lock:
-                            pause_ev = _pause_events.get(run_rec.id)
-                            if pause_ev is None:
-                                pause_ev = threading.Event()
-                                _pause_events[run_rec.id] = pause_ev
-                            pause_ev.clear()
-                        params["_halt_event"] = halt_ev
-                        params["_pause_event"] = pause_ev
-                        client._halt_event = halt_ev
-                        params_for_db = {k: v for k, v in params.items()
-                                         if k not in ("_halt_event", "_pause_event")}
-                        run_rec.set_parameters(params_for_db)
-                        db2.commit()
-
-                        client._rep_disabled = params.get("disable_repetition_detection", False)
-                        try:
-                            from backend.ops.observability import model_meta
-                            run_rec.set_meta(model_meta(
-                                client, run_rec.model_name,
-                                metadata=_run_async(client.get_models_metadata())))
-                        except Exception:
-                            logger.debug("Model queue model metadata capture failed",
-                                         exc_info=True)
-                        bench = _instantiate_benchmark(bn, db2, client, quick_test)
-                        from backend.telemetry.run_sampler import start_run_sampler, stop_run_sampler
-                        start_run_sampler(run_rec.id)
-
-                        async def _run_and_close():
-                            # Close the pool in the scope that used it; a
-                            # fresh-loop aclose() only sees dead loops.
-                            try:
-                                await bench.run_evaluation(run_rec.id, params)
-                            finally:
-                                try:
-                                    await client.aclose()
-                                except Exception:
-                                    logger.warning("Model queue: error closing HTTP client", exc_info=True)
-
-                        try:
-                            _run_async(_run_and_close())
-                        finally:
-                            stop_run_sampler(run_rec.id)
-                            try:
-                                from backend.ops.lifecycle import _finalize_run_observability
-                                _finalize_run_observability(run_rec.id, net_before)
-                            except Exception:
-                                logger.debug("Model queue run observability failed",
-                                             exc_info=True)
-                    except Exception as e:
-                        logger.error(f"Model queue benchmark error ({model_id} / {bn}): {e}", exc_info=True)
-                        try:
-                            run_rec_err = db2.query(Run).filter(Run.id == run_ids_for_model[bi]).first()
-                            if run_rec_err and run_rec_err.status not in ("COMPLETED", "HALTED", "FAILED"):
-                                run_rec_err.status = "FAILED"
-                                db2.commit()
-                        except Exception as e3:
-                            logger.warning(f"Error marking run {run_ids_for_model[bi]} as FAILED: {e3}")
+                _execute_queued_benchmark(cfg, client, model_id, bn, run_ids_for_model[bi])
 
                 # After each benchmark, skip remaining benchmarks on this model if requested
                 if _queue_skip_model_requested():
@@ -331,13 +460,12 @@ def _run_model_queue_in_thread(
                 _clear_skip_model_flag()
 
         # All models done or skipped/halted — set terminal state
-        _was_halted = _queue_halted()
         with _model_queue_lock:
             if _model_queue_state["status"] == "halted":
                 _model_queue_state["message"] = "Queue halted."
             elif _model_queue_state["status"] != "failed":
                 _model_queue_state["status"] = "completed"
-                _model_queue_state["message"] = f"All {len(model_benchmarks)} model(s) completed."
+                _model_queue_state["message"] = f"All {len(cfg.model_benchmarks)} model(s) completed."
     except Exception as e:
         # Crash path: an unexpected exception must not leave the queue stuck on
         # status="running" with a stale "Loading X..." message. Mark it failed
@@ -350,84 +478,7 @@ def _run_model_queue_in_thread(
                 _model_queue_state["status"] = "failed"
                 _model_queue_state["message"] = f"Queue failed: {e}"
     finally:
-        # Halt cleanup: unload current model, reset global state
-        if _queue_halted():
-            model_to_unload = None
-            with _model_queue_lock:
-                idx = _model_queue_state.get("current_model_index", 0)
-                models = _model_queue_state["models"]
-                if idx < len(models):
-                    model_to_unload = models[idx]
-            if model_to_unload:
-                try:
-                    halt_client = _make_client(api_url, api_key)
-                    _run_async(halt_client.unload_model(model_to_unload))
-                    logger.info(f"Halt cleanup: unloaded model {model_to_unload}")
-                except Exception as e:
-                    logger.warning(f"Halt cleanup: unload of {model_to_unload} failed: {e}")
-            with _model_queue_lock:
-                _model_queue_state["status"] = "idle"
-                _model_queue_state["queue_id"] = None
-                _model_queue_state.pop("run_id", None)
-            with _batch_lock:
-                # Only clear the batch marker if it points at THIS queue (a
-                # queue run resumed via resume_run stores the queue's id as
-                # the batch marker) — never wipe an unrelated regular batch.
-                if _state._active_batch_id == queue_id:
-                    _state._active_batch_id = None
-                    _state._batch_start_time = None
-        elif _model_queue_state.get("status") == "failed":
-            # A load error killed the queue — mark leftover PENDING runs as
-            # FAILED so they're not stuck in limbo, then reset to idle so a
-            # new queue can start (previously the state stayed "failed" forever).
-            qid = _model_queue_state.get("queue_id")
-            if qid:
-                with get_db() as db_f:
-                    try:
-                        leftover = db_f.query(Run).filter(
-                            Run.batch_id == qid,
-                            Run.status == "PENDING",
-                        ).all()
-                        for lr in leftover:
-                            lr.status = "FAILED"
-                        if leftover:
-                            db_f.commit()
-                            logger.info(f"Model queue failed: marked {len(leftover)} leftover run(s) as FAILED.")
-                    except Exception as e_f:
-                        logger.error(f"Model queue failed-cleanup DB error: {e_f}")
-            with _model_queue_lock:
-                _model_queue_state["status"] = "idle"
-                _model_queue_state["queue_id"] = None
-                _model_queue_state.pop("run_id", None)
-            with _batch_lock:
-                if _state._active_batch_id == qid:
-                    _state._active_batch_id = None
-                    _state._batch_start_time = None
-        # Per-run control events are one-shot: drop them so a future run with
-        # a reused row id can't inherit a stale halt/pause signal.
-        try:
-            with get_db() as db_ev:
-                ids = [r[0] for r in db_ev.query(Run.id).filter(Run.batch_id == queue_id).all()]
-            with _halt_events_lock:
-                for rid in ids:
-                    _halt_events.pop(rid, None)
-            with _pause_events_lock:
-                for rid in ids:
-                    _pause_events.pop(rid, None)
-        except Exception as e_ev:
-            logger.debug("Model queue control-event cleanup failed: %s", e_ev, exc_info=True)
-        try:
-            _run_async(client.aclose())
-        except Exception as e_close:
-            logger.warning(f"Error closing HTTP client: {e_close}")
-        # Queue finished (completed/halted/failed) — start the next queued
-        # run if one is waiting. The resume drain only fires from benchmark
-        # threads, so the model queue triggers it explicitly.
-        try:
-            from backend.ops.lifecycle import _drain_resume_queue
-            _drain_resume_queue()
-        except Exception:
-            logger.warning("Model queue: resume-queue drain failed", exc_info=True)
+        _cleanup_queue(cfg, client)
 
 
 def start_model_queue(

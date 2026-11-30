@@ -80,9 +80,12 @@ def _get_gpu_counters_typeperf() -> dict:
                         vals.append(abs(float(clean)))
                     except ValueError:
                         pass
-                # Max utilization across all engines (3D, Copy, Compute, etc.)
+                # Max utilization across all engines (3D, Copy, Compute, etc.).
+                # AMD's PDH counter can report values above 100 per engine
+                # (observed 109.19 on an RX 7600 XT), which is physically
+                # impossible — treat anything above 100 as a saturated GPU.
                 if vals:
-                    result["gpu_load"] = round(max(vals), 1)
+                    result["gpu_load"] = round(min(max(max(vals), 0.0), 100.0), 1)
     except Exception as e:
         logger.debug(f"typeperf GPU load failed: {e}")
 
@@ -387,3 +390,18 @@ def get_system_metrics() -> dict:
         fresh = _gather_system_metrics_fresh(cpu_percent=cpu_percent)
         _telemetry_cache = {"last_result": fresh, "cached_at": now}
         return fresh
+
+
+def get_cached_system_metrics() -> dict:
+    """Reuse the shared TTL snapshot without scheduling another gather.
+
+    Read-only consumers (e.g. the run-details telemetry view, which only needs
+    GPU name / VRAM total) should call this rather than ``get_system_metrics``:
+    if poll() just gathered, this returns that same snapshot instead of
+    waiting for the next probe. Falls back to a normal gather on cold start.
+    """
+    with _telemetry_cache_lock:
+        cached = _telemetry_cache.get("last_result")
+        if cached is not None:
+            return dict(cached)
+    return get_system_metrics()

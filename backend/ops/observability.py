@@ -96,26 +96,47 @@ def net_delta(before: Optional[Dict[str, int]], after: Optional[Dict[str, int]])
             for k in ("bytes_sent", "bytes_recv")}
 
 
+# ``classify_error`` used to be a second, drifting taxonomy. It is now a thin
+# adapter: legacy-only markers are checked first, then the canonical classifier
+# from ops.failures decides, then the explicit mapping table there translates
+# its bucket into the stable ``results.error_category`` value. Keeping the
+# mapping in one place is what makes retry filtering and the failure breakdown
+# agree with stored error_category values.
+from backend.ops.failures import (ERROR_CATEGORIES, classify_failure,  # noqa: E402
+                                  error_category_for_failure)
+
+_TRANSPORT_MARKERS = ("connecterror", "no data", "stream", "disconnect", "upstream", "transport")
+_LEGACY_EXTRACTION_MARKERS = ("no json", "fenced", "decode")
+_LEGACY_EXECUTION_MARKERS = ("assertion", "compilation", "test suite")
+_LEGACY_WRONG_ANSWER_MARKERS = ("expected ", "grid mismatch", "mismatch", "score")
+
+# Invariant: the public values produced by this adapter must all be declared.
+assert {"transport", "other"} <= ERROR_CATEGORIES
+
+
 def classify_error(message: Optional[str], exc: Optional[BaseException] = None) -> Optional[str]:
-    """Map a free-text error to a stable bucket for filtering."""
+    """Map a free-text error to a stable ``results.error_category`` value.
+
+    Canonical decisions come from :func:`ops.failures.classify_failure`; the
+    legacy-only markers below preserve the historical ``transport`` bucket
+    (which has no canonical failure-type equivalent) and a few strings the
+    canonical marker lists intentionally do not match.
+    """
     text = f"{message or ''} {type(exc).__name__ if exc else ''}".lower()
     if not text.strip():
         return None
-    if "repetition detected" in text:
-        return "repetition"
-    if "no_answer" in text or "no answer" in text or "empty response" in text:
-        return "no_answer"
-    if any(k in text for k in ("timeout", "timed out", "connecterror", "no data",
-                               "stream", "disconnect", "upstream")):
+    if any(k in text for k in _TRANSPORT_MARKERS):
         return "transport"
-    if any(k in text for k in ("docker", "sandbox", "container", "test suite",
-                               "assertion", "compilation", "traceback")):
-        return "execution"
-    if any(k in text for k in ("no json", "extract", "parse", "decode", "fenced")):
+    if any(k in text for k in _LEGACY_EXTRACTION_MARKERS):
         return "extraction"
-    if any(k in text for k in ("expected ", "grid mismatch", "mismatch", "score")):
+    if any(k in text for k in _LEGACY_EXECUTION_MARKERS):
+        return "execution"
+    if any(k in text for k in _LEGACY_WRONG_ANSWER_MARKERS):
         return "wrong_answer"
-    return "other"
+    bucket = classify_failure(None, text)
+    cat = error_category_for_failure(bucket)
+    assert cat in ERROR_CATEGORIES
+    return cat
 
 
 _INLINE_IMAGE_RE = re.compile(

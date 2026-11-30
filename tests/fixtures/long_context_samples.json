@@ -1,0 +1,30 @@
+[
+  {
+    "task_id": "lcm/single-hop",
+    "category": "single-hop",
+    "context": "During the 2024 retreat the team met Ada in Lisbon and discussed the launch plan.",
+    "question": "Who did the team meet in Lisbon?",
+    "answer": "Ada"
+  },
+  {
+    "task_id": "lcm/multi-hop",
+    "category": "multi-hop",
+    "context": "Ada joined the Berlin office in 2023. The Berlin office shipped the Atlas release in 2025.",
+    "question": "Which release did Ada's office ship?",
+    "answer": "Atlas"
+  },
+  {
+    "task_id": "lcm/temporal",
+    "category": "temporal",
+    "context": "The first draft was written in March. The final version was approved in July.",
+    "question": "When was the final version approved?",
+    "answer": "July"
+  },
+  {
+    "task_id": "lcm/open-domain",
+    "category": "open-domain",
+    "context": "The conference venue was a converted library near the river, three stops from the airport.",
+    "question": "What was the conference venue?",
+    "answer": "a converted library"
+  }
+]

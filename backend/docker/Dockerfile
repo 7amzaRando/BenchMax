@@ -13,7 +13,8 @@
 #   - Python dependencies pinned to the exact versions present in the proven image
 #     (pip freeze of benchmax-sandbox, 2026-11-19) — no resolver drift, no surprise
 #     upgrades on rebuild.
-# Everything that comes over the network is checksummed or pinned.
+# Network artifacts are checksummed or version-pinned where a fixed artifact
+# exists; apt-get below tracks the base image's floating distro repositories.
 
 FROM python:3.11-slim@sha256:b701198cb708b68d9413ca67d6311bd97c9389a2c5fe4da0511fc652642366cd
 
@@ -40,7 +41,7 @@ RUN wget -q https://nodejs.org/dist/v22.23.5/node-v22.23.5-linux-x64.tar.xz -O /
     && echo "cdeb8670a0c81f51b4dc4ac61919f9b1ad917b304bf8221eb939570663d240f8  /tmp/node.tar.xz" | sha256sum -c - \
     && tar -C /usr/local --strip-components=1 -xf /tmp/node.tar.xz \
     && rm /tmp/node.tar.xz \
-    && npm install -g jest@29 @babel/core@7 @babel/preset-env@7 babel-jest@29 \
+    && npm install -g jest@29.7.0 babel-jest@29.7.0 @babel/core@7.29.7 @babel/preset-env@7.29.7 \
     && npm cache clean --force
 
 # ─── Go 1.22.5 — go.dev tarball, SHA256-verified ────────────────────────
@@ -65,6 +66,16 @@ ENV PATH="/opt/cargo/bin:${PATH}"
 # ─── Python packages (BigCodeBench + LiveCodeBench) ─────────────────────
 # Exact pins from the working image (pip freeze, 2026-11-19). Keep layers split
 # so the big pip layer stays cached behind the base image.
+#
+# Prune audit (2026-11-30): all 128 pins were checked against container-side
+# evidence — container_runner.py, the vendored EvalPlus grader, the Docker-
+# marked tests, and every BigCodeBench prompt/test (including `required_packages`).
+# Every pin is either directly imported by a container-side task/executor
+# (e.g. django, flask, keras, gensim, sendgrid, folium, wikipedia, wordcloud,
+# textblob) or is a required transitive dependency of one of those imports
+# (verified via PyPI metadata at the pinned versions). Do not prune further
+# without re-running that evidence scan — removing a "suspicious" library
+# silently fails the BigCodeBench tasks that import it.
 RUN pip install --no-cache-dir \
     absl-py==2.5.0 aniso8601==10.0.1 asgiref==3.12.1 audioread==3.1.0 \
     beautifulsoup4==4.15.0 blake3==1.0.9 blinker==1.9.0 branca==0.8.2 \

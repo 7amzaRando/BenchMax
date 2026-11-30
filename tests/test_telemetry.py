@@ -1,7 +1,7 @@
 """Tests for backend/telemetry/monitor.py — sanitize, shape, cache (all mocked, no hardware)."""
 import time
 from contextlib import contextmanager
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 
 @contextmanager
@@ -183,3 +183,27 @@ class TestWmiStaticCache:
             assert monitor._get_wmi_gpu_static()["gpu_name"] == "Test GPU"
         finally:
             monitor._wmi_static_cache = None
+
+
+class TestTypeperfGpuLoad:
+    """Regression: AMD's PDH engine counter can report >100; utilization is 0-100."""
+
+    @staticmethod
+    def _counters_with(values):
+        from backend.telemetry import monitor
+        header = '"PDH-CSV 4.0)"' + ',"engine"' * len(values)
+        row = '"11/29/2026 16:38:42.429"' + ''.join(f',"{v}"' for v in values)
+        engine_csv = f"{header}\n{row}"
+        # First subprocess call reads GPU engines, second reads adapter memory.
+        with patch.object(monitor.subprocess, "run", side_effect=[
+            Mock(returncode=0, stdout=engine_csv, stderr=""),
+            Mock(returncode=1, stdout="", stderr=""),
+        ]):
+            return monitor._get_gpu_counters_typeperf()
+
+    def test_amd_engine_over_100_is_clamped(self):
+        # RX 7600 XT has been observed reporting 109.193604 for one engine.
+        assert self._counters_with([0.940918, 109.193604, 9.703289])["gpu_load"] == 100.0
+
+    def test_normal_utilization_is_unchanged(self):
+        assert self._counters_with([0.940918, 87.3])["gpu_load"] == 87.3

@@ -186,24 +186,86 @@ def _reset_process_globals():
     _reset_extended_globals()
 
 
-@pytest.fixture
-def mock_client():
-    """A mock LMStudioClient that returns a canned generation response."""
-    client = MagicMock()
-    client.generate_completion = AsyncMock(return_value={
+# ── Production-shaped generation mocks (Audit Protocol Rule 28) ─────────────
+# The historical blind spot was mocks where raw_response == answer_content and
+# thinking was empty — the exact shape that let the runs-67/68 think-block
+# scoring bug ship. These factories produce the shape the real streaming client
+# emits for a reasoning model: the think block lives inside raw_response, the
+# answer is split out, and raw != answer. ``plain_gen_dict`` preserves the old
+# shape for explicit, parametrized "plain output" variants.
+
+GEN_SHAPES = ("think", "plain")
+
+
+def production_gen_dict(answer, thinking=None, tps=50.0, ttft=0.3):
+    """A reasoning-model generation: non-empty think block, raw != answer, thinking_tokens > 0."""
+    thinking = thinking if thinking is not None else (
+        f"Working through the problem carefully before concluding with {answer}."
+    )
+    raw = f"<think>\n{thinking}\n</think>\n\n{answer}"
+    gen = {
         "model_name": "test-model",
-        "raw_response": "The answer is B.",
-        "thinking_content": "",
-        "answer_content": "The answer is B.",
+        "raw_response": raw,
+        "thinking_content": thinking,
+        "answer_content": answer,
         "elapsed_time": 1.5,
-        "ttft": 0.3,
-        "tps": 50.0,
+        "ttft": ttft,
+        "tps": tps,
+        "prompt_tokens": 100,
+        "response_tokens": 20,
+        "thinking_tokens": 120,
+        "answer_tokens": 20,
+        "stream_timed_out": False,
+    }
+    assert gen["raw_response"] != gen["answer_content"]
+    assert gen["thinking_content"] and gen["thinking_tokens"] > 0
+    return gen
+
+
+def plain_gen_dict(answer, tps=50.0, ttft=0.3):
+    """The legacy raw == answer shape, kept for explicit plain-response variants."""
+    return {
+        "model_name": "test-model",
+        "raw_response": answer,
+        "thinking_content": "",
+        "answer_content": answer,
+        "elapsed_time": 1.5,
+        "ttft": ttft,
+        "tps": tps,
         "prompt_tokens": 100,
         "response_tokens": 20,
         "thinking_tokens": 0,
         "answer_tokens": 20,
         "stream_timed_out": False,
-    })
+    }
+
+
+def make_gen(answer, shape="think", thinking=None, tps=50.0, ttft=0.3):
+    """Build a generation dict of the requested shape ('think' or 'plain')."""
+    if shape == "think":
+        return production_gen_dict(answer, thinking=thinking, tps=tps, ttft=ttft)
+    if shape == "plain":
+        return plain_gen_dict(answer, tps=tps, ttft=ttft)
+    raise ValueError(f"unknown gen shape: {shape}")
+
+
+@pytest.fixture(params=GEN_SHAPES)
+def gen_shape(request):
+    """Parametrize a test over both production (think) and legacy (plain) gen shapes."""
+    return request.param
+
+
+@pytest.fixture
+def thinking_gen():
+    """Factory fixture for a production-shaped generation (raw != answer, think block)."""
+    return production_gen_dict
+
+
+@pytest.fixture
+def mock_client():
+    """A mock LMStudioClient returning a production-shaped generation by default."""
+    client = MagicMock()
+    client.generate_completion = AsyncMock(return_value=production_gen_dict("The answer is B."))
     client._rep_disabled = False
     client._repetition_detected = False
     return client

@@ -2,6 +2,7 @@ import logging
 import os
 import sys
 import secrets as _secrets
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from fastapi import FastAPI, Request
@@ -63,18 +64,31 @@ def _build_allowed_hosts() -> set:
 
 _ALLOWED_HOSTS = _build_allowed_hosts()
 
-# In PyInstaller .exe builds, assets live next to the exe or in sys._MEIPASS
-_meipass = getattr(sys, '_MEIPASS', None)
-if _meipass and (Path(_meipass) / "frontend" / "dist").exists():
-    FRONTEND_DIST = Path(_meipass) / "frontend" / "dist"
-elif (ROOT / "frontend" / "dist").exists():
-    FRONTEND_DIST = ROOT / "frontend" / "dist"
-else:
-    # Fallback: look beside the executable
-    exe_dir = Path(sys.argv[0]).parent if getattr(sys, 'frozen', False) else ROOT
-    FRONTEND_DIST = exe_dir / "frontend" / "dist"
-    if not FRONTEND_DIST.exists():
-        FRONTEND_DIST = exe_dir  # try the exe directory itself
+def _resolve_frontend_dist() -> Path:
+    """Resolve the static asset root.
+
+    Only three sources are allowed: an explicit BENCHMAX_FRONTEND_DIR override,
+    the PyInstaller bundle, or the project checkout. There is deliberately NO
+    implicit "directory containing the executable" fallback — that could serve
+    arbitrary files from wherever an exe was launched.
+    """
+    override = (os.environ.get("BENCHMAX_FRONTEND_DIR") or "").strip()
+    if override:
+        path = Path(override).expanduser()
+        logger.info("BENCHMAX_FRONTEND_DIR override: %s", path)
+        return path
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass and (Path(meipass) / "frontend" / "dist").exists():
+        return Path(meipass) / "frontend" / "dist"
+    return ROOT / "frontend" / "dist"
+
+
+FRONTEND_DIST = _resolve_frontend_dist()
+if not getattr(sys, "frozen", False):
+    logger.warning(
+        "Frontend root resolved to %s (set BENCHMAX_FRONTEND_DIR to override)",
+        FRONTEND_DIST,
+    )
 
 app = FastAPI(
     title="BenchMax Core Engine",
@@ -115,6 +129,9 @@ class _LanAuthMiddleware(BaseHTTPMiddleware):
     login screen can detect state and authenticate."""
 
     _OPEN_PREFIXES = ("/api/health", "/api/auth/")
+    # Docs expose the full API surface (including admin-ish endpoints), so
+    # they are behind the same gate as /api/* and /mcp.
+    _GATED_PREFIXES = ("/api/", "/mcp", "/docs", "/redoc", "/openapi.json")
 
     async def dispatch(self, request, call_next):
         from backend import auth as lan_auth
@@ -135,9 +152,9 @@ class _LanAuthMiddleware(BaseHTTPMiddleware):
         if path.startswith(self._OPEN_PREFIXES):
             return await call_next(request)
         # The SPA shell (HTML/JS/CSS) must load so the login screen can
-        # render — it carries no data. All data flows through /api/* and
-        # /mcp, which are gated below.
-        if not path.startswith(("/api/", "/mcp")):
+        # render — it carries no data. All data flows through the gated
+        # prefixes below (/api/*, /mcp, /docs, /redoc, /openapi.json).
+        if not path.startswith(self._GATED_PREFIXES):
             return await call_next(request)
         if not lan_auth.lan_request_allowed(request):
             detail = (
@@ -149,19 +166,47 @@ class _LanAuthMiddleware(BaseHTTPMiddleware):
         return await call_next(request)
 
 
-app.add_middleware(_SecurityHeadersMiddleware)
+# Starlette inserts middleware at index 0, so the LAST added runs outermost.
+# Security headers must wrap the auth gate too, otherwise its 401/403 replies
+# leave the browser without defense-in-depth headers.
 app.add_middleware(_LanAuthMiddleware)
+app.add_middleware(_SecurityHeadersMiddleware)
 
 # BenchMax is a single-process app: batch/queue/halt/progress state lives in
 # process-local memory (backend/ops/state.py) with a bounded run-slot
-# semaphore (MAX_CONCURRENT_RUNS). Do NOT serve with multiple workers
-# (e.g. ``uvicorn --workers 4``) — each worker would split that state and
-# pause/halt/queue commands would only reach one worker's runs.
-if os.environ.get("BENCHMAX_WORKERS", "") not in ("", "1"):
-    logger.warning(
-        "BENCHMAX_WORKERS=%s — BenchMax requires a single worker; "
-        "batch/queue/halt state will split across workers.",
-        os.environ.get("BENCHMAX_WORKERS"),
+# semaphore (MAX_CONCURRENT_RUNS). Multiple workers would split that state,
+# so refuse to start rather than silently misbehaving.
+def _requested_worker_count() -> int | None:
+    """Best-effort detection of an explicit multi-worker invocation."""
+    for name in ("BENCHMAX_WORKERS", "WEB_CONCURRENCY"):
+        raw = (os.environ.get(name) or "").strip()
+        if raw:
+            try:
+                return int(raw)
+            except ValueError:
+                logger.warning("%s=%r is not an integer; ignoring", name, raw)
+    args = list(sys.argv)
+    for i, arg in enumerate(args):
+        if arg == "--workers" and i + 1 < len(args):
+            try:
+                return int(args[i + 1])
+            except ValueError:
+                return None
+        if arg.startswith("--workers="):
+            try:
+                return int(arg.split("=", 1)[1])
+            except ValueError:
+                return None
+    return None
+
+
+_requested_workers = _requested_worker_count()
+if _requested_workers is not None and _requested_workers > 1:
+    raise SystemExit(
+        "BenchMax requires exactly one uvicorn worker (run/batch/queue/halt "
+        f"state is process-local); got {_requested_workers} from "
+        "BENCHMAX_WORKERS / WEB_CONCURRENCY / --workers. "
+        "Start with: uvicorn backend.main:app --host 127.0.0.1 --port 8000"
     )
 
 def _is_retry_pass_run(run) -> bool:
@@ -212,27 +257,41 @@ def _sweep_stale_runs(db) -> tuple[int, int, int]:
     return len(stale) - retry, retry, pending
 
 
-try:
+@asynccontextmanager
+async def _app_lifespan(_app):
+    """Startup/shutdown lifecycle. DB setup happens on server startup, NOT at
+    import time, so importing the app (tests, tooling) never mutates the DB."""
     logger.info("Initializing BenchMax SQLite database...")
-    init_db()
-    with get_db() as db:
-        n_stale, n_retry, n_pending = _sweep_stale_runs(db)
-        db.commit()
-        if n_stale:
-            logger.info(f"Marked {n_stale} stale run(s) as FAILED")
-        if n_retry:
-            logger.info(f"Marked {n_retry} stale retry run(s) as PAUSED")
-        if n_pending:
-            logger.info(f"Marked {n_pending} stale pending run(s) as PAUSED")
     try:
-        from backend.ops.exports import prune_old_exports
-        prune_old_exports()
+        init_db()
+        with get_db() as db:
+            n_stale, n_retry, n_pending = _sweep_stale_runs(db)
+            db.commit()
+            if n_stale:
+                logger.info(f"Marked {n_stale} stale run(s) as FAILED")
+            if n_retry:
+                logger.info(f"Marked {n_retry} stale retry run(s) as PAUSED")
+            if n_pending:
+                logger.info(f"Marked {n_pending} stale pending run(s) as PAUSED")
+        try:
+            from backend.ops.exports import prune_old_exports
+            prune_old_exports()
+        except Exception as e:
+            logger.warning(f"Export prune failed (non-fatal): {e}")
+        # The token is random per process and otherwise never shown. Log it
+        # once so a LAN owner can actually use POST /api/shutdown (print() is
+        # banned in backend code — keep startup output machine-readable).
+        logger.warning("Admin shutdown token (this process only): %s", _admin_token)
+        logger.info("Database initialized successfully. Admin shutdown token logged once at startup.")
     except Exception as e:
-        logger.warning(f"Export prune failed (non-fatal): {e}")
-    logger.info("Database initialized successfully. Admin shutdown token set (shown in startup output only).")
-except Exception as e:
-    logger.error(f"Critical error initializing database: {e}")
-    raise
+        logger.error(f"Critical error initializing database: {e}")
+        raise
+    yield
+
+
+# MCP mounting below wraps this lifespan; installing it here keeps the
+# composition order (DB init -> MCP session manager) correct.
+app.router.lifespan_context = _app_lifespan
 
 @app.get("/api/health")
 def health_check():
@@ -310,8 +369,6 @@ try:
     # so append them directly (mounting would double-prefix to /mcp/mcp).
     # The session manager needs a running task group: provide it via the
     # app lifespan (same pattern as mcp.run() uses internally).
-    from contextlib import asynccontextmanager  # noqa: E402
-
     from mcp_server import mcp as _benchmax_mcp  # noqa: E402
 
     for _route in _benchmax_mcp.streamable_http_app().routes:

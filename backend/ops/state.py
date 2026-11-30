@@ -4,7 +4,10 @@ Extracted from backend/operations.py:27-63 to break the 2307L god-file.
 All queue/batch/telemetry globals live here; other ops modules import from here
 to avoid circular `from backend.operations import X` cycles.
 """
+import statistics
 import threading
+import time
+from typing import Any, Dict
 
 MAX_HISTORY_LEN = 300
 telemetry_history: list[dict] = []
@@ -29,7 +32,7 @@ _pause_events_lock = threading.Lock()
 _EMA_ALPHA = 0.15
 _LB_SUPABASE_KEY = ""
 _LB_API_URL = "https://bcbrrsghpynsvsxdsrjn.supabase.co/rest/v1/leaderboard"
-_batch_lock = threading.Lock()
+_batch_lock = threading.RLock()  # re-entrant: helpers may be called inside `with _batch_lock`
 _halt_events_lock = threading.Lock()
 _telemetry_lock = threading.Lock()
 _active_threads: dict[int, threading.Thread] = {}
@@ -86,6 +89,160 @@ def set_active_batch(batch_id: str | None, start_time: float | None = None) -> N
 def clear_active_batch() -> None:
     """Clear the active batch marker (thread-safe)."""
     set_active_batch(None, None)
+
+
+def get_active_batch() -> tuple[str | None, float | None]:
+    """Consistent (batch_id, start_time) snapshot under one lock acquisition."""
+    with _batch_lock:
+        return _active_batch_id, _batch_start_time
+
+
+def batch_is_active(batch_id: str) -> bool:
+    """True only when ``batch_id`` is the currently marked batch."""
+    with _batch_lock:
+        return _active_batch_id == batch_id
+
+
+# --- Live per-run progress / ETA -------------------------------------------
+# Moved here from benchmarks/base.py so reads (ops.stats) no longer have to
+# import the benchmark layer just to display progress. base.py re-exports all
+# of these names, so existing imports keep working.
+_live_progress: Dict[int, int] = {}
+_live_progress_lock = threading.Lock()
+
+
+def set_live_progress(run_id: int, completed: int) -> None:
+    with _live_progress_lock:
+        _live_progress[run_id] = completed
+
+
+def get_live_progress(run_id: int) -> int | None:
+    with _live_progress_lock:
+        return _live_progress.get(run_id)
+
+
+def clear_live_progress(run_id: int) -> None:
+    _live_progress.pop(run_id, None)
+
+
+def clear_all_live_progress() -> None:
+    with _live_progress_lock:
+        _live_progress.clear()
+
+
+# (monotonic start, index at start) recorded when the run flips to RUNNING.
+_live_started: Dict[int, tuple] = {}
+_live_started_lock = threading.Lock()
+
+
+def set_live_start(run_id: int, index_at_start: int) -> None:
+    with _live_started_lock:
+        _live_started[run_id] = (time.monotonic(), index_at_start)
+
+
+def get_live_start(run_id: int):
+    with _live_started_lock:
+        return _live_started.get(run_id)
+
+
+def clear_live_start(run_id: int) -> None:
+    _live_started.pop(run_id, None)
+
+
+# Rolling display stats; display-only, DB stays the source of truth.
+_live_stats: Dict[int, Dict[str, Any]] = {}
+_live_stats_lock = threading.Lock()
+
+
+def _blank_live_stats() -> Dict[str, Any]:
+    return {
+        "total": 0, "correct": 0,
+        "tps_sum": 0.0, "tps_n": 0,
+        "ttft_sum": 0.0, "ttft_n": 0,
+        "prompt_tps_sum": 0.0, "prompt_tps_n": 0,
+        "think_tk": 0, "resp_tk": 0, "total_tk": 0,
+        "tk_list": [],
+    }
+
+
+def update_live_stats(run_id: int, result_data: Dict[str, Any]) -> None:
+    """Fold one sample's result into the in-memory rolling stats."""
+    sd = result_data.get("scoring_details") or {}
+    if isinstance(sd, dict) and sd.get("skipped"):
+        return  # skipped (no Docker) is not a graded sample
+    tps = float(result_data.get("tps", 0.0) or 0.0)
+    ttft = float(result_data.get("ttft", 0.0) or 0.0)
+    prompt_tokens = int(result_data.get("prompt_tokens", 0) or 0)
+    think = int(result_data.get("thinking_tokens", 0) or 0)
+    resp = int(result_data.get("response_tokens", 0) or 0)
+    with _live_stats_lock:
+        s = _live_stats.get(run_id)
+        if s is None:
+            s = _blank_live_stats()
+            _live_stats[run_id] = s
+        s["total"] += 1
+        if result_data.get("correct"):
+            s["correct"] += 1
+        if tps > 0:
+            s["tps_sum"] += tps
+            s["tps_n"] += 1
+        if ttft > 0:
+            s["ttft_sum"] += ttft
+            s["ttft_n"] += 1
+            if prompt_tokens > 0:
+                s["prompt_tps_sum"] += prompt_tokens / ttft
+                s["prompt_tps_n"] += 1
+        s["think_tk"] += think
+        s["resp_tk"] += resp
+        s["total_tk"] += think + resp
+        s["tk_list"].append(think + resp)
+
+
+def set_live_stats(run_id: int, snapshot: Dict[str, Any]) -> None:
+    """Replace the rolling snapshot (used by resume seeding from committed rows)."""
+    with _live_stats_lock:
+        _live_stats[run_id] = snapshot
+
+
+def get_live_stats(run_id: int) -> Dict[str, Any] | None:
+    with _live_stats_lock:
+        s = _live_stats.get(run_id)
+        return dict(s) if s is not None else None
+
+
+def clear_live_stats(run_id: int) -> None:
+    _live_stats.pop(run_id, None)
+
+
+def clear_all_live_stats() -> None:
+    with _live_stats_lock:
+        _live_stats.clear()
+
+
+def live_stats_to_display(s: Dict[str, Any]) -> Dict[str, Any]:
+    """Shape a live-stats snapshot like the stats dicts poll() renders."""
+    total = int(s["total"])
+    correct = int(s["correct"])
+    avg_tps = round(s["tps_sum"] / s["tps_n"], 1) if s["tps_n"] else 0.0
+    avg_ttft = round(s["ttft_sum"] / s["ttft_n"], 1) if s["ttft_n"] else 0.0
+    avg_prompt_tps = round(s["prompt_tps_sum"] / s["prompt_tps_n"], 1) if s["prompt_tps_n"] else 0.0
+    tk_list = s.get("tk_list") or []
+    return {
+        "avg_tps": avg_tps,
+        "avg_ttft": avg_ttft,
+        "avg_prompt_tps": avg_prompt_tps,
+        "accuracy": round(correct / total * 100, 1) if total else 0.0,
+        "correct": correct,
+        "total": total,
+        "total_tk": int(s["total_tk"]),
+        "think_tk": int(s["think_tk"]),
+        "resp_tk": int(s["resp_tk"]),
+        "avg_tokens": round(s["total_tk"] / total, 1) if total else 0,
+        "median_tokens": round(statistics.median(tk_list), 1) if tk_list else 0.0,
+        # Shape placeholders matching _compute_batch_stats_sql() so mixed-shape
+        # consumers can't KeyError (raw values are not retained in rolling form).
+        "tps_vals": [], "ttft_vals": [], "prompt_tps_vals": [],
+    }
 
 def _queue_skip_model_requested() -> bool:
     with _model_queue_lock:

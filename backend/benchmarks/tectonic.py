@@ -4,6 +4,7 @@ from sqlalchemy.orm import Session
 
 from backend.benchmarks.base import BaseBenchmark
 from backend.benchmarks.scoring import score_sample, answer_text, NO_ANSWER_ERROR
+from backend.config import AGGREGATE_TASK_IDS
 from backend.lm_studio.client import LMStudioClient
 from backend.database import Run, Result
 
@@ -37,41 +38,36 @@ class BenchMaxTectonicBenchmark(BaseBenchmark):
             scoring_details=details,
         )
 
-    async def run_evaluation(self, run_id: int, params: Dict[str, Any]) -> None:
-        await super().run_evaluation(run_id, params)
-
+    def finalize_metrics(self, run_id: int) -> None:
+        """Per-category scores are derived data — store them in run_meta_json."""
         run = self.db.query(Run).filter(Run.id == run_id).first()
-        if run and run.status in ("COMPLETED", "FAILED"):
-            result_rows = self.db.query(Result).filter(Result.run_id == run_id).all()
+        if not run or run.status not in ("COMPLETED", "FAILED"):
+            return
+        result_rows = self.db.query(Result).filter(Result.run_id == run_id).all()
 
-            task_to_cat: Dict[str, str] = {}
-            for s in self.load_dataset():
-                if s.get("task_id"):
-                    task_to_cat[s["task_id"]] = s.get("category", "Knowledge")
+        task_to_cat: Dict[str, str] = {}
+        for s in self.load_dataset():
+            if s.get("task_id"):
+                task_to_cat[s["task_id"]] = s.get("category", "Knowledge")
 
-            # Fixed: dataset uses "Coding" not "Code"; sort for display
-            categories = sorted(["Coding", "Logic/Reasoning", "Instruction Following", "Knowledge", "Tool Calling"])
-            cat_results: Dict[str, list] = {c: [] for c in categories}
+        # Fixed: dataset uses "Coding" not "Code"; sort for display
+        categories = sorted(["Coding", "Logic/Reasoning", "Instruction Following", "Knowledge", "Tool Calling"])
+        cat_results: Dict[str, list] = {c: [] for c in categories}
 
-            for r in result_rows:
-                if r.task_id in ("personal_bms_score", "tectonic_bms_score"):
-                    continue
-                cat = task_to_cat.get(r.task_id, "Knowledge")
-                if cat in cat_results:
-                    cat_results[cat].append(r.correct)
+        for r in result_rows:
+            if r.task_id in AGGREGATE_TASK_IDS:
+                continue
+            cat = task_to_cat.get(r.task_id, "Knowledge")
+            if cat in cat_results:
+                cat_results[cat].append(r.correct)
 
-            category_scores = {}
-            for cat in sorted(categories):
-                scores = cat_results.get(cat, [])
-                cat_score = (sum(scores) / len(scores) * 100) if scores else 0.0
-                category_scores[cat] = round(cat_score, 1)
-            # Ensure sorted for later display
-            category_scores = dict(sorted(category_scores.items()))
+        category_scores = {}
+        for cat in sorted(categories):
+            scores = cat_results.get(cat, [])
+            cat_score = (sum(scores) / len(scores) * 100) if scores else 0.0
+            category_scores[cat] = round(cat_score, 1)
+        category_scores = dict(sorted(category_scores.items()))
 
-            tectonic_metrics = {"category_scores": category_scores}
-            run_params = run.get_parameters()
-            run_params["_tectonic_metrics"] = tectonic_metrics
-            run.set_parameters(run_params)
-            self.db.commit()
-
-            logger.info(f"BenchMax Tectonic completed — {run.total_samples} samples")
+        run.set_meta({"_tectonic_metrics": {"category_scores": category_scores}})
+        self.db.commit()
+        logger.info(f"BenchMax Tectonic completed — {run.total_samples} samples")

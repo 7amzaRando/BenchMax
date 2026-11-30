@@ -34,6 +34,34 @@ jobs:
       id-token: write   # attest-build-provenance: OIDC token for provenance
       attestations: write  # attest-build-provenance: write the attestation
     steps:
+      # Validate untrusted workflow_dispatch inputs BEFORE they reach any shell
+      # or ref. Values are passed through env (never interpolated into run:).
+      - name: Validate dispatch inputs
+        shell: bash
+        env:
+          TAG: ${{ inputs.tag }}
+          NOTES_FILE: ${{ inputs.notes_file }}
+        run: |
+          tag="${TAG:-$GITHUB_REF_NAME}"
+          if [[ ! "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "ERROR: tag '$tag' is not vX.Y.Z" >&2
+            exit 1
+          fi
+          if [ -n "$NOTES_FILE" ]; then
+            case "$NOTES_FILE" in
+              /*|*..*|*\\*|?:*|*://*)
+                echo "ERROR: notes_file must be a workspace-relative path (no '..', no absolute path)" >&2
+                exit 1
+                ;;
+            esac
+            resolved="$(realpath -m -- "$NOTES_FILE")"
+            workspace="$(realpath -m -- "$GITHUB_WORKSPACE")"
+            case "$resolved" in
+              "$workspace"/*) ;;
+              *) echo "ERROR: notes_file resolves outside the workspace" >&2; exit 1 ;;
+            esac
+          fi
+
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ inputs.tag || github.ref }}
@@ -53,7 +81,6 @@ jobs:
 
       - name: Install Python dependencies
         run: |
-          python -m pip install --upgrade pip
           pip install --require-hashes -r backend/requirements.lock
           pip install pyinstaller==6.22.3
         shell: bash
@@ -84,18 +111,27 @@ jobs:
         id: notes
         shell: bash
         env:
+          TAG: ${{ inputs.tag }}
           NOTES_FILE: ${{ inputs.notes_file }}
         run: |
-          TAG="${{ inputs.tag || github.ref_name }}"
-          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
-          if [ -n "$NOTES_FILE" ] && [ -f "$NOTES_FILE" ]; then
-            cp "$NOTES_FILE" release_body.md
-            echo "source=$NOTES_FILE" >> "$GITHUB_OUTPUT"
-          elif [ -f "docs/releases/${TAG}.md" ]; then
-            cp "docs/releases/${TAG}.md" release_body.md
-            echo "source=docs/releases/${TAG}.md" >> "$GITHUB_OUTPUT"
+          tag="${TAG:-$GITHUB_REF_NAME}"
+          # Inputs were validated in the first step; re-check as defence in depth.
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "ERROR: invalid tag" >&2; exit 1; }
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          if [ -n "$NOTES_FILE" ]; then
+            case "$NOTES_FILE" in
+              /*|*..*|*\\*|?:*|*://*) echo "ERROR: unsafe notes_file path" >&2; exit 1 ;;
+            esac
+          fi
+          notes="$NOTES_FILE"
+          if [ -n "$notes" ] && [ -f "$notes" ]; then
+            cp -- "$notes" release_body.md
+            echo "source=$notes" >> "$GITHUB_OUTPUT"
+          elif [ -f "docs/releases/${tag}.md" ]; then
+            cp -- "docs/releases/${tag}.md" release_body.md
+            echo "source=docs/releases/${tag}.md" >> "$GITHUB_OUTPUT"
           else
-            printf '# BenchMax %s\n\nSee CHANGELOG.md for what changed.\n' "$TAG" > release_body.md
+            printf '# BenchMax %s\n\nSee CHANGELOG.md for what changed.\n' "$tag" > release_body.md
             echo "source=fallback" >> "$GITHUB_OUTPUT"
           fi
 

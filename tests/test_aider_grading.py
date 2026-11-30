@@ -166,9 +166,7 @@ class TestAiderNetworkGate:
 
     def test_full_dataset_gates_exactly_three_samples(self):
         """Pins the known-network set: gigasecond, grep, simple-cipher."""
-        import json
-        from pathlib import Path
-        data = json.loads(Path("data/aider_polyglot_full.json").read_text(encoding="utf-8"))
+        data = json.loads((REPO / "data" / "aider_polyglot_full.json").read_text(encoding="utf-8"))
         samples = data if isinstance(data, list) else data.get("samples", [])
         network = {s.get("task_id") for s in samples if docker_executor.aider_sample_needs_network(s)}
         assert network == {"polyglot_rust_gigasecond", "polyglot_rust_grep", "polyglot_rust_simple-cipher"}

@@ -10,7 +10,7 @@ import time
 
 import pandas as pd
 
-from backend.config import ROOT
+from backend.config import AGGREGATE_TASK_IDS, ROOT
 from backend.database import Run, Result, get_db
 from backend.telemetry.monitor import get_system_metrics
 
@@ -119,7 +119,7 @@ def _run_params_for_export(run) -> dict:
 
 # Aggregate pseudo-rows (BenchMax Personal/Lite/Tectonic BMS rollups) are not
 # graded samples — they must never appear as "✅ sample" rows in exports.
-_AGGREGATE_TASK_IDS = frozenset({"personal_bms_score", "lite_bms_score", "tectonic_bms_score"})
+_AGGREGATE_TASK_IDS = AGGREGATE_TASK_IDS
 
 
 def _result_to_export_dict(r, run=None) -> dict:

@@ -4,7 +4,7 @@ Pins the audit fixes: shared state single-source, 201 creates, 404/409/400
 mappings, canonical DELETE /api/runs, per-run live-turn slots, run-slot
 semaphore, shared poll builder, public Docker probes.
 """
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 from httpx import AsyncClient, ASGITransport
@@ -47,6 +47,18 @@ class TestSharedState:
         src = inspect.getsource(ops)
         assert "_halt_events: dict" not in src
         assert "_model_queue_state: dict = {" not in src
+
+    def test_state_mutation_is_shared_behaviourally(self):
+        """Canary above is source-only: prove the two modules share objects at runtime."""
+        import backend.operations as ops
+        import backend.ops.state as st
+        sentinel = object()
+        ops.telemetry_history.append(sentinel)
+        try:
+            assert st.telemetry_history[-1] is sentinel
+            assert ops._halt_events is st._halt_events
+        finally:
+            ops.telemetry_history.pop()
 
 
 class TestStatusCodes:
@@ -173,6 +185,14 @@ class TestDockerProbes:
         head = src.split("DATABASE_URL")[0]
         assert "makedirs" in head
 
+    def test_database_engine_connects_after_import(self):
+        """Behavioural pair: the import-time engine is actually usable."""
+        from sqlalchemy import text
+        import backend.database as dbmod
+        assert (dbmod.ROOT / "records").is_dir()
+        with dbmod.engine.connect() as conn:
+            assert conn.execute(text("select 1")).scalar() == 1
+
     def test_public_probes_exist(self):
         from backend.sandbox.docker_executor import (
             is_docker_available, is_sandbox_usable)
@@ -185,6 +205,14 @@ class TestDockerProbes:
         src = inspect.getsource(livebench.LiveBenchBenchmark._docker_usable)
         assert "is_sandbox_usable" in src
         assert "_docker_available" not in src
+
+    def test_livebench_docker_usable_delegates_to_public_probe(self):
+        """Behavioural pair: patch the public probe and observe the call."""
+        from backend.benchmarks import livebench
+        with patch("backend.sandbox.docker_executor.is_sandbox_usable", return_value=False) as probe:
+            bench = livebench.LiveBenchBenchmark(MagicMock(), MagicMock(), quick_test=True)
+            assert bench._docker_usable() is False
+        assert probe.called
 
 
 class TestServiceLayer:

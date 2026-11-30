@@ -38,6 +38,18 @@ def _fixture(name: str) -> list[dict]:
     return json.loads((FIX / name).read_text(encoding="utf-8"))
 
 
+def _filtered_fixture(name: str, strategy: str, phase: str) -> list[dict]:
+    """Collection-time filter: only the rows a class asserts are parametrized.
+
+    Previously every row was parametrized and the test body called
+    ``pytest.skip`` for unrelated rows, so a new row with the wrong strategy
+    silently skipped instead of being checked. Filtering here makes any new
+    row of the asserted class show up as a real test (or fail collection).
+    """
+    return [row for row in _fixture(name)
+            if row.get("strategy") == strategy and _phase(row) == phase]
+
+
 def _phase(row: dict) -> str:
     phase = row.get("phase")
     return phase if phase in ("reasoning", "content") else "content"
@@ -71,6 +83,15 @@ class TestFixturesUseAbortRegion:
                     f"scripts/build_anti_loop_fixtures.py"
                 )
 
+    def test_each_asserted_class_has_rows(self):
+        """No class may silently vanish from parametrization (Rule 25/33)."""
+        assert _filtered_fixture("false_positives.json", "D", "reasoning"), (
+            "no D-in-reasoning fixture rows — the suppression invariant is untested"
+        )
+        assert _filtered_fixture("false_positives.json", "A", "reasoning"), (
+            "no A-in-reasoning fixture rows — the restatement invariant is untested"
+        )
+
 
 class TestGenuineLoopsDetected:
     @pytest.mark.parametrize(
@@ -86,13 +107,10 @@ class TestGenuineLoopsDetected:
 class TestReasoningDFalsePositivesSuppressed:
     """Strategy D is off in the reasoning phase (2026-11-25 fix)."""
 
-    @pytest.mark.parametrize(
-        "row", _fixture("false_positives.json"),
-        ids=[r["result_id"] for r in _fixture("false_positives.json")],
-    )
+    _rows = _filtered_fixture("false_positives.json", "D", "reasoning")
+
+    @pytest.mark.parametrize("row", _rows, ids=[r["result_id"] for r in _rows])
     def test_old_code_flags_new_code_does_not(self, row):
-        if row.get("strategy") != "D" or row.get("phase") != "reasoning":
-            pytest.skip("only the D-in-reasoning class was changed by the fix")
         text, phase = row["abort_tail"], "reasoning"
         assert _detect(text, phase, old_d=True), (
             f"pre-fix detector no longer flags {row['result_id']} — the fixture "
@@ -111,13 +129,10 @@ class TestReasoningARestatementsSuppressed:
     (moved to ``genuine_loops.json``), so this only removes single restatements.
     """
 
-    @pytest.mark.parametrize(
-        "row", _fixture("false_positives.json"),
-        ids=[r["result_id"] for r in _fixture("false_positives.json")],
-    )
+    _rows = _filtered_fixture("false_positives.json", "A", "reasoning")
+
+    @pytest.mark.parametrize("row", _rows, ids=[r["result_id"] for r in _rows])
     def test_old_code_flags_new_code_does_not(self, row):
-        if row.get("strategy") != "A" or row.get("phase") != "reasoning":
-            pytest.skip("only the A-in-reasoning class is asserted here")
         text = row["abort_tail"]
         assert _detect(text, "reasoning", old_a=True), (
             f"pre-fix detector no longer flags {row['result_id']} — the fixture "

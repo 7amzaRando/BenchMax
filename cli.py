@@ -10,6 +10,9 @@ Usage:
     py cli.py results --run-id 1
 """
 import argparse
+import base64
+import ctypes
+import getpass
 import json
 import sys
 import time
@@ -20,8 +23,8 @@ from pathlib import Path
 CLI_CONFIG = Path(__file__).parent / ".cli_config.json"
 try:
     from backend.version import __version__ as VERSION
-except Exception:
-    VERSION = "3.0.0"
+except ImportError:
+    VERSION = "unknown"
 
 try:
     import httpx
@@ -34,6 +37,91 @@ except ImportError:
 DEFAULT_BASE = os.environ.get("BENCHMAX_URL", "http://127.0.0.1:8000")
 _json_mode = False
 _verbose_mode = False
+
+
+# ── DPAPI at-rest protection for the saved api_key ───────────────────────────
+# Kept self-contained so the CLI needs no backend imports. On Windows the
+# ciphertext is tied to the current user/machine; elsewhere (or on failure) we
+# fall back to plaintext with a clear WARNING. The prefix distinguishes wrapped
+# values from legacy plaintext so both formats remain readable.
+_DPAPI_PREFIX = "BMDPAPI1:"
+_CRYPTPROTECT_UI_FORBIDDEN = 0x1
+
+
+class _DATA_BLOB(ctypes.Structure):
+    _fields_ = [("cbData", ctypes.c_ulong),
+                ("pbData", ctypes.POINTER(ctypes.c_char))]
+
+
+def _crypt32():
+    if os.name != "nt":
+        return None
+    try:
+        return ctypes.WinDLL("crypt32", use_last_error=True)
+    except Exception:
+        return None
+
+
+def _local_free(ptr):
+    """LocalFree is exported by kernel32, not crypt32."""
+    try:
+        ctypes.WinDLL("kernel32", use_last_error=True).LocalFree(ptr)
+    except Exception:
+        pass
+
+
+def _protect_secret(value):
+    """Return (stored_value, protected). Never logs the value itself."""
+    if not value:
+        return value, False
+    dll = _crypt32()
+    if dll is not None:
+        try:
+            data = value.encode("utf-8")
+            buf = ctypes.create_string_buffer(data)
+            src = _DATA_BLOB(len(data), ctypes.cast(buf, ctypes.POINTER(ctypes.c_char)))
+            dst = _DATA_BLOB()
+            ok = dll.CryptProtectData(ctypes.byref(src), None, None, None, None,
+                                      _CRYPTPROTECT_UI_FORBIDDEN, ctypes.byref(dst))
+            if not ok:
+                raise ctypes.WinError(ctypes.get_last_error())
+            try:
+                raw = ctypes.string_at(dst.pbData, dst.cbData)
+            finally:
+                _local_free(dst.pbData)
+            return _DPAPI_PREFIX + base64.b64encode(raw).decode("ascii"), True
+        except Exception as e:
+            print(f"Warning: DPAPI protection unavailable ({type(e).__name__}); "
+                  "falling back to plaintext for the saved API key.", file=sys.stderr)
+    print("Warning: API key will be stored in PLAINTEXT (DPAPI unavailable); "
+          "secure the config file manually.", file=sys.stderr)
+    return value, False
+
+
+def _read_secret(stored):
+    """Read a wrapped or legacy-plaintext secret."""
+    if not stored or not stored.startswith(_DPAPI_PREFIX):
+        return stored or ""
+    dll = _crypt32()
+    if dll is None:
+        return ""
+    try:
+        raw = base64.b64decode(stored[len(_DPAPI_PREFIX):])
+        buf = ctypes.create_string_buffer(raw)
+        src = _DATA_BLOB(len(raw), ctypes.cast(buf, ctypes.POINTER(ctypes.c_char)))
+        dst = _DATA_BLOB()
+        ok = dll.CryptUnprotectData(ctypes.byref(src), None, None, None, None,
+                                    _CRYPTPROTECT_UI_FORBIDDEN, ctypes.byref(dst))
+        if not ok:
+            raise ctypes.WinError(ctypes.get_last_error())
+        try:
+            return ctypes.string_at(dst.pbData, dst.cbData).decode("utf-8")
+        finally:
+            _local_free(dst.pbData)
+    except Exception as e:
+        print(f"Warning: could not decrypt saved API key ({type(e).__name__}).",
+              file=sys.stderr)
+        return ""
 
 
 # ── color helpers ────────────────────────────────────────────────────────────
@@ -57,21 +145,57 @@ def _bold(t): return _color(t, "1")
 def _load_config() -> dict:
     if CLI_CONFIG.exists():
         try:
-            return json.loads(CLI_CONFIG.read_text())
+            cfg = json.loads(CLI_CONFIG.read_text())
+            if isinstance(cfg, dict) and "api_key" in cfg:
+                cfg["api_key"] = _read_secret(cfg["api_key"])  # legacy plaintext still works
+            return cfg
         except Exception:
             pass
     return {}
 
 
-def _save_config(data: dict):
+def _harden_secret_file(path, *, protected: bool = True) -> None:
+    """Best-effort restriction for the CLI config file.
+
+    chmod(0600) is largely ineffective on NTFS; try icacls for the current
+    user only (guarded subprocess, no shell, no secret values in args/logs).
+    When DPAPI protected the key, no plaintext WARNING is needed; otherwise
+    say so plainly rather than pretending the key is protected.
+    """
     try:
-        CLI_CONFIG.write_text(json.dumps(data, indent=2))
-        try:
-            os.chmod(CLI_CONFIG, 0o600)
-        except Exception:
-            pass
+        os.chmod(path, 0o600)
     except Exception:
         pass
+    if os.name == "nt":
+        try:
+            user = os.environ.get("USERDOMAIN", "") + "\\" + os.environ.get("USERNAME", "")
+            if not user.strip("\\"):
+                user = getpass.getuser()
+            subprocess.run(
+                ["icacls", str(path), "/inheritance:r", "/grant:r", f'"{user}":(R,W)'],
+                capture_output=True, timeout=10, check=False,
+            )
+        except Exception:
+            print(f"Warning: could not restrict Windows ACL on {path}; "
+                  "secure it manually.", file=sys.stderr)
+    if not protected:
+        print(f"Warning: {path} stores the API key in PLAINTEXT.", file=sys.stderr)
+
+
+def _save_config(data: dict) -> bool:
+    """Persist CLI settings. Returns True only when the write really succeeded."""
+    try:
+        stored = dict(data)
+        protected = True
+        if stored.get("api_key"):
+            stored["api_key"], protected = _protect_secret(stored["api_key"])
+        CLI_CONFIG.write_text(json.dumps(stored, indent=2))
+        _harden_secret_file(CLI_CONFIG, protected=protected)
+        return True
+    except Exception as e:
+        print(f"Warning: could not save CLI config {CLI_CONFIG}: {e}",
+              file=sys.stderr)
+        return False
 
 
 def _get_saved_url() -> str:
@@ -94,6 +218,15 @@ def _redacted(body):
     if not isinstance(body, dict):
         return body
     return {k: ("****" if k.lower() in _SENSITIVE_KEYS else v) for k, v in body.items()}
+
+
+def _error_detail(e, limit: int = 200) -> str:
+    """Extract a short, bounded error detail from an httpx.HTTPStatusError."""
+    try:
+        detail = e.response.json().get("detail", "")
+    except Exception:
+        detail = e.response.text
+    return str(detail)[:limit]
 
 
 def _post(c, path, body=None):
@@ -332,7 +465,14 @@ def cmd_connect(args):
         cfg["api_url"] = args.url
         if args.api_key:
             cfg["api_key"] = args.api_key
-        _save_config(cfg)
+        saved = _save_config(cfg)
+        # Connect succeeded regardless of local persistence — report both.
+        if _json_mode:
+            d = dict(d)
+            d["config_saved"] = saved
+        elif not saved:
+            print("Warning: connected, but CLI settings were not saved.",
+                  file=sys.stderr)
         _out(d)
 
 
@@ -733,12 +873,7 @@ def cmd_cancel_resume(args):
         try:
             _out(_post(c, f"/api/run/{args.run_id}/cancel-resume"))
         except httpx.HTTPStatusError as e:
-            detail = ""
-            try:
-                detail = e.response.json().get("detail", "")
-            except Exception:
-                detail = e.response.text
-            sys.exit(f"Error: {detail or e}")
+            sys.exit(f"Error: {_error_detail(e) or e}")
 
 
 def cmd_queue_move(args):
@@ -746,12 +881,7 @@ def cmd_queue_move(args):
         try:
             _out(_post(c, f"/api/resume-queue/{args.run_id}/move", {"direction": args.direction}))
         except httpx.HTTPStatusError as e:
-            detail = ""
-            try:
-                detail = e.response.json().get("detail", "")
-            except Exception:
-                detail = e.response.text
-            sys.exit(f"Error: {detail or e}")
+            sys.exit(f"Error: {_error_detail(e) or e}")
 
 
 def cmd_resume(args):
@@ -1217,13 +1347,8 @@ def main():
     except httpx.ConnectError:
         sys.exit(f"Cannot connect to {args.server}. Is BenchMax running?")
     except httpx.HTTPStatusError as e:
-        detail = ""
-        try:
-            detail = e.response.json().get("detail", "")
-        except Exception:
-            detail = e.response.text[:200]
         endpoint = str(e.request.url) if hasattr(e, "request") else ""
-        sys.exit(f"HTTP {e.response.status_code} {endpoint}: {detail}")
+        sys.exit(f"HTTP {e.response.status_code} {endpoint}: {_error_detail(e)}")
     except KeyboardInterrupt:
         print("\nInterrupted.")
     except SystemExit:
