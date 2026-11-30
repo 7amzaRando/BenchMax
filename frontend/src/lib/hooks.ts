@@ -1,7 +1,7 @@
-import { useEffect, useRef } from 'react'
+import { useEffect, useRef, type RefObject } from 'react'
 import * as api from './api'
-import type { PollResponse } from './api'
-import { useApp } from './context'
+import type { HardwareMetrics, PollResponse } from './api'
+import { useAppDispatch, useAppSelector, useAppStore } from './context'
 import { isDarkTheme, THEME_STORAGE_KEY, LAST_DARK_KEY, LAST_LIGHT_KEY } from './themes'
 import { useToast } from '@/components/ui/toast-provider'
 
@@ -14,6 +14,26 @@ function sanitizeStatusMd(s: string): string {
 
 const ACTIVE_RUN_STATUSES = /^(RUNNING|PAUSED|PENDING|QUEUED)$/
 const TERMINAL_RUN_STATUSES = /^(COMPLETED|FAILED|HALTED)$/
+/** Dedupe sets only need to remember recent terminal events — never grow forever. */
+export const NOTIFY_DEDUPE_MAX = 200
+
+function addCapped(set: Set<string>, key: string) {
+  set.add(key)
+  if (set.size > NOTIFY_DEDUPE_MAX) {
+    const oldest = set.values().next().value
+    if (oldest !== undefined) set.delete(oldest)
+  }
+}
+
+/** One hardware-history point from either telemetry source (SSE tick or REST). */
+export function hardwareTickFromMetrics(m: HardwareMetrics) {
+  return {
+    cpu: m.cpu_percent || 0,
+    ram: m.ram_percent || 0,
+    gpu: m.gpu_available ? (m.gpu_load || 0) : 0,
+    vram: m.gpu_available ? (m.vram_percent || 0) : 0,
+  }
+}
 
 /**
  * Prefer poll's structured `run_progress.status`. Older payloads only carried
@@ -50,18 +70,27 @@ function fireRunNotification(
  * Updates runStatus + sparkData via context dispatch.
  */
 export function useRunPolling() {
-  const { state, dispatch } = useApp()
+  const store = useAppStore()
+  const dispatch = useAppDispatch()
   const { toast } = useToast()
-  const { activeRunId, activeBatchId } = state
+  // Subscribe only to values the polling loop actually acts on. Hardware ticks
+  // change sparkData/runStatus but must not re-render the whole app shell.
+  const activeRunId = useAppSelector(s => s.activeRunId)
+  const activeBatchId = useAppSelector(s => s.activeBatchId)
+  const runPollMs = useAppSelector(s => s.settings.runPollMs)
+  const notifyOnRunComplete = useAppSelector(s => s.settings.notifyOnRunComplete)
+  const telemetryPaused = useAppSelector(s => s.telemetryPaused)
   const mountedRef = useRef(true)
-  const sparkDataRef = useRef(state.sparkData)
   const activeRunIdRef = useRef(activeRunId)
   const activeBatchIdRef = useRef(activeBatchId)
-  const runPollMsRef = useRef(state.settings.runPollMs)
-  const notifyOnRunCompleteRef = useRef(state.settings.notifyOnRunComplete)
+  const runPollMsRef = useRef(runPollMs)
+  const notifyOnRunCompleteRef = useRef(notifyOnRunComplete)
+  const telemetryPausedRef = useRef(telemetryPaused)
   const toastRef = useRef(toast)
   const notifiedRunsRef = useRef(new Set<string>())
   const notifiedBatchesRef = useRef(new Set<string>())
+  /** Set by the SSE loop; the id-change effect calls it to reconnect promptly. */
+  const reconnectRef = useRef<(() => void) | null>(null)
 
   useEffect(() => {
     mountedRef.current = true
@@ -69,20 +98,30 @@ export function useRunPolling() {
   }, [])
 
   useEffect(() => {
-    sparkDataRef.current = state.sparkData
     activeRunIdRef.current = activeRunId
     activeBatchIdRef.current = activeBatchId
-    runPollMsRef.current = Math.min(10000, Math.max(1000, state.settings.runPollMs || 3000))
-    notifyOnRunCompleteRef.current = state.settings.notifyOnRunComplete
+    runPollMsRef.current = Math.min(10000, Math.max(1000, runPollMs || 3000))
+    notifyOnRunCompleteRef.current = notifyOnRunComplete
+    telemetryPausedRef.current = telemetryPaused
     toastRef.current = toast
   })
 
   useEffect(() => {
-    function handlePollData(data: PollResponse) {
+    // SSE payloads carry the same telemetry dict as GET /api/telemetry, so the
+    // hardware chart is fed from the stream tick and the separate 3s HTTP
+    // poller stands down (see useHardwarePolling). REST-only mode still uses
+    // its own hardware tick; never append from both sources at once.
+    function handlePollData(data: PollResponse, source: 'sse' | 'http') {
       if (!mountedRef.current) return
       dispatch({ type: 'SET_RUN_STATUS', payload: data })
       if (data.telemetry) {
-        dispatch({ type: 'SET_SPARK_DATA', payload: [...sparkDataRef.current.slice(-14), {
+        if (source === 'sse' && !telemetryPausedRef.current) {
+          dispatch({ type: 'APPEND_HARDWARE_TICK', payload: hardwareTickFromMetrics(data.telemetry) })
+        }
+        // Read the latest spark history from the store instead of keeping a
+        // render-time copy: a hardware tick must not re-render this hook.
+        const currentSparks = store.getSnapshot().sparkData
+        dispatch({ type: 'SET_SPARK_DATA', payload: [...currentSparks.slice(-14), {
           cpu: data.telemetry.cpu_percent || 0,
           gpu: data.telemetry.gpu_available ? (data.telemetry.gpu_load || 0) : 0,
         }] })
@@ -163,12 +202,12 @@ export function useRunPolling() {
           ? `run:${terminalRunId}:${terminal}`
           : `run:${trackedBatchId ?? 'single'}:${terminal}:${rp.active_task || rp.accuracy || ''}`
         if (!notifiedRunsRef.current.has(key)) {
-          notifiedRunsRef.current.add(key)
+          addCapped(notifiedRunsRef.current, key)
           if (terminalRunId != null) {
             // Also record the id-less fallback key: the idle-clear above drops
             // activeRunId, so a repeat of the same terminal poll would otherwise
             // re-notify under the fallback key.
-            notifiedRunsRef.current.add(`run:${trackedBatchId ?? 'single'}:${terminal}:${rp.active_task || rp.accuracy || ''}`)
+            addCapped(notifiedRunsRef.current, `run:${trackedBatchId ?? 'single'}:${terminal}:${rp.active_task || rp.accuracy || ''}`)
           }
           if (notifyOnRunCompleteRef.current) {
             const label = terminalRunId != null ? `Run #${terminalRunId}` : 'Run'
@@ -186,7 +225,7 @@ export function useRunPolling() {
         const bprog = data.batch_progress
         if (bprog.completed != null && bprog.total != null && bprog.total > 0 && bprog.completed >= bprog.total) {
           if (!notifiedBatchesRef.current.has(trackedBatchId)) {
-            notifiedBatchesRef.current.add(trackedBatchId)
+            addCapped(notifiedBatchesRef.current, trackedBatchId)
             if (notifyOnRunCompleteRef.current) {
               fireRunNotification({
                 title: 'BenchMax — Batch finished',
@@ -202,7 +241,10 @@ export function useRunPolling() {
 
     let es: EventSource | null = null
     let pollInterval: ReturnType<typeof setInterval> | null = null
+    let watchdog: ReturnType<typeof setTimeout> | null = null
     let useSSE = typeof EventSource !== 'undefined'
+    let lastRunId: number | null = activeRunIdRef.current
+    let lastBatchId: string | null = activeBatchIdRef.current
     // SSE failure backoff: each consecutive onerror doubles the cooldown
     // (1s → 2s → 4s … 60s cap). If SSE never connects at all (e.g. the
     // server is LAN-gated and EventSource can't send the Bearer token),
@@ -213,6 +255,28 @@ export function useRunPolling() {
     let sseDisabled = false
     let sseCooldownUntil = 0
 
+    function clearWatchdog() {
+      if (watchdog) { clearTimeout(watchdog); watchdog = null }
+    }
+
+    /** Only scheduled during reconnect/error windows — never a forever-1s tick. */
+    function scheduleSseRetry(delayMs = 0) {
+      clearWatchdog()
+      const wait = Math.max(delayMs, sseCooldownUntil - Date.now(), 0)
+      watchdog = setTimeout(() => {
+        watchdog = null
+        if (!mountedRef.current || !useSSE || sseDisabled || document.hidden) return
+        if (!es && Date.now() >= sseCooldownUntil) startSSE()
+      }, wait)
+    }
+
+    function fallbackToPolling() {
+      es?.close(); es = null
+      if (pollInterval) { clearInterval(pollInterval); pollInterval = null }
+      startPollFallback()
+      dispatch({ type: 'SET_SSE_ACTIVE', payload: false })
+    }
+
     function startPollFallback() {
       if (pollInterval) return
       pollInterval = setInterval(async () => {
@@ -222,7 +286,7 @@ export function useRunPolling() {
         // so this client can discover CLI/MCP-started runs.
         try {
           const data = await api.poll(curRunId || undefined)
-          handlePollData(data)
+          handlePollData(data, 'http')
         } catch (err) {
           console.warn('Poll failed:', err)
         }
@@ -234,6 +298,8 @@ export function useRunPolling() {
       if (Date.now() < sseCooldownUntil) return
       if (es) { es.close(); es = null }
       const curRunId = activeRunIdRef.current
+      lastRunId = curRunId
+      lastBatchId = activeBatchIdRef.current
       // SSE also connects when idle (no active_run_id query) — the stream
       // payload includes active_runs for external-run discovery.
       try {
@@ -242,30 +308,63 @@ export function useRunPolling() {
         es.onmessage = (ev) => {
           try {
             const data = JSON.parse(ev.data) as PollResponse
+            // Healthy stream: no watchdog needed and HTTP hardware polling
+            // stands down because this payload carries the telemetry tick.
+            clearWatchdog()
             sseFailCount = 0
             sseConnectedOnce = true
-            handlePollData(data)
+            dispatch({ type: 'SET_SSE_ACTIVE', payload: true })
+            handlePollData(data, 'sse')
           } catch { /* ignore parse */ }
         }
+        // The backend sends `event: error\ndata: {"error":"poll failed"}` when
+        // its own poll fails. Named events fire neither `onmessage` nor the
+        // built-in `onerror`, so without this listener the stream silently
+        // stalls with sseActive=true and no REST fallback.
+        es.addEventListener('error', (ev: Event) => {
+          const raw = (ev as MessageEvent<string>).data
+          if (typeof raw !== 'string' || !raw.trim()) {
+            // No payload — a transport error (the browser fires onerror too).
+            // Leave it to the built-in backoff path; don't double-handle it.
+            return
+          }
+          // Server-reported failure: switch to REST now. Do not run the
+          // transport backoff/disable logic — the stream itself was healthy.
+          fallbackToPolling()
+        })
         es.onerror = () => {
-          es?.close(); es = null
-          if (pollInterval) { clearInterval(pollInterval); pollInterval = null }
-          startPollFallback()
+          fallbackToPolling()
           sseFailCount += 1
           if (sseFailCount >= 5 && !sseConnectedOnce) {
             // SSE never worked here — settle on polling for the session.
             if (!sseDisabled) {
               sseDisabled = true
+              clearWatchdog()
               console.info('Live stream unavailable (SSE never connected) — using polling.')
             }
             return
           }
           const backoff = Math.min(60000, 1000 * 2 ** Math.min(sseFailCount - 1, 6))
           sseCooldownUntil = Date.now() + backoff
-          // Retry SSE after the backoff elapses (driven by the 1s watchdog).
+          scheduleSseRetry(backoff)
         }
       } catch {
+        dispatch({ type: 'SET_SSE_ACTIVE', payload: false })
         startPollFallback()
+      }
+    }
+
+    // Reconnect with a new active_run_id immediately on run/batch switch —
+    // driven by the id-change effect below, not a perpetual interval.
+    reconnectRef.current = () => {
+      if (!useSSE || sseDisabled || !mountedRef.current || document.hidden) return
+      const curRun = activeRunIdRef.current
+      const curBatch = activeBatchIdRef.current
+      if (es && (curRun !== lastRunId || curBatch !== lastBatchId)) {
+        es.close(); es = null
+        startSSE()
+      } else if (!es) {
+        scheduleSseRetry(0)
       }
     }
 
@@ -273,6 +372,8 @@ export function useRunPolling() {
     const onVis = () => {
       if (document.hidden) {
         es?.close(); es = null
+        clearWatchdog()
+        dispatch({ type: 'SET_SSE_ACTIVE', payload: false })
         if (pollInterval) { clearInterval(pollInterval); pollInterval = null }
       } else if (useSSE) {
         if (pollInterval) { clearInterval(pollInterval); pollInterval = null }
@@ -280,7 +381,10 @@ export function useRunPolling() {
         // SSE was closed while hidden; if it cannot come back up (e.g. the
         // server is LAN-gated and EventSource can't carry the Bearer token),
         // restart the 3s poll instead of stalling all live updates.
-        if (!es) startPollFallback()
+        if (!es) {
+          startPollFallback()
+          scheduleSseRetry(0)
+        }
       } else {
         // Non-SSE environments (no EventSource): restore the poll too.
         startPollFallback()
@@ -292,41 +396,27 @@ export function useRunPolling() {
     if (useSSE) startSSE()
     else startPollFallback()
 
-    // Reconnect SSE when activeRunId/BatchId changes (poll for change every 1s)
-    let lastRunId: number | null = activeRunIdRef.current
-    let lastBatchId: string | null = activeBatchIdRef.current
-    const watchInterval = setInterval(() => {
-      if (!useSSE || sseDisabled || !mountedRef.current) return
-      const curRun = activeRunIdRef.current
-      const curBatch = activeBatchIdRef.current
-      // Detect run/batch switch → reconnect SSE with new active_run_id
-      if (es && (curRun !== lastRunId || curBatch !== lastBatchId)) {
-        es.close(); es = null
-        lastRunId = curRun; lastBatchId = curBatch
-        if (!document.hidden) startSSE()
-        return
-      }
-      lastRunId = curRun; lastBatchId = curBatch
-      if (!es && !document.hidden) {
-        startSSE()
-      }
-    }, 1000)
-
     return () => {
+      reconnectRef.current = null
       document.removeEventListener('visibilitychange', onVis)
+      clearWatchdog()
       if (es) es.close()
       if (pollInterval) clearInterval(pollInterval)
-      clearInterval(watchInterval)
     }
   }, [])
+
+  useEffect(() => {
+    reconnectRef.current?.()
+  }, [activeRunId, activeBatchId])
 }
 
 /**
  * Server health check polling — runs every 30s.
  */
 export function useHealthPolling() {
-  const { state, dispatch } = useApp()
-  const healthPollMs = Math.min(120000, Math.max(15000, state.settings.healthPollMs || 30000))
+  const dispatch = useAppDispatch()
+  const configuredMs = useAppSelector(s => s.settings.healthPollMs)
+  const healthPollMs = Math.min(120000, Math.max(15000, configuredMs || 30000))
 
   useEffect(() => {
     const check = async () => {
@@ -349,13 +439,14 @@ export function useHealthPolling() {
  * not the global hardware polling, so switching internal tabs never stops collection.
  */
 export function useVisibilityPause() {
-  const { state, dispatch } = useApp()
+  const dispatch = useAppDispatch()
+  const telemetryPaused = useAppSelector(s => s.telemetryPaused)
   // Auto-pause (tab hidden) is tracked separately from a manual pause —
   // whichever way the pause was dispatched, state is the source of truth.
-  const pausedRef = useRef(state.telemetryPaused)
+  const pausedRef = useRef(telemetryPaused)
   const autoPausedRef = useRef(false)
 
-  useEffect(() => { pausedRef.current = state.telemetryPaused }, [state.telemetryPaused])
+  useEffect(() => { pausedRef.current = telemetryPaused }, [telemetryPaused])
 
   const setTelemetryPaused = (paused: boolean) => {
     dispatch({ type: 'SET_TELEMETRY_PAUSED', payload: paused })
@@ -383,35 +474,34 @@ export function useVisibilityPause() {
 }
 
 /**
- * Global hardware telemetry polling — runs every 3s regardless of which BenchMax tab is active.
- * Persists history in context so Hardware tab never resets when you navigate away.
- * Respects user-initiated pause (telemetryPaused) but ignores internal tab switches.
+ * Hardware telemetry history — SSE-fed when the live stream is healthy,
+ * HTTP-polled only as a fallback (REST-only mode / SSE unavailable).
+ * Persists history in context so the Hardware tab never resets on navigation.
+ * Respects user-initiated pause but ignores internal tab switches.
  */
 export function useHardwarePolling() {
-  const { state, dispatch } = useApp()
-  const pausedRef = useRef(state.telemetryPaused)
+  const dispatch = useAppDispatch()
+  const telemetryPaused = useAppSelector(s => s.telemetryPaused)
+  const sseActive = useAppSelector(s => s.sseActive)
+  const configuredMs = useAppSelector(s => s.settings.hardwarePollMs)
+  const pausedRef = useRef(telemetryPaused)
   const mountedRef = useRef(true)
-  const hardwarePollMs = Math.min(30000, Math.max(1000, state.settings.hardwarePollMs || 3000))
+  const hardwarePollMs = Math.min(30000, Math.max(1000, configuredMs || 3000))
 
-  useEffect(() => { pausedRef.current = state.telemetryPaused }, [state.telemetryPaused])
+  useEffect(() => { pausedRef.current = telemetryPaused }, [telemetryPaused])
   useEffect(() => { mountedRef.current = true; return () => { mountedRef.current = false } }, [])
 
   useEffect(() => {
+    // SSE payloads already carry telemetry (useRunPolling appends the tick) —
+    // a second HTTP poller here would double every chart point.
+    if (sseActive) return
     let lastWarn = 0
     const tick = async () => {
       if (!mountedRef.current || pausedRef.current) return
       try {
         const t = await api.getTelemetry()
         if (!mountedRef.current || pausedRef.current) return
-        dispatch({
-          type: 'APPEND_HARDWARE_TICK',
-          payload: {
-            cpu: t.cpu_percent || 0,
-            ram: t.ram_percent || 0,
-            gpu: t.gpu_available ? (t.gpu_load || 0) : 0,
-            vram: t.gpu_available ? (t.vram_percent || 0) : 0,
-          },
-        })
+        dispatch({ type: 'APPEND_HARDWARE_TICK', payload: hardwareTickFromMetrics(t) })
       } catch (err) {
         // Telemetry failing silently hides a broken backend — warn, but at
         // most once per 30s so the console isn't flooded.
@@ -424,7 +514,7 @@ export function useHardwarePolling() {
     tick()
     const id = setInterval(tick, hardwarePollMs)
     return () => clearInterval(id)
-  }, [dispatch, hardwarePollMs])
+  }, [dispatch, hardwarePollMs, sseActive])
 }
 
 /**
@@ -432,18 +522,18 @@ export function useHardwarePolling() {
  * Dark-family themes also carry the `dark` class so Tailwind `dark:` variants keep working.
  */
 export function useThemeSync() {
-  const { state } = useApp()
+  const theme = useAppSelector(s => s.theme)
 
   useEffect(() => {
     const html = document.documentElement
-    const dark = isDarkTheme(state.theme)
-    html.dataset.theme = state.theme
+    const dark = isDarkTheme(theme)
+    html.dataset.theme = theme
     html.classList.toggle('dark', dark)
     try {
-      localStorage.setItem(THEME_STORAGE_KEY, state.theme)
-      localStorage.setItem(dark ? LAST_DARK_KEY : LAST_LIGHT_KEY, state.theme)
+      localStorage.setItem(THEME_STORAGE_KEY, theme)
+      localStorage.setItem(dark ? LAST_DARK_KEY : LAST_LIGHT_KEY, theme)
     } catch { /* storage unavailable — theme just won't persist */ }
-  }, [state.theme])
+  }, [theme])
 }
 
 /**
@@ -451,37 +541,94 @@ export function useThemeSync() {
  * Secrets are never part of settings (keys stay memory- or server-side).
  */
 export function useSettingsSync() {
-  const { state } = useApp()
+  const settings = useAppSelector(s => s.settings)
 
   useEffect(() => {
     try {
-      localStorage.setItem('benchmax-settings', JSON.stringify(state.settings))
+      localStorage.setItem('benchmax-settings', JSON.stringify(settings))
     } catch { /* storage full or unavailable — settings just won't persist */ }
-  }, [state.settings])
+  }, [settings])
 }
 
 /**
  * Document title sync with run progress.
  */
 export function useTitleSync() {
-  const { state } = useApp()
+  const progress = useAppSelector(s => s.runStatus?.run_progress)
+  const activeRunId = useAppSelector(s => s.activeRunId)
 
   useEffect(() => {
-    const prog = state.runStatus?.run_progress
-    if (prog && state.activeRunId && prog.status_md?.includes('RUNNING')) {
-      const pct = Math.round((prog.progress || 0) * 100)
-      document.title = `[${pct}%] ${prog.active_task || 'Run'} — BenchMax`
+    if (progress && activeRunId && progress.status_md?.includes('RUNNING')) {
+      const pct = Math.round((progress.progress || 0) * 100)
+      document.title = `[${pct}%] ${progress.active_task || 'Run'} — BenchMax`
     } else {
       document.title = 'BenchMax'
     }
-  }, [state.runStatus, state.activeRunId])
+  }, [progress, activeRunId])
+}
+
+const FOCUSABLE_SELECTOR = [
+  'a[href]',
+  'button:not([disabled])',
+  'input:not([disabled])',
+  'select:not([disabled])',
+  'textarea:not([disabled])',
+  '[tabindex]:not([tabindex="-1"])',
+].join(', ')
+
+/**
+ * Minimal modal focus trap for the app's custom dialogs: move focus inside on
+ * open, cycle Tab/Shift+Tab within the dialog, and restore the previous focus
+ * on close. Keeps the existing markup/backdrop/Escape behavior untouched.
+ */
+export function useDialogFocusTrap(ref: RefObject<HTMLElement | null>, active: boolean) {
+  useEffect(() => {
+    if (!active) return
+    const root = ref.current
+    if (!root) return
+    const previous = document.activeElement as HTMLElement | null
+    const focusables = () => Array.from(root.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR))
+    root.focus()
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Tab') return
+      const items = focusables()
+      if (items.length === 0) {
+        e.preventDefault()
+        root.focus()
+        return
+      }
+      const first = items[0]
+      const last = items[items.length - 1]
+      const current = document.activeElement as HTMLElement | null
+      if (!root.contains(current)) {
+        e.preventDefault()
+        ;(e.shiftKey ? last : first).focus()
+      } else if (current === root && e.shiftKey) {
+        e.preventDefault()
+        last.focus()
+      } else if (e.shiftKey && current === first) {
+        e.preventDefault()
+        last.focus()
+      } else if (!e.shiftKey && current === last) {
+        e.preventDefault()
+        first.focus()
+      }
+    }
+    document.addEventListener('keydown', onKeyDown, true)
+    return () => {
+      document.removeEventListener('keydown', onKeyDown, true)
+      previous?.focus?.()
+    }
+  }, [active, ref])
 }
 
 /**
  * Keyboard shortcuts.
  */
 export function useKeyboardShortcuts() {
-  const { state, dispatch } = useApp()
+  const dispatch = useAppDispatch()
+  const showShortcuts = useAppSelector(s => s.showShortcuts)
 
   useEffect(() => {
     const isEditableTarget = (t: EventTarget | null): boolean => {
@@ -496,28 +643,30 @@ export function useKeyboardShortcuts() {
 
     const handleKeyDown = (e: KeyboardEvent) => {
       if (isEditableTarget(e.target)) return
+      // Cmd works alongside Ctrl so the advertised ⌘ labels are truthful on macOS.
+      const mod = e.ctrlKey || e.metaKey
 
-      if (e.ctrlKey && e.key >= '1' && e.key <= '6') {
+      if (mod && e.key >= '1' && e.key <= '6') {
         e.preventDefault()
         const tabs = ['connection', 'run', 'hardware', 'history', 'leaderboard', 'settings']
         dispatch({ type: 'SET_ACTIVE_TAB', payload: tabs[parseInt(e.key) - 1] })
       }
       if (e.key === '?') {
-        dispatch({ type: 'SET_SHOW_SHORTCUTS', payload: !state.showShortcuts })
+        dispatch({ type: 'SET_SHOW_SHORTCUTS', payload: !showShortcuts })
       }
-      if (e.ctrlKey && e.key === 'Enter') {
+      if (mod && e.key === 'Enter') {
         e.preventDefault()
         findActionButton(/^Start/)?.click()
       }
       if (e.key === 'Escape') {
         dispatch({ type: 'SET_SHOW_SHORTCUTS', payload: false })
       }
-      if (e.ctrlKey && e.key === '.') {
+      if (mod && e.key === '.') {
         e.preventDefault()
         findActionButton(/^(Halt|Stop)/)?.click()
       }
     }
     window.addEventListener('keydown', handleKeyDown)
     return () => window.removeEventListener('keydown', handleKeyDown)
-  }, [dispatch, state.showShortcuts])
+  }, [dispatch, showShortcuts])
 }

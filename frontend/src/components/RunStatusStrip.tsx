@@ -1,5 +1,5 @@
 import { memo, useState } from 'react'
-import { useApp } from '@/lib/context'
+import { useAppSelector } from '@/lib/context'
 import * as api from '@/lib/api'
 import { Button } from '@/components/ui/button'
 import { useToast } from '@/components/ui/toast-provider'
@@ -12,11 +12,10 @@ import { useToast } from '@/components/ui/toast-provider'
  * empty body on purpose: the backend reuses the run's stored settings.
  */
 export default memo(function RunStatusStrip({ runId }: { runId: number }) {
-  const { state } = useApp()
+  const rp = useAppSelector(s => s.runStatus?.run_progress)
   const { toast } = useToast()
   const [busy, setBusy] = useState(false)
 
-  const rp = state.runStatus?.run_progress
   if (!rp) return null
 
   const status = rp.status || ''

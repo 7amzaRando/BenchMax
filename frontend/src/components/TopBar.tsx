@@ -1,5 +1,5 @@
 import { memo } from 'react'
-import { useApp } from '@/lib/context'
+import { useAppDispatch, useAppSelector } from '@/lib/context'
 
 const TITLES: Record<string, { title: string; desc: string }> = {
   connection: { title: 'Connection', desc: 'Providers, models, datasets & Docker sandbox' },
@@ -11,10 +11,12 @@ const TITLES: Record<string, { title: string; desc: string }> = {
 }
 
 export default memo(function TopBar({ onMenu }: { onMenu: () => void }) {
-  const { state, dispatch } = useApp()
-  const meta = TITLES[state.activeTab] ?? TITLES.connection
-  const spark = state.sparkData
-  const telemetryPaused = state.telemetryPaused
+  const dispatch = useAppDispatch()
+  const activeTab = useAppSelector(s => s.activeTab)
+  const spark = useAppSelector(s => s.sparkData)
+  const telemetryPaused = useAppSelector(s => s.telemetryPaused)
+  const connected = useAppSelector(s => s.connection.connected)
+  const meta = TITLES[activeTab] ?? TITLES.connection
 
   return (
     <header className="sticky top-0 z-30 backdrop-blur-xl border-b bg-[var(--topbar-bg)] border-border/60">
@@ -58,9 +60,9 @@ export default memo(function TopBar({ onMenu }: { onMenu: () => void }) {
           )}
 
           <div className="hidden sm:flex items-center gap-1.5 pl-2 ml-1 border-l border-border">
-            <span className={`inline-flex items-center gap-1.5 text-xs px-2.5 py-1.5 rounded-full border font-medium ${state.connection.connected ? 'bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950/30 dark:text-emerald-300 dark:border-emerald-900' : 'bg-amber-50 text-amber-800 border-amber-200 dark:bg-amber-950/30 dark:text-amber-300 dark:border-amber-900'}`}>
-              <span className={`w-1.5 h-1.5 rounded-full ${state.connection.connected ? 'bg-emerald-500 animate-pulse' : 'bg-amber-500'}`} />
-              {state.connection.connected ? 'Model connected' : 'Model offline'}
+            <span className={`inline-flex items-center gap-1.5 text-xs px-2.5 py-1.5 rounded-full border font-medium ${connected ? 'bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950/30 dark:text-emerald-300 dark:border-emerald-900' : 'bg-amber-50 text-amber-800 border-amber-200 dark:bg-amber-950/30 dark:text-amber-300 dark:border-amber-900'}`}>
+              <span className={`w-1.5 h-1.5 rounded-full ${connected ? 'bg-emerald-500 animate-pulse' : 'bg-amber-500'}`} />
+              {connected ? 'Model connected' : 'Model offline'}
             </span>
           </div>
 

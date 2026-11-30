@@ -102,7 +102,12 @@ export default function ConnectionTab() {
     finally { if (mountedRef.current) setDockerLoading(false) }
   }
   async function handleRefreshDockerStatus() {
-    try { const s = await api.getDockerStatus(); if (mountedRef.current) setDockerStatus(s) } catch {}
+    try {
+      const s = await api.getDockerStatus()
+      if (mountedRef.current) setDockerStatus(s)
+    } catch (e: any) {
+      toast({ title: 'Docker status unavailable', description: e?.message || 'Could not reach the Docker status endpoint.', variant: 'error' })
+    }
   }
   async function handleExit() {
     setExitMsg('Shutting down server…')
@@ -210,8 +215,8 @@ export default function ConnectionTab() {
             <CardContent>
               {connection.connected && connection.models.length > 0 ? (
                 <div className="rounded-lg border divide-y max-h-[220px] overflow-auto">
-                  {connection.models.map((m: any, i: number) => {
-                    const id = typeof m === 'string' ? m : m.id
+                  {connection.models.map((m: string, i: number) => {
+                    const id = m
                     const active = connection.selectedModel === id
                     return (
                       <div key={i} className={`flex items-center gap-2 px-3 py-2 text-xs font-mono ${active ? 'bg-primary/10 text-primary' : 'hover:bg-muted/60'}`}>
@@ -291,15 +296,15 @@ export default function ConnectionTab() {
                   {filteredDatasets.map((d, i) => (
                     <tr key={i} className="hover:bg-muted/40">
                       <td className="px-3 py-2.5 font-medium text-[13px]">{d.Benchmark}</td>
-                      <td className="px-3 py-2.5 hidden sm:table-cell"><Badge variant="outline" className="text-[11px]">{(d as any).Category || '—'}</Badge></td>
+                      <td className="px-3 py-2.5 hidden sm:table-cell"><Badge variant="outline" className="text-[11px]">{d.Category || '—'}</Badge></td>
                       <td className="px-3 py-2.5">
                         <Badge variant={d.Installed === '✅' ? 'success' : 'danger'} className="font-mono text-[11px]">
                           {d.Installed === '✅' ? 'Installed' : 'Missing'}
                         </Badge>
                       </td>
                       <td className="px-3 py-2.5 font-mono text-xs text-muted-foreground hidden md:table-cell">{d.Samples}</td>
-                      <td className="px-3 py-2.5 text-center text-xs">{(d as any).Docker ? '🐳' : '—'}</td>
-                      <td className="px-3 py-2.5 text-center text-xs" title="Requires a vision-capable model">{(d as any).Vision ? '👁' : '—'}</td>
+                      <td className="px-3 py-2.5 text-center text-xs">{d.Docker ? '🐳' : '—'}</td>
+                      <td className="px-3 py-2.5 text-center text-xs" title="Requires a vision-capable model">{d.Vision ? '👁' : '—'}</td>
                       <td className="px-3 py-2.5">
                         {d.Installed === '✅' ? (
                           <span className="inline-flex items-center gap-1.5 text-xs text-emerald-700 dark:text-emerald-400 font-medium" title="Installed">

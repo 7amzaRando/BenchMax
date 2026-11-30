@@ -1,5 +1,12 @@
-import { useCallback, useEffect, useState, type ReactNode } from 'react';
+import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import { authLogin, authStatus } from '@/lib/api';
+
+/** Broadcast a LAN logout so tabs drop secrets they keep in memory only
+ *  (e.g. the leaderboard sync key). No raw secret travels with the event. */
+export function clearLanHeldSecrets() {
+  if (typeof window === 'undefined') return;
+  window.dispatchEvent(new CustomEvent('benchmax:lan-logout'));
+}
 
 type GateState =
   | { kind: 'loading' }
@@ -13,20 +20,27 @@ export default function LanLoginGate({ children }: { children: ReactNode }) {
   const [password, setPassword] = useState('');
   const [error, setError] = useState('');
   const [submitting, setSubmitting] = useState(false);
+  const lanTokenSeenRef = useRef(false);
 
   const check = useCallback(async () => {
     setGate({ kind: 'loading' });
     setError('');
     try {
       const s = await authStatus();
+      try { lanTokenSeenRef.current = !!localStorage.getItem('bm_lan_token') } catch { /* storage unavailable */ }
       if (!s.lan_required || s.authenticated) {
         setGate({ kind: 'open' });
-      } else if (s.lan_enabled === false) {
-        setGate({ kind: 'disabled' });
-      } else if (!s.password_set) {
-        setGate({ kind: 'no-password' });
       } else {
-        setGate({ kind: 'login' });
+        // Any state that withholds the app from this browser is a logout:
+        // in-memory credentials must not outlive the LAN session.
+        clearLanHeldSecrets();
+        if (s.lan_enabled === false) {
+          setGate({ kind: 'disabled' });
+        } else if (!s.password_set) {
+          setGate({ kind: 'no-password' });
+        } else {
+          setGate({ kind: 'login' });
+        }
       }
     } catch {
       // If the status endpoint is unreachable (e.g. server down), do not
@@ -39,6 +53,21 @@ export default function LanLoginGate({ children }: { children: ReactNode }) {
     void check();
   }, [check]);
 
+  // Settings' "Log out of this browser" removes bm_lan_token without
+  // re-rendering this gate. Detect that removal and lock + clear held secrets.
+  useEffect(() => {
+    const id = setInterval(() => {
+      try {
+        if (lanTokenSeenRef.current && !localStorage.getItem('bm_lan_token')) {
+          lanTokenSeenRef.current = false;
+          clearLanHeldSecrets();
+          void check();
+        }
+      } catch { /* storage unavailable — nothing to watch */ }
+    }, 1000);
+    return () => clearInterval(id);
+  }, [check]);
+
   const submit = useCallback(async () => {
     if (!password || submitting) return;
     setSubmitting(true);
@@ -47,6 +76,7 @@ export default function LanLoginGate({ children }: { children: ReactNode }) {
       const res = await authLogin(password);
       try {
         localStorage.setItem('bm_lan_token', res.token);
+        lanTokenSeenRef.current = true;
       } catch {
         /* storage unavailable — still unlock for this session */
       }

@@ -1,4 +1,6 @@
 import { describe, it, expect } from 'vitest'
+import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
 import pkg from '../../package.json'
 import {
   THEMES, THEME_MAP, isThemeId, isDarkTheme, themeFamily,
@@ -55,7 +57,14 @@ describe('version constants', () => {
     expect(APP_VERSION).toBe(pkg.version)
   })
 
-  it('BENCHMARK_COUNT matches the catalog size (35)', () => {
-    expect(BENCHMARK_COUNT).toBe(35)
+  it('BENCHMARK_COUNT matches the live backend catalog size', () => {
+    // Derive from the server config (the API's source of truth) instead of
+    // duplicating a magic number in the test.
+    const configPath = join(process.cwd(), '..', 'backend', 'config.py')
+    const source = readFileSync(configPath, 'utf8')
+    const block = /^BENCHMARKS = \[([\s\S]*?)^\]/m.exec(source)?.[1] ?? ''
+    const catalogSize = [...block.matchAll(/^    \(/gm)].length
+    expect(catalogSize).toBeGreaterThan(0)
+    expect(BENCHMARK_COUNT).toBe(catalogSize)
   })
 })

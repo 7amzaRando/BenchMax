@@ -1,5 +1,5 @@
 import { useCallback, useState, lazy, Suspense, type ReactNode } from 'react'
-import { BenchMaxProvider, useApp } from '@/lib/context'
+import { BenchMaxProvider, useAppDispatch, useAppSelector } from '@/lib/context'
 import { useRunPolling, useHealthPolling, useVisibilityPause, useHardwarePolling, useThemeSync, useTitleSync, useKeyboardShortcuts, useSettingsSync } from '@/lib/hooks'
 import { APP_VERSION, BENCHMARK_COUNT } from '@/lib/version'
 import Sidebar from '@/components/Sidebar'
@@ -90,7 +90,11 @@ function LoadingFallback({ children }: { children: ReactNode }) {
 }
 
 function AppContent() {
-  const { state, dispatch } = useApp()
+  const dispatch = useAppDispatch()
+  const activeRunId = useAppSelector(s => s.activeRunId)
+  const hasRunProgress = useAppSelector(s => !!(s.activeRunId && s.runStatus?.run_progress))
+  const activeTab = useAppSelector(s => s.activeTab)
+  const serverOnline = useAppSelector(s => s.serverOnline)
   const [sidebarOpen, setSidebarOpen] = useState(false)
 
   useRunPolling()
@@ -120,26 +124,26 @@ function AppContent() {
           <main className="flex-1 w-full max-w-[1680px] mx-auto px-4 lg:px-6 py-6 animate-pageIn">
             <UpdateBanner />
             {/* quick status strip when running — pause/resume from any tab */}
-            {state.activeRunId && state.runStatus?.run_progress && (
-              <RunStatusStrip runId={state.activeRunId} />
+            {activeRunId && hasRunProgress && (
+              <RunStatusStrip runId={activeRunId} />
             )}
 
-            {state.activeTab === 'connection' && (
+            {activeTab === 'connection' && (
               <TabErrorBoundary name="Connection"><LoadingFallback><ConnectionTab /></LoadingFallback></TabErrorBoundary>
             )}
-            {state.activeTab === 'run' && (
+            {activeTab === 'run' && (
               <TabErrorBoundary name="Run"><LoadingFallback><RunBenchmarkTab /></LoadingFallback></TabErrorBoundary>
             )}
-            {state.activeTab === 'hardware' && (
+            {activeTab === 'hardware' && (
               <TabErrorBoundary name="Hardware"><LoadingFallback><HardwareTab /></LoadingFallback></TabErrorBoundary>
             )}
-            {state.activeTab === 'history' && (
+            {activeTab === 'history' && (
               <TabErrorBoundary name="History"><LoadingFallback><HistoryResultsTab onRerun={handleRerun} /></LoadingFallback></TabErrorBoundary>
             )}
-            {state.activeTab === 'leaderboard' && (
+            {activeTab === 'leaderboard' && (
               <TabErrorBoundary name="Leaderboard"><LoadingFallback><LeaderboardTab onDelete={() => dispatch({ type: 'INCREMENT_HISTORY_REFRESH' })} /></LoadingFallback></TabErrorBoundary>
             )}
-            {state.activeTab === 'settings' && (
+            {activeTab === 'settings' && (
               <TabErrorBoundary name="Settings"><LoadingFallback><SettingsTab /></LoadingFallback></TabErrorBoundary>
             )}
           </main>
@@ -158,9 +162,9 @@ function AppContent() {
                 <span className="hidden md:inline">Private by design</span>
               </span>
               <span className="ml-auto flex items-center gap-2.5">
-                <span className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] font-medium ${state.serverOnline ? 'bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950/30 dark:text-emerald-300 dark:border-emerald-900' : 'bg-red-50 text-red-700 border-red-200 dark:bg-red-950/30 dark:text-red-300 dark:border-red-900'}`}>
-                  <span className={`w-1.5 h-1.5 rounded-full ${state.serverOnline ? 'bg-emerald-500 animate-pulse' : 'bg-red-500'}`} />
-                  {state.serverOnline ? 'Server online' : 'Server offline'}
+                <span className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] font-medium ${serverOnline ? 'bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950/30 dark:text-emerald-300 dark:border-emerald-900' : 'bg-red-50 text-red-700 border-red-200 dark:bg-red-950/30 dark:text-red-300 dark:border-red-900'}`}>
+                  <span className={`w-1.5 h-1.5 rounded-full ${serverOnline ? 'bg-emerald-500 animate-pulse' : 'bg-red-500'}`} />
+                  {serverOnline ? 'Server online' : 'Server offline'}
                 </span>
                 <span className="hidden sm:inline-flex items-center gap-1">
                   Press <kbd className="px-1.5 py-0.5 rounded border bg-muted font-mono text-[10px] leading-none">?</kbd>

@@ -14,10 +14,20 @@ import DOMPurify from 'dompurify'
 import { useApp } from '@/lib/context'
 import { BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer, Cell, ReferenceLine, Legend } from 'recharts'
 import ChartEmpty from '@/components/ui/chart-empty'
+import ExportFormatSelect from '@/components/ui/export-format-select'
 import { REDUCED_MOTION } from '@/lib/motion'
+import type { TurnMessage } from '@/lib/api'
 
 const PAGE_SIZE = 25
 const DELETE_GRACE_MS = 8000
+
+const fmtMetric = (v: unknown, digits = 1) =>
+  v === undefined || v === null || Number.isNaN(Number(v)) ? '—' : Number(v).toFixed(digits)
+const intMetric = (v: unknown) =>
+  v === undefined || v === null ? '—' : Number(v).toLocaleString()
+// fetchJson throws Error("HTTP <status>: <detail>"); keep that text in toasts.
+const errMsg = (e: unknown, fallback = 'Unexpected error') =>
+  e instanceof Error ? (e.message || fallback) : (typeof e === 'string' && e ? e : fallback)
 
 // Order/labels for the retry-by-failure-type menu. Keys must match
 // backend.ops.failures.FAILURE_TYPES; zero-count buckets render disabled.
@@ -54,6 +64,7 @@ export default function HistoryResultsTab({ onRerun }: { onRerun?: (model: strin
   const [comparison, setComparison] = useState<api.ComparisonResult | null>(null)
   const [clearConfirm, setClearConfirm] = useState('')
   const [diffHtml, setDiffHtml] = useState('')
+  const [diffAttempted, setDiffAttempted] = useState(false)
   const [selectedTask, setSelectedTask] = useState('')
   const [loadError, setLoadError] = useState<string | null>(null)
   const [sortColumn, setSortColumn] = useState<string>('Run ID')
@@ -71,6 +82,8 @@ export default function HistoryResultsTab({ onRerun }: { onRerun?: (model: strin
   const [deleteTargets, setDeleteTargets] = useState<number[] | null>(null)
   const [resumeQueue, setResumeQueue] = useState<api.ResumeQueueEntry[]>([])
   const [retryMenuOpen, setRetryMenuOpen] = useState(false)
+  const retryMenuRef = useRef<HTMLDivElement>(null)
+  const retryTriggerRef = useRef<HTMLButtonElement>(null)
   const [hiddenIds, setHiddenIds] = useState<Set<number>>(new Set())
   const [pendingDelete, setPendingDelete] = useState<PendingDelete | null>(null)
   const [pendingSeconds, setPendingSeconds] = useState(0)
@@ -171,8 +184,8 @@ export default function HistoryResultsTab({ onRerun }: { onRerun?: (model: strin
         setSelectedIds(new Set()); anchorRef.current = null
       }
       dispatch({ type: 'INCREMENT_HISTORY_REFRESH' })
-    } catch (e: any) {
-      toast({ title: 'Delete failed', description: e?.message || 'Unexpected error', variant: 'error' })
+    } catch (e: unknown) {
+      toast({ title: 'Delete failed', description: errMsg(e), variant: 'error' })
     } finally {
       // Whether flushed or failed, drop the hidden marker — on failure the rows
       // reappear (they were never removed from `runs`), on success they're gone.
@@ -284,8 +297,8 @@ export default function HistoryResultsTab({ onRerun }: { onRerun?: (model: strin
       toast({ title: 'Cancelled', description: res.status, variant: 'success' })
       loadResumeQueue()
       loadRuns()
-    } catch (e:any) {
-      toast({ title: 'Cannot cancel', description: String(e?.message || 'Run is not queued.'), variant: 'error' })
+    } catch (e: unknown) {
+      toast({ title: 'Cannot cancel', description: errMsg(e, 'Run is not queued.'), variant: 'error' })
       loadResumeQueue()
     }
   }
@@ -293,11 +306,56 @@ export default function HistoryResultsTab({ onRerun }: { onRerun?: (model: strin
     try {
       await api.moveQueuedResume(runId, direction)
       loadResumeQueue()
-    } catch (e:any) {
-      toast({ title: 'Cannot move', description: String(e?.message || 'Unknown error.'), variant: 'error' })
+    } catch (e: unknown) {
+      toast({ title: 'Cannot move', description: errMsg(e, 'Unknown error.'), variant: 'error' })
       loadResumeQueue()
     }
   }
+  // The failure-type picker is a hand-built menu (no radix dropdown dependency).
+  // Give it the keyboard/outside-click behaviour a role="menu" promises.
+  useEffect(() => {
+    if (!retryMenuOpen) return
+    const menu = retryMenuRef.current
+    if (!menu) return
+    const items = () => Array.from(menu.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')).filter(el => !el.disabled)
+    ;(items()[0] ?? menu).focus()
+    const onPointerDown = (e: Event) => {
+      const target = e.target as Node
+      if (menu.contains(target) || retryTriggerRef.current?.contains(target)) return
+      setRetryMenuOpen(false)
+    }
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return
+      e.preventDefault()
+      setRetryMenuOpen(false)
+      retryTriggerRef.current?.focus()
+    }
+    document.addEventListener('pointerdown', onPointerDown)
+    document.addEventListener('mousedown', onPointerDown)
+    document.addEventListener('keydown', onKeyDown)
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown)
+      document.removeEventListener('mousedown', onPointerDown)
+      document.removeEventListener('keydown', onKeyDown)
+    }
+  }, [retryMenuOpen])
+
+  // Roving focus: arrows/Home/End move between enabled items of the open menu.
+  function handleRetryMenuKeys(e: React.KeyboardEvent<HTMLDivElement>) {
+    if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(e.key)) return
+    const menu = retryMenuRef.current
+    if (!menu) return
+    const items = Array.from(menu.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')).filter(el => !el.disabled)
+    if (!items.length) return
+    e.preventDefault()
+    const current = items.indexOf(document.activeElement as HTMLButtonElement)
+    const next = e.key === 'Home' ? 0
+      : e.key === 'End' ? items.length - 1
+      : e.key === 'ArrowDown' ? (current < 0 ? 0 : (current + 1) % items.length)
+      : (current < 0 ? items.length - 1 : (current - 1 + items.length) % items.length)
+    items[next].focus()
+  }
+
   async function handleRetryFailed(runId: number, failedCount: number, failureType?: api.FailureType) {
     setRetryMenuOpen(false)
     try {
@@ -309,8 +367,8 @@ export default function HistoryResultsTab({ onRerun }: { onRerun?: (model: strin
       })
       loadRuns()
       dispatch({ type: 'INCREMENT_HISTORY_REFRESH' })
-    } catch (e: any) {
-      toast({ title: 'Retry failed', description: e?.message || 'Unexpected error', variant: 'error' })
+    } catch (e: unknown) {
+      toast({ title: 'Retry failed', description: errMsg(e), variant: 'error' })
     }
   }
   const stats = useMemo(() => {
@@ -324,7 +382,8 @@ export default function HistoryResultsTab({ onRerun }: { onRerun?: (model: strin
     return { total_runs: total, completed_runs: completed, total_tokens_generated: totalTokens, benchmarks_run: benchmarks, models_tested: models, best_accuracy: { model: bestModel, benchmark: bestBench, accuracy: bestAcc || '—' } }
   }, [filteredRuns])
 
-  function handleRowClick(e: React.MouseEvent, runId: number, globalIndex: number) {
+  // Only modifier keys are read, so keyboard activation can share this handler.
+  function handleRowClick(e: React.MouseEvent | React.KeyboardEvent, runId: number, globalIndex: number) {
     // Ctrl/Cmd+click: toggle one row. Shift+click: range from anchor.
     if (e.ctrlKey || e.metaKey) {
       setSelectedIds(prev => {
@@ -391,20 +450,36 @@ export default function HistoryResultsTab({ onRerun }: { onRerun?: (model: strin
   async function loadDetails(runId: number, loadAll = false) {
     loadDetailsRunIdRef.current = runId
     setRetryMenuOpen(false)
-    setSelectedRunId(runId); setDiffHtml(''); setRunDetails(null); setLoadError(null); setDepthResults([]); setSampleCategoryFilter('__all')
+    setSelectedRunId(runId); setDiffHtml(''); setDiffAttempted(false); setRunDetails(null); setLoadError(null); setDepthResults([]); setSampleCategoryFilter('__all')
     try {
       const data = await api.loadRunDetails(runId, loadAll ? undefined : 200)
       if (!mountedRef.current || loadDetailsRunIdRef.current !== runId) return
-      setRunDetails(data as any)
-      if (data.samples?.length) setSelectedTask(data.samples[0].Task || data.samples[0].task_id || '')
-      const isNIAHS = (data as any).benchmark_name === 'NIAHS' || data.summary?.includes('NIAHS')
-      if (isNIAHS) { try { const d = await api.loadDepthResults(runId); if (mountedRef.current && loadDetailsRunIdRef.current === runId) setDepthResults(d.results || []) } catch {} }
+      setRunDetails(data)
+      // A malformed sample can carry no task id — never select the empty value.
+      if (data.samples?.length) setSelectedTask(data.samples.map(api.sampleTask).find(Boolean) ?? '')
+      const isNIAHS = data.benchmark_name === 'NIAHS' || data.summary?.includes('NIAHS')
+      if (isNIAHS) {
+        try {
+          const d = await api.loadDepthResults(runId)
+          if (mountedRef.current && loadDetailsRunIdRef.current === runId) setDepthResults(d.results || [])
+        } catch {
+          // Never show an empty depth chart as if it were valid data.
+          setLoadError('Failed to load depth results for this run')
+        }
+      }
     } catch { setLoadError('Failed to load run details') }
   }
   async function saveNotes(runId: number) {
     try { await api.updateRunNotes(runId, notesValue); setEditingNotes(null); setRuns(prev => prev.map(r => r['Run ID']===runId ? { ...r, Notes: notesValue }: r)); toast({ title: 'Notes saved', variant: 'default' }) } catch { toast({ title: 'Failed to save notes', variant: 'error' }) }
   }
-  async function handleDiff() { if (!selectedRunId || !selectedTask) return; setLoadError(null); try { const data = await api.getDiff(selectedRunId, selectedTask); if (mountedRef.current) setDiffHtml(data.html) } catch { setLoadError('Failed to generate diff') } }
+  async function handleDiff() {
+    if (!selectedRunId || !selectedTask) return
+    setLoadError(null); setDiffAttempted(true)
+    try {
+      const data = await api.getDiff(selectedRunId, selectedTask)
+      if (mountedRef.current) setDiffHtml(data.html || '')
+    } catch { setLoadError('Failed to generate diff') }
+  }
   useEffect(()=>{ setShowConversation(false)}, [selectedTask])
   async function loadBatch(id?: string){ const bid=(id || batchId).trim(); if(!bid) return; if(id) setBatchId(bid); setLoadError(null); try{ const d=await api.loadBatchSummary(bid); if(mountedRef.current){ setBatchSummary(d); setTimeout(()=>{ document.querySelector('#batch-summary')?.scrollIntoView({ behavior:'smooth', block:'center'})},100)} }catch{ setLoadError('Failed to load batch') } }
   async function handleCompare(){ if(!compareIds.trim()) return; setLoadError(null); try{ const d=await api.loadComparison(compareIds); if(mountedRef.current) setComparison(d)}catch{ setLoadError('Failed to compare') } }
@@ -413,23 +488,23 @@ export default function HistoryResultsTab({ onRerun }: { onRerun?: (model: strin
   // falls back to task-id prefix, then benchmark name, so single-category
   // benchmarks still show one group). Powers the category filter + headers.
   const sampleGroups = useMemo(() => {
-    const samples: any[] = runDetails?.samples || []
+    const samples = runDetails?.samples || []
     const benchName = runDetails?.benchmark_name || ''
-    const catOf = (s: any): string => {
-      const raw = s.category ?? s.Category ?? ''
-      if (raw && raw !== 'unknown') return String(raw)
-      const task = String(s.Task || s.task_id || '')
+    const catOf = (s: api.RunSample): string => {
+      const raw = api.sampleCategory(s)
+      if (raw && raw !== 'unknown') return raw
+      const task = api.sampleTask(s)
       if (task.includes('/')) return task.split('/')[0]
       return benchName || 'Uncategorized'
     }
-    const map = new Map<string, any[]>()
+    const map = new Map<string, api.RunSample[]>()
     for (const s of samples) {
       const c = catOf(s)
       if (!map.has(c)) map.set(c, [])
       map.get(c)!.push(s)
     }
     const groups = [...map.entries()].map(([name, rows]) => {
-      const correct = rows.filter((s: any) => s.Correct === '✅').length
+      const correct = rows.filter(s => s.Correct === '✅').length
       return { name, rows, correct, total: rows.length, pct: rows.length ? Math.round(correct / rows.length * 100) : 0 }
     })
     groups.sort((a, b) => a.name.localeCompare(b.name))
@@ -440,6 +515,56 @@ export default function HistoryResultsTab({ onRerun }: { onRerun?: (model: strin
     if (sampleCategoryFilter === '__all') return sampleGroups
     return sampleGroups.filter(g => g.name === sampleCategoryFilter)
   }, [sampleGroups, sampleCategoryFilter])
+
+  // Analysis-pane derivations (formerly inline JSX IIFEs). Keeping them in
+  // useMemo means no recompute on unrelated selection/hover state changes.
+  const conversation = useMemo(() => {
+    const sel = runDetails?.samples.find(s => api.sampleTask(s) === selectedTask)
+    if (!sel) return null
+    const { turns, parseError } = api.sampleTurns(sel)
+    const assistantTurns = turns.filter(t => t.role === 'assistant' && (t.turn ?? -1) >= 0)
+    return { turns: turns as TurnMessage[], assistantTurns, parseError }
+  }, [runDetails, selectedTask])
+
+  const tokenStats = useMemo(() => {
+    const samples = runDetails?.samples || []
+    const n = samples.length || 1
+    const totalTokens = samples.reduce((sum, x) => sum + (x.Tokens ?? ((x.Thinking || 0) + (x.Response || 0))), 0)
+    return {
+      avgTotal: totalTokens / n,
+      avgThink: samples.reduce((sum, x) => sum + (x.Thinking || 0), 0) / n,
+      avgResp: samples.reduce((sum, x) => sum + (x.Response || 0), 0) / n,
+    }
+  }, [runDetails])
+
+  const positiveValues = (pick: (s: api.RunSample) => string | number) =>
+    (runDetails?.samples || []).map(s => parseFloat(String(pick(s)))).filter(v => v > 0)
+  const mean = (vals: number[]) => vals.length ? vals.reduce((a, b) => a + b, 0) / vals.length : 0
+  const ttftAvg = useMemo(() => mean(positiveValues(api.sampleTtft)), [runDetails])
+  const tpsAvg = useMemo(() => mean(positiveValues(api.sampleTps)), [runDetails])
+
+  const depthData = useMemo(() => {
+    const buckets = [10, 25, 50, 75, 90]
+    return buckets.map(d => {
+      const samples = depthResults.filter(r => Math.round(r.depth * 100) === d)
+      const correct = samples.filter(r => r.correct).length
+      return { Depth: `${d}%`, Accuracy: samples.length ? Math.round(correct / samples.length * 100) : 0, Total: samples.length }
+    }).filter(d => d.Total > 0)
+  }, [depthResults])
+
+  const comparisonData = useMemo(() => {
+    if (!comparison) return null
+    // Merge the three frames by Run ID into one dense table.
+    const byId = new Map<string, api.ComparisonRow>()
+    const mergeRows = (rows?: api.ComparisonRow[]) => (rows ?? []).forEach(r => {
+      const key = String(r?.['Run ID'] ?? r?.Run ?? '')
+      byId.set(key, { ...(byId.get(key) ?? {}), ...r })
+    })
+    mergeRows(comparison.accuracy)
+    mergeRows(comparison.latency)
+    mergeRows(comparison.tokens)
+    return [...byId.values()]
+  }, [comparison])
 
   function handleDeleteRun(runId:number){
     const snapshot = runs.find(r => r['Run ID'] === runId) || null
@@ -495,9 +620,7 @@ export default function HistoryResultsTab({ onRerun }: { onRerun?: (model: strin
         <h2 className="text-sm font-semibold tracking-tight">All runs</h2>
         <Badge variant="outline" className="font-mono">{filteredRuns.length}/{visibleRuns.length}</Badge>
         <div className="ml-auto flex gap-2 items-center">
-          <select className="h-8 text-xs rounded-lg border bg-card px-2" value={exportFormat} onChange={e=>setExportFormat(e.target.value as any)}>
-            <option value="CSV">CSV</option><option value="JSON">JSON</option><option value="XLSX">Excel</option><option value="MD">Markdown</option>
-          </select>
+          <ExportFormatSelect value={exportFormat} onChange={setExportFormat} />
           <Button variant="outline" size="sm" onClick={() =>
             api.downloadAuthorized(
               exportFormat === 'MD' ? '/export/history/markdown' : `/export/history?format=${exportFormat}`,
@@ -517,9 +640,11 @@ export default function HistoryResultsTab({ onRerun }: { onRerun?: (model: strin
           <Badge variant="outline" className="font-mono">{selectedIds.size} selected</Badge>
           <Button variant="outline" size="xs" onClick={compareSelected}>Compare selected</Button>
           <Button variant="outline" size="xs" onClick={copySelectedCards}>Copy {selectedIds.size > 1 ? `${selectedIds.size} cards` : 'card'}</Button>
-          <select className="h-6 text-xs rounded-md border bg-card px-1" value={selFormat} onChange={e=>setSelFormat(e.target.value as any)} aria-label="Selected export format">
-            <option value="CSV">CSV</option><option value="JSON">JSON</option><option value="XLSX">Excel</option>
-          </select>
+          <ExportFormatSelect
+            compact value={selFormat} onChange={setSelFormat}
+            formats={[{ value: 'CSV', label: 'CSV' }, { value: 'JSON', label: 'JSON' }, { value: 'XLSX', label: 'Excel' }]}
+            ariaLabel="Selected export format"
+          />
           <Button variant="outline" size="xs" onClick={() =>
             api.downloadAuthorized(
               `/export/selected?run_ids=${[...selectedIds].sort((a, b) => a - b).join(',')}&format=${selFormat}`,
@@ -586,7 +711,7 @@ export default function HistoryResultsTab({ onRerun }: { onRerun?: (model: strin
           <div className="divide-y divide-border/60">
             {paginatedRuns.map((r, i) => {
               const statusDot = r.Status === 'COMPLETED' ? 'bg-emerald-500' : r.Status === 'ERROR' || r.Status === 'FAILED' ? 'bg-red-500' : r.Status === 'RUNNING' ? 'bg-amber-500 animate-pulse' : 'bg-zinc-400'
-              const statusBadge = r.Status === 'COMPLETED' ? 'success' : r.Status === 'ERROR' || r.Status === 'FAILED' ? 'danger' : r.Status === 'RUNNING' ? 'warning' : 'secondary'
+              const statusBadge: 'success' | 'danger' | 'warning' | 'secondary' = r.Status === 'COMPLETED' ? 'success' : r.Status === 'ERROR' || r.Status === 'FAILED' ? 'danger' : r.Status === 'RUNNING' ? 'warning' : 'secondary'
               const isSelected = selectedRunId === r['Run ID'] || selectedIds.has(r['Run ID'])
               return (
                 <div
@@ -598,7 +723,7 @@ export default function HistoryResultsTab({ onRerun }: { onRerun?: (model: strin
                   aria-label={`Run ${r['Run ID']}, ${r.Model}, ${r.Benchmark}, ${r.Status}, ${r.Accuracy} — Enter to open`}
                   className={`group cursor-pointer outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--ring)] ${isSelected ? 'bg-primary/[0.06]' : 'hover:bg-muted/40'}`}
                   onClick={e => handleRowClick(e, r['Run ID'], safePage * PAGE_SIZE + i)}
-                  onKeyDown={e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); handleRowClick(e as unknown as React.MouseEvent, r['Run ID'], safePage * PAGE_SIZE + i) } }}
+                  onKeyDown={e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); handleRowClick(e, r['Run ID'], safePage * PAGE_SIZE + i) } }}
                 >
                   <div className="flex items-center gap-3 px-3 py-2.5">
                     <span onClick={e => e.stopPropagation()} onKeyDown={e => e.stopPropagation()} className="shrink-0">
@@ -611,7 +736,7 @@ export default function HistoryResultsTab({ onRerun }: { onRerun?: (model: strin
                         {(r['Anti-loop Rejected'] ?? 0) > 0 && <span className="text-muted-foreground shrink-0" title="Anti-loop rejected samples. Tokens/time saved are upper bounds (assumes the model would have run to max_tokens).">↻ {r['Anti-loop Rejected']} · {(r['Anti-loop Tokens Saved'] ?? 0) >= 1000 ? `${Math.round((r['Anti-loop Tokens Saved'] ?? 0) / 1000)}K` : (r['Anti-loop Tokens Saved'] ?? 0)} tok · {(r['Anti-loop Time Saved S'] ?? 0) >= 3600 ? `${((r['Anti-loop Time Saved S'] ?? 0) / 3600).toFixed(1)}h` : (r['Anti-loop Time Saved S'] ?? 0) >= 60 ? `${Math.round((r['Anti-loop Time Saved S'] ?? 0) / 60)}m` : `${r['Anti-loop Time Saved S'] ?? 0}s`} saved</span>}
                         <span className="truncate text-xs font-semibold" title={r.Model}>{r.Model}</span>
                         <CopyButton value={r.Model} className="shrink-0 opacity-70 hover:opacity-100" />
-                        <span className="ml-auto shrink-0"><Badge variant={statusBadge as never} className="text-[10px]">{r.Status}</Badge></span>
+                        <span className="ml-auto shrink-0"><Badge variant={statusBadge} className="text-[10px]">{r.Status}</Badge></span>
                       </div>
                       <div className="flex items-center gap-2 mt-0.5 min-w-0 text-[11px] text-muted-foreground">
                         <span className="truncate font-medium text-foreground/80" title={r.Benchmark}>{r.Benchmark}</span>
@@ -693,6 +818,7 @@ export default function HistoryResultsTab({ onRerun }: { onRerun?: (model: strin
                       Retry failed ({failedCount})
                     </Button>
                     <Button
+                      ref={retryTriggerRef}
                       variant="outline" size="xs" className="rounded-l-none border-l-0 px-1.5"
                       aria-label="Retry failed by failure type"
                       aria-haspopup="menu"
@@ -700,19 +826,22 @@ export default function HistoryResultsTab({ onRerun }: { onRerun?: (model: strin
                       disabled={retryRuntimeGenerated}
                       title={retryRuntimeGenerated ? `${retryBenchName} generates its samples at runtime — failed samples cannot be retried; re-run instead` : 'Retry only one failure class (repetition, skipped, …)'}
                       onClick={() => setRetryMenuOpen(v => !v)}
+                      onKeyDown={e => { if (e.key === 'ArrowDown' || e.key === 'ArrowUp') { e.preventDefault(); setRetryMenuOpen(true) } }}
                     >
                       ▾
                     </Button>
                     {retryMenuOpen && (
                       <div
+                        ref={retryMenuRef}
                         role="menu"
                         aria-label="Retry failure types"
+                        onKeyDown={handleRetryMenuKeys}
                         className="absolute right-0 top-full z-30 mt-1 min-w-[13rem] rounded-lg border border-border bg-card p-1 text-xs shadow-lg"
                       >
                         <button
                           type="button" role="menuitem"
-                          className="flex w-full items-center justify-between gap-3 rounded-md px-2 py-1.5 text-left hover:bg-muted/60"
-                          onClick={() => selectedRunId !== null && handleRetryFailed(selectedRunId, failedCount)}
+                          className="flex w-full items-center justify-between gap-3 rounded-md px-2 py-1.5 text-left hover:bg-muted/60 focus:bg-muted/60 focus:outline-none"
+                          onClick={() => { if (selectedRunId !== null) handleRetryFailed(selectedRunId, failedCount); retryTriggerRef.current?.focus() }}
                         >
                           <span>All failed</span>
                           <span className="font-mono text-muted-foreground">{failureTotal}</span>
@@ -722,8 +851,8 @@ export default function HistoryResultsTab({ onRerun }: { onRerun?: (model: strin
                           return (
                             <button
                               key={key} type="button" role="menuitem" disabled={count === 0}
-                              className="flex w-full items-center justify-between gap-3 rounded-md px-2 py-1.5 text-left hover:bg-muted/60 disabled:cursor-not-allowed disabled:opacity-40"
-                              onClick={() => selectedRunId !== null && handleRetryFailed(selectedRunId, failedCount, key)}
+                              className="flex w-full items-center justify-between gap-3 rounded-md px-2 py-1.5 text-left hover:bg-muted/60 focus:bg-muted/60 focus:outline-none disabled:cursor-not-allowed disabled:opacity-40"
+                              onClick={() => { if (selectedRunId !== null) handleRetryFailed(selectedRunId, failedCount, key); retryTriggerRef.current?.focus() }}
                             >
                               <span>{label}</span>
                               <span className="font-mono text-muted-foreground">{count}</span>
@@ -738,9 +867,9 @@ export default function HistoryResultsTab({ onRerun }: { onRerun?: (model: strin
               </CardTitle>
             </CardHeader>
             <CardContent className="space-y-4">
-              <div className="text-xs leading-relaxed text-muted-foreground whitespace-pre-wrap rounded-lg border bg-muted/30 p-3">{runDetails.summary}</div>
+              <div className="text-xs leading-relaxed text-muted-foreground whitespace-pre-wrap rounded-lg border bg-muted/30 p-3">{runDetails.summary?.trim() || 'No data'}</div>
               <div className="flex gap-2">
-                <select className="h-8 text-xs rounded-lg border bg-card px-2" value={exportFormat} onChange={e=>setExportFormat(e.target.value as any)}><option value="CSV">CSV</option><option value="JSON">JSON</option><option value="XLSX">Excel</option><option value="MD">Markdown</option></select>
+                <ExportFormatSelect value={exportFormat} onChange={setExportFormat} />
                 <Button variant="outline" size="sm" onClick={() => selectedRunId !== null && api.downloadAuthorized(
                   exportFormat === 'MD' ? `/export/runs/${selectedRunId}/markdown` : `/export/runs/${selectedRunId}?format=${exportFormat}`,
                   exportFormat === 'MD' ? `run_${selectedRunId}.md` : `run_${selectedRunId}.${exportFormat === 'XLSX' ? 'xlsx' : exportFormat.toLowerCase()}`,
@@ -783,16 +912,16 @@ export default function HistoryResultsTab({ onRerun }: { onRerun?: (model: strin
                             </div>
                           </td>
                         </tr>
-                        {g.rows.map((s:any,i:number)=>(
+                        {g.rows.map((s,i)=>(
                           <tr key={`${g.name}-${i}`} className="hover:bg-muted/40">
-                            <td className="p-2 font-mono text-xs">{s.Task || s.task_id}</td>
+                            <td className="p-2 font-mono text-xs">{api.sampleTask(s) || '—'}</td>
                             <td className="p-2">{s.Correct==='✅' ? '✅':'❌'}</td>
-                            <td className="p-2 font-mono text-xs">{s['TTFT (s)'] || s.ttft || '—'}</td>
-                            <td className="p-2 font-mono text-xs">{s.TPS || s.tps || '—'}</td>
+                            <td className="p-2 font-mono text-xs">{api.sampleTtft(s)}</td>
+                            <td className="p-2 font-mono text-xs">{api.sampleTps(s)}</td>
                             <td className="p-2 font-mono text-xs">{s['ITL p95 (ms)'] ?? '—'}</td>
                             <td className="p-2 font-mono text-xs">{s['Transport KB'] ?? '—'}</td>
-                            <td className="p-2 font-mono text-xs">{s.Elapsed || s.elapsed_time || '—'}</td>
-                            <td className="p-2 text-xs text-muted-foreground max-w-[220px] truncate" title={s.Error || s.error_message || ''}>{s.Error || s.error_message || '—'}</td>
+                            <td className="p-2 font-mono text-xs">{api.sampleElapsed(s)}</td>
+                            <td className="p-2 text-xs text-muted-foreground max-w-[220px] truncate" title={api.sampleError(s)}>{api.sampleError(s) || '—'}</td>
                           </tr>
                         ))}
                       </Fragment>
@@ -805,60 +934,64 @@ export default function HistoryResultsTab({ onRerun }: { onRerun?: (model: strin
               {runDetails.samples?.length>0 && (
                 <div className="flex gap-2 items-end">
                   <div className="flex-1">
-                    <label className="text-xs text-muted-foreground mb-1 block">Task for diff & conversation</label>
-                    <select className="w-full h-8 rounded-lg border bg-card px-2 text-xs" value={selectedTask} onChange={e=>setSelectedTask(e.target.value)}>
-                      {runDetails.samples.map((s:any)=>{ const tid=s.Task||s.task_id||''; const mark=s.Correct==='✅'?'✅':'❌'; return <option key={tid} value={tid}>{mark} {tid}</option>})}
+                    <label htmlFor="diff-task-select" className="text-xs text-muted-foreground mb-1 block">Task for diff & conversation</label>
+                    <select id="diff-task-select" aria-label="Task for diff & conversation" className="w-full h-8 rounded-lg border bg-card px-2 text-xs" value={selectedTask} onChange={e=>setSelectedTask(e.target.value)}>
+                      {runDetails.samples.map((s, i)=>{ const tid=api.sampleTask(s); const mark=s.Correct==='✅'?'✅':'❌'; return <option key={`${i}-${tid}`} value={tid}>{mark} {tid || '— (no task id)'}</option>})}
                     </select>
                   </div>
-                  <Button size="sm" onClick={handleDiff}>Generate diff</Button>
+                  <Button size="sm" onClick={handleDiff} disabled={!selectedTask} title={!selectedTask ? 'Select a task with a task ID first' : 'Generate diff'}>Generate diff</Button>
                 </div>
               )}
 
               {diffHtml && (
                 <div className="rounded-lg border overflow-hidden">
-                  <div className="flex items-center justify-between px-3 py-2 bg-muted/50 border-b"><span className="text-xs font-semibold">Diff</span><button onClick={()=>setDiffHtml('')} className="text-xs text-muted-foreground hover:text-foreground px-2 py-1 rounded hover:bg-muted">Close</button></div>
+                  <div className="flex items-center justify-between px-3 py-2 bg-muted/50 border-b"><span className="text-xs font-semibold">Diff</span><button onClick={()=>{ setDiffHtml(''); setDiffAttempted(false) }} className="text-xs text-muted-foreground hover:text-foreground px-2 py-1 rounded hover:bg-muted">Close</button></div>
                   <div className="p-3 overflow-auto max-h-[520px] text-xs" dangerouslySetInnerHTML={{ __html: DOMPurify.sanitize(diffHtml) }} />
                 </div>
               )}
-
-              {(()=>{ const sel=runDetails.samples?.find((s:any)=>(s.Task||s.task_id)===selectedTask) as any; const raw=sel?.turns; let turns:any[]=[]; if(Array.isArray(raw)) turns=raw; else if(typeof raw==='string'){ try{ turns=JSON.parse(raw)}catch{}}; const isMultiTurn=turns && turns.length>0; if(!isMultiTurn) return null; const assistantTurns=turns.filter((t:any)=>t.role==='assistant' && t.turn>=0); return (
-                <div className="space-y-3">
-                  <Button variant="outline" size="sm" onClick={()=>setShowConversation(v=>!v)}>{showConversation ? 'Hide conversation' : `View conversation (${turns.length} msgs · ${assistantTurns.length} turns)`}</Button>
-                  {showConversation && <Card><CardHeader><CardTitle className="text-sm">Conversation — {selectedTask}</CardTitle></CardHeader><CardContent><ConversationViewer turns={turns} /></CardContent></Card>}
-                  <TurnCharts turns={turns} />
+              {diffAttempted && !diffHtml && (
+                <div role="status" className="rounded-lg border border-dashed px-3 py-2 text-xs text-muted-foreground">
+                  No diff available for “{selectedTask || '—'}”.
                 </div>
-              )})()}
+              )}
+
+              {conversation?.parseError && (
+                <div role="alert" className="rounded-lg border border-amber-300 bg-amber-50 dark:bg-amber-950/30 px-3 py-2 text-xs text-amber-800 dark:text-amber-300">
+                  Conversation data for “{selectedTask}” could not be read — showing no turns.
+                </div>
+              )}
+              {conversation && conversation.turns.length > 0 && (
+                <div className="space-y-3">
+                  <Button variant="outline" size="sm" onClick={()=>setShowConversation(v=>!v)}>{showConversation ? 'Hide conversation' : `View conversation (${conversation.turns.length} msgs · ${conversation.assistantTurns.length} turns)`}</Button>
+                  {showConversation && <Card><CardHeader><CardTitle className="text-sm">Conversation — {selectedTask}</CardTitle></CardHeader><CardContent><ConversationViewer turns={conversation.turns} /></CardContent></Card>}
+                  <TurnCharts turns={conversation.turns} />
+                </div>
+              )}
 
               {selectedRunId !== null && <RunTelemetryCharts runId={selectedRunId} />}
 
               <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                {runDetails.token_chart?.length>0 ? (()=>{
-                  const samples:any[]=runDetails.samples||[]; const n=samples.length||1; const totalTokens=samples.reduce((s:number,x:any)=>s+(x.Tokens ?? ((x.Thinking||0)+(x.Response||0))),0); const avgTotal=n?(totalTokens/n):0; const avgThink=n?samples.reduce((s:number,x:any)=>s+(x.Thinking||0),0)/n:0; const avgResp=n?samples.reduce((s:number,x:any)=>s+(x.Response||0),0)/n:0
-                  return (
-                    <Card><CardHeader className="pb-2"><CardTitle className="text-sm flex flex-wrap items-center gap-2">Token distribution <Badge variant="outline" className="font-mono text-[11px]">avg {avgTotal.toFixed(1)}</Badge><span className="text-[11px] text-muted-foreground font-normal">think {avgThink.toFixed(0)} · resp {avgResp.toFixed(0)}</span></CardTitle></CardHeader>
-                      <CardContent className="h-64" role="img" aria-label="Token distribution per sample, Thinking and Response stacked"><ResponsiveContainer width="100%" height="100%"><BarChart data={runDetails.token_chart} margin={{ bottom:40 }}><CartesianGrid strokeDasharray="3 3" stroke="var(--chart-grid)" /><XAxis dataKey="Sample" hide /><YAxis stroke="var(--chart-axis)" fontSize={11} /><Tooltip /><Bar isAnimationActive={!REDUCED_MOTION} dataKey="Thinking" fill="var(--chart-thinking)" stackId="a" /><Bar isAnimationActive={!REDUCED_MOTION} dataKey="Response" fill="var(--chart-response)" stackId="a" /><ReferenceLine y={avgTotal} stroke="var(--chart-accuracy)" strokeDasharray="4 4" /></BarChart></ResponsiveContainer></CardContent>
-                    </Card>
-                  )
-                })() : <Card><CardHeader><CardTitle className="text-sm">Token distribution</CardTitle></CardHeader><CardContent className="h-64"><ChartEmpty message="No samples yet" className="h-full" /></CardContent></Card>}
+                {runDetails.token_chart?.length>0 ? (
+                  <Card><CardHeader className="pb-2"><CardTitle className="text-sm flex flex-wrap items-center gap-2">Token distribution <Badge variant="outline" className="font-mono text-[11px]">avg {tokenStats.avgTotal.toFixed(1)}</Badge><span className="text-[11px] text-muted-foreground font-normal">think {tokenStats.avgThink.toFixed(0)} · resp {tokenStats.avgResp.toFixed(0)}</span></CardTitle></CardHeader>
+                    <CardContent className="h-64" role="img" aria-label="Token distribution per sample, Thinking and Response stacked"><ResponsiveContainer width="100%" height="100%"><BarChart data={runDetails.token_chart} margin={{ bottom:40 }}><CartesianGrid strokeDasharray="3 3" stroke="var(--chart-grid)" /><XAxis dataKey="Sample" hide /><YAxis stroke="var(--chart-axis)" fontSize={11} /><Tooltip /><Bar isAnimationActive={!REDUCED_MOTION} dataKey="Thinking" fill="var(--chart-thinking)" stackId="a" /><Bar isAnimationActive={!REDUCED_MOTION} dataKey="Response" fill="var(--chart-response)" stackId="a" /><ReferenceLine y={tokenStats.avgTotal} stroke="var(--chart-accuracy)" strokeDasharray="4 4" /></BarChart></ResponsiveContainer></CardContent>
+                  </Card>
+                ) : <Card><CardHeader><CardTitle className="text-sm">Token distribution</CardTitle></CardHeader><CardContent className="h-64"><ChartEmpty message="No samples yet" className="h-full" /></CardContent></Card>}
 
-                {runDetails.ttft_histogram?.length>0 ? (()=>{
-                  const vals=(runDetails.samples||[]).map((s:any)=>parseFloat(s['TTFT (s)']?? s.ttft ?? 0)).filter((v:number)=>v>0); const avg=vals.length? vals.reduce((a:number,b:number)=>a+b,0)/vals.length:0
-                  return <Card><CardHeader className="pb-2"><CardTitle className="text-sm flex items-center gap-2">TTFT histogram <Badge variant="outline" className="font-mono text-[11px]">avg {avg.toFixed(3)}s</Badge></CardTitle></CardHeader><CardContent className="h-64" role="img" aria-label="Time to first token histogram"><ResponsiveContainer width="100%" height="100%"><BarChart data={runDetails.ttft_histogram}><CartesianGrid strokeDasharray="3 3" stroke="var(--chart-grid)" /><XAxis dataKey="TTFT Range (s)" stroke="var(--chart-axis)" fontSize={11} /><YAxis stroke="var(--chart-axis)" fontSize={11} /><Tooltip /><Bar isAnimationActive={!REDUCED_MOTION} dataKey="Count" fill="var(--chart-ttft)" /></BarChart></ResponsiveContainer></CardContent></Card>
-                })() : <Card><CardHeader><CardTitle className="text-sm">TTFT histogram</CardTitle></CardHeader><CardContent className="h-64"><ChartEmpty message="No samples yet" className="h-full" /></CardContent></Card>}
+                {runDetails.ttft_histogram?.length>0 ? (
+                  <Card><CardHeader className="pb-2"><CardTitle className="text-sm flex items-center gap-2">TTFT histogram <Badge variant="outline" className="font-mono text-[11px]">avg {ttftAvg.toFixed(3)}s</Badge></CardTitle></CardHeader><CardContent className="h-64" role="img" aria-label="Time to first token histogram"><ResponsiveContainer width="100%" height="100%"><BarChart data={runDetails.ttft_histogram}><CartesianGrid strokeDasharray="3 3" stroke="var(--chart-grid)" /><XAxis dataKey="TTFT Range (s)" stroke="var(--chart-axis)" fontSize={11} /><YAxis stroke="var(--chart-axis)" fontSize={11} /><Tooltip /><Bar isAnimationActive={!REDUCED_MOTION} dataKey="Count" fill="var(--chart-ttft)" /></BarChart></ResponsiveContainer></CardContent></Card>
+                ) : <Card><CardHeader><CardTitle className="text-sm">TTFT histogram</CardTitle></CardHeader><CardContent className="h-64"><ChartEmpty message="No samples yet" className="h-full" /></CardContent></Card>}
 
-                {runDetails.tps_histogram?.length>0 ? (()=>{
-                  const vals=(runDetails.samples||[]).map((s:any)=>parseFloat(s.TPS ?? s.tps ?? 0)).filter((v:number)=>v>0); const avg=vals.length? vals.reduce((a:number,b:number)=>a+b,0)/vals.length:0
-                  return <Card><CardHeader className="pb-2"><CardTitle className="text-sm flex items-center gap-2">TPS histogram <Badge variant="outline" className="font-mono text-[11px]">avg {avg.toFixed(1)} tok/s</Badge></CardTitle></CardHeader><CardContent className="h-64" role="img" aria-label="Tokens per second histogram"><ResponsiveContainer width="100%" height="100%"><BarChart data={runDetails.tps_histogram}><CartesianGrid strokeDasharray="3 3" stroke="var(--chart-grid)" /><XAxis dataKey="TPS Range" stroke="var(--chart-axis)" fontSize={11} /><YAxis stroke="var(--chart-axis)" fontSize={11} /><Tooltip /><Bar isAnimationActive={!REDUCED_MOTION} dataKey="Count" fill="var(--chart-tps)" /></BarChart></ResponsiveContainer></CardContent></Card>
-                })() : <Card><CardHeader><CardTitle className="text-sm">TPS histogram</CardTitle></CardHeader><CardContent className="h-64"><ChartEmpty message="No samples yet" className="h-full" /></CardContent></Card>}
+                {runDetails.tps_histogram?.length>0 ? (
+                  <Card><CardHeader className="pb-2"><CardTitle className="text-sm flex items-center gap-2">TPS histogram <Badge variant="outline" className="font-mono text-[11px]">avg {tpsAvg.toFixed(1)} tok/s</Badge></CardTitle></CardHeader><CardContent className="h-64" role="img" aria-label="Tokens per second histogram"><ResponsiveContainer width="100%" height="100%"><BarChart data={runDetails.tps_histogram}><CartesianGrid strokeDasharray="3 3" stroke="var(--chart-grid)" /><XAxis dataKey="TPS Range" stroke="var(--chart-axis)" fontSize={11} /><YAxis stroke="var(--chart-axis)" fontSize={11} /><Tooltip /><Bar isAnimationActive={!REDUCED_MOTION} dataKey="Count" fill="var(--chart-tps)" /></BarChart></ResponsiveContainer></CardContent></Card>
+                ) : <Card><CardHeader><CardTitle className="text-sm">TPS histogram</CardTitle></CardHeader><CardContent className="h-64"><ChartEmpty message="No samples yet" className="h-full" /></CardContent></Card>}
 
                 {runDetails.category_chart?.length>0 ? (
                   <Card><CardHeader><CardTitle className="text-sm">Category scores</CardTitle></CardHeader><CardContent className="h-64" role="img" aria-label="Accuracy by category"><ResponsiveContainer width="100%" height="100%"><BarChart data={runDetails.category_chart}><CartesianGrid strokeDasharray="3 3" stroke="var(--chart-grid)" /><XAxis dataKey="Category" stroke="var(--chart-axis)" fontSize={11} /><YAxis stroke="var(--chart-axis)" fontSize={11} /><Tooltip /><Bar isAnimationActive={!REDUCED_MOTION} dataKey="Accuracy" fill="var(--chart-category)" /></BarChart></ResponsiveContainer></CardContent></Card>
                 ) : <Card><CardHeader><CardTitle className="text-sm">Category scores</CardTitle></CardHeader><CardContent className="h-64"><ChartEmpty message="Single-category benchmark" className="h-full" /></CardContent></Card>}
 
-                {depthResults.length>0 && (()=>{
-                  const buckets=[10,25,50,75,90]; const data=buckets.map(d=>{ const samples=depthResults.filter(r=>Math.round(r.depth*100)===d); const correct=samples.filter(r=>r.correct).length; return { Depth:`${d}%`, Accuracy: samples.length? Math.round(correct/samples.length*100):0, Total:samples.length}}).filter(d=>d.Total>0)
-                  return data.length? <Card><CardHeader><CardTitle className="text-sm">NIAHS — success by depth</CardTitle></CardHeader><CardContent className="h-64" role="img" aria-label="NIAHS success rate by haystack depth"><ResponsiveContainer width="100%" height="100%"><BarChart data={data}><CartesianGrid strokeDasharray="3 3" stroke="var(--chart-grid)" /><XAxis dataKey="Depth" stroke="var(--chart-axis)" /><YAxis stroke="var(--chart-axis)" domain={[0,100]} /><Tooltip formatter={(v:number)=>`${v}%`} /><Bar isAnimationActive={!REDUCED_MOTION} dataKey="Accuracy">{data.map((d,i)=><Cell key={i} fill={d.Accuracy>=80?'var(--success)':d.Accuracy>=50?'var(--warning)':'var(--danger)'} />)}</Bar></BarChart></ResponsiveContainer></CardContent></Card> : null
-                })()}
+                {depthData.length>0 && (
+                  <Card><CardHeader><CardTitle className="text-sm">NIAHS — success by depth</CardTitle></CardHeader><CardContent className="h-64" role="img" aria-label="NIAHS success rate by haystack depth"><ResponsiveContainer width="100%" height="100%"><BarChart data={depthData}><CartesianGrid strokeDasharray="3 3" stroke="var(--chart-grid)" /><XAxis dataKey="Depth" stroke="var(--chart-axis)" /><YAxis stroke="var(--chart-axis)" domain={[0,100]} /><Tooltip formatter={(v)=>`${v}%`} /><Bar isAnimationActive={!REDUCED_MOTION} dataKey="Accuracy">{depthData.map((d,i)=><Cell key={i} fill={d.Accuracy>=80?'var(--success)':d.Accuracy>=50?'var(--warning)':'var(--danger)'} />)}</Bar></BarChart></ResponsiveContainer></CardContent></Card>
+                )}
               </div>
             </CardContent>
           </Card>
@@ -896,42 +1029,28 @@ export default function HistoryResultsTab({ onRerun }: { onRerun?: (model: strin
               ).catch(err => toast({ title: 'Export failed', description: String(err?.message || err), variant: 'error' }))
             }>Export</Button>}
           </div>
-          {comparison && (() => {
-            // Merge the three frames (accuracy/latency/tokens) client-side by Run ID
-            // so the user gets one dense comparison table, plus per-metric charts.
-            const byId = new Map<number, any>();
-            const mergeRows = (rows?: any[]) => (rows ?? []).forEach(r => {
-              const key = r?.['Run ID'] ?? r?.Run;
-              byId.set(key, { ...(byId.get(key) ?? {}), ...r });
-            });
-            mergeRows(comparison.accuracy);
-            mergeRows(comparison.latency);
-            mergeRows(comparison.tokens);
-            const rows = [...byId.values()];
-            const fmt = (v: any, digits = 1) => (v === undefined || v === null || Number.isNaN(Number(v)) ? '—' : Number(v).toFixed(digits));
-            const int = (v: any) => (v === undefined || v === null ? '—' : Number(v).toLocaleString());
-            return (
+          {comparison && comparisonData && (
               <div className="space-y-4">
-                {rows.length>0 && (
+                {comparisonData.length>0 && (
                   <div className="overflow-auto rounded-lg border max-h-[320px]">
                     <table className="w-full text-xs whitespace-nowrap">
                       <thead className="bg-muted sticky top-0"><tr>{['Run','Model','Benchmark','Status','Acc %','Corr/Total','Avg TPS','TTFT (s)','Prompt TPS','Thinking','Response','Total Tokens','Avg Tok/Sample','Med Tok/Sample','Skipped'].map(h=><th key={h} className="p-2 text-left font-semibold">{h}</th>)}</tr></thead>
-                      <tbody className="divide-y">{rows.map((r, i) => (
+                      <tbody className="divide-y">{comparisonData.map((r, i) => (
                         <tr key={r['Run ID'] ?? i} className="hover:bg-muted/40">
                           <td className="p-2 font-mono">#{r['Run ID'] ?? '—'}</td>
                           <td className="p-2 max-w-[150px] truncate" title={r.Model}>{r.Model}</td>
                           <td className="p-2 max-w-[150px] truncate" title={r.Benchmark}>{r.Benchmark}</td>
                           <td className="p-2">{r.Status ?? '—'}</td>
-                          <td className="p-2 font-semibold">{fmt(r.Accuracy)}%</td>
+                          <td className="p-2 font-semibold">{fmtMetric(r.Accuracy)}%</td>
                           <td className="p-2 font-mono">{r.Correct ?? '—'} / {r.Total ?? '—'}</td>
-                          <td className="p-2 font-mono">{fmt(r['Avg TPS'])}</td>
-                          <td className="p-2 font-mono">{fmt(r['Avg TTFT (s)'], 3)}</td>
-                          <td className="p-2 font-mono">{fmt(r['Avg Prompt TPS (t/s)'])}</td>
-                          <td className="p-2 font-mono">{int(r.Thinking)}</td>
-                          <td className="p-2 font-mono">{int(r.Response)}</td>
-                          <td className="p-2 font-mono">{int(r['Total Tokens'])}</td>
-                          <td className="p-2 font-mono">{fmt(r['Avg Tokens/Sample'])}</td>
-                          <td className="p-2 font-mono">{fmt(r['Median Tokens/Sample'])}</td>
+                          <td className="p-2 font-mono">{fmtMetric(r['Avg TPS'])}</td>
+                          <td className="p-2 font-mono">{fmtMetric(r['Avg TTFT (s)'], 3)}</td>
+                          <td className="p-2 font-mono">{fmtMetric(r['Avg Prompt TPS (t/s)'])}</td>
+                          <td className="p-2 font-mono">{intMetric(r.Thinking)}</td>
+                          <td className="p-2 font-mono">{intMetric(r.Response)}</td>
+                          <td className="p-2 font-mono">{intMetric(r['Total Tokens'])}</td>
+                          <td className="p-2 font-mono">{fmtMetric(r['Avg Tokens/Sample'])}</td>
+                          <td className="p-2 font-mono">{fmtMetric(r['Median Tokens/Sample'])}</td>
                           <td className="p-2 font-mono">{r.Skipped ?? 0}</td>
                         </tr>
                       ))}</tbody>
@@ -945,8 +1064,7 @@ export default function HistoryResultsTab({ onRerun }: { onRerun?: (model: strin
                   {comparison.latency?.length>0 && <Card><CardHeader className="pb-2"><CardTitle className="text-sm">Time to first token</CardTitle></CardHeader><CardContent className="h-64" role="img" aria-label="Average time to first token per run"><ResponsiveContainer width="100%" height="100%"><BarChart data={comparison.latency}><CartesianGrid strokeDasharray="3 3" stroke="var(--chart-grid)" /><XAxis dataKey="Run" stroke="var(--chart-axis)" fontSize={11} /><YAxis stroke="var(--chart-axis)" fontSize={11} /><Tooltip /><Bar isAnimationActive={!REDUCED_MOTION} dataKey="Avg TTFT (s)" name="Avg TTFT (s)" fill="var(--chart-latency-ttft)" /></BarChart></ResponsiveContainer></CardContent></Card>}
                 </div>
               </div>
-            );
-          })()}
+          )}
         </CardContent>
       </Card>
 

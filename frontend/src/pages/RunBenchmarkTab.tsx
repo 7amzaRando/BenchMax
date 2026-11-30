@@ -55,6 +55,10 @@ export default function RunBenchmarkTab() {
   const { connection, activeRunId, activeBatchId, runStatus, pendingRerun, activeTab, settings, historyRefreshKey } = state
   const { toast } = useToast()
   const queueNotifiedRef = useRef(false)
+  // Which queue id produced the completion toast. A brand-new (non-terminal)
+  // queue must be able to notify again; without this, the first completion
+  // silences every queue started later in the same session.
+  const notifiedQueueIdRef = useRef<string | null>(null)
   const [benchmarks, setBenchmarks] = useState<BenchMeta[]>([])
   const [selectedBenchmarks, setSelectedBenchmarks] = useState<string[]>([])
   // Run defaults come from Settings (initial values only — per-run edits stay local).
@@ -80,6 +84,9 @@ export default function RunBenchmarkTab() {
   const [loadModels, setLoadModels] = useState(false)
   const [queueState, setQueueState] = useState<Record<string, unknown> | null>(null)
   const [liveOverride, setLiveOverride] = useState<Record<string, unknown> | null>(null)
+  /** Run id + creation time + the payload seen at refresh time, so only a
+   *  genuinely newer poll tick for that run supersedes a manual snapshot. */
+  const liveOverrideMetaRef = useRef<{ runId: number; ts: number; seenStatus: api.PollResponse | null } | null>(null)
   const [haltConfirmOpen, setHaltConfirmOpen] = useState(false)
   const [queueHaltConfirmOpen, setQueueHaltConfirmOpen] = useState(false)
   const [queueSkipConfirmOpen, setQueueSkipConfirmOpen] = useState(false)
@@ -105,23 +112,41 @@ export default function RunBenchmarkTab() {
   }, [pendingRerun, dispatch])
   useEffect(() => {
     if (!runStatus) return
+    // A fresh poll payload supersedes the manual snapshot for the same run.
+    // When polls stall there is no new payload, so the refresh stays useful.
+    // Comparing the payload object captured at refresh time avoids clearing an
+    // override because of an older response that was already in flight.
+    const meta = liveOverrideMetaRef.current
+    if (meta && runStatus !== meta.seenStatus && meta.ts <= Date.now()) {
+      const payloadRunId = runStatus.active_run_override ?? runStatus.live_turn?.run_id ?? activeRunId ?? null
+      if (payloadRunId == null || payloadRunId === meta.runId) {
+        liveOverrideMetaRef.current = null
+        setLiveOverride(null)
+      }
+    }
     // Terminal states clear the live override; previously this compared the whole
     // poll response against status strings (always false), so it never ran.
     const terminal = runStatus.run_progress?.status_md && ['COMPLETED', 'FAILED', 'HALTED'].some(s => runStatus.run_progress?.status_md?.includes(s))
-    if (terminal) setLiveOverride(null)
-  }, [runStatus])
+    if (terminal) {
+      liveOverrideMetaRef.current = null
+      setLiveOverride(null)
+    }
+  }, [runStatus, activeRunId])
 
   async function handleRefresh() {
     if (!activeRunId) return
     try {
       const d = await api.getRunStatus(activeRunId)
+      liveOverrideMetaRef.current = { runId: activeRunId, ts: Date.now(), seenStatus: runStatus }
       setLiveOverride({
         status: d.status, current_index: d.current_index, total_samples: d.total_samples,
         accuracy: d.accuracy_display || `${d.accuracy}%`, avg_tps: `${d.avg_tps} t/s`, avg_ttft: `${d.avg_ttft} s`,
         token_stats: (() => { const tk = (d.thinking_tokens || 0) + (d.response_tokens || 0); const tp = tk ? Math.round((d.thinking_tokens||0)/tk*100):0; const rp = tk? Math.round((d.response_tokens||0)/tk*100):0; return `🧠 ${tp}% · 💬 ${rp}% · Σ ${tk}` })(),
         progress: d.total_samples ? d.current_index / d.total_samples : 0,
       })
-    } catch {}
+    } catch (e: any) {
+      toast({ title: 'Status refresh failed', description: e?.message || 'Could not load the latest run status.', variant: 'error' })
+    }
   }
 
   useEffect(() => {
@@ -155,8 +180,7 @@ export default function RunBenchmarkTab() {
   }, [connection.models, connection.selectedModel])
 
   useEffect(() => {
-    const m = connection.metadata?.[connection.selectedModel] as any
-    const ctx = m?.context_length || m?.max_context_length || m?.context_window
+    const ctx = api.modelContextLength(connection.metadata?.[connection.selectedModel])
     setContextWindow(ctx ? String(ctx) : 'N/A')
   }, [connection.selectedModel, connection.metadata])
 
@@ -264,7 +288,15 @@ export default function RunBenchmarkTab() {
         const data = await api.getActiveModelQueue()
         if (!mountedRef.current) return
         setQueueState(data as Record<string, unknown>)
-        if ((data.status === 'completed' || data.status === 'failed' || data.status === 'halted') && !queueNotifiedRef.current) {
+        const terminal = data.status === 'completed' || data.status === 'failed' || data.status === 'halted'
+        // Re-arm on a different queue id once it is actually running. If the
+        // first observation is already terminal (we missed its active phase),
+        // leave the flag alone so the one completion toast still fires.
+        if (data.queue_id && data.queue_id !== notifiedQueueIdRef.current) {
+          notifiedQueueIdRef.current = data.queue_id
+          if (!terminal) queueNotifiedRef.current = false
+        }
+        if (terminal && !queueNotifiedRef.current) {
           queueNotifiedRef.current = true
           toast({ title: "Model queue finished", description: `Queue ${data.status}: ${data.current_model_index}/${data.total_models} models`, variant: data.status === 'completed' ? 'success' : 'warning' })
         }
@@ -331,7 +363,11 @@ export default function RunBenchmarkTab() {
         openError('Cannot start', (<div className="space-y-2"><p className="text-sm">Resolve these first:</p><ul className="list-disc pl-5 space-y-1 text-sm">{issues.map((i,idx)=><li key={idx}>{i.message}</li>)}</ul></div>), actions.length? actions: undefined)
         return
       }
-    } catch {}
+    } catch (e: any) {
+      // Degraded check, not a silent pass — the start still proceeds with a
+      // visible warning so a broken readiness endpoint can't hide missing data.
+      toast({ title: 'Readiness check unavailable', description: e?.message || 'Starting without a preflight check.', variant: 'warning' })
+    }
     const common = {
       api_url: connection.apiUrl, api_key: connection.apiKey,
       temperature: useCustomTemp ? temperature : undefined,
@@ -342,6 +378,10 @@ export default function RunBenchmarkTab() {
     try {
       if (execKind === 'queue') {
         const r = await api.startModelQueue({ models: selectedModels, benchmarks: selectedBenchmarks, ...common })
+        // A locally started queue is a fresh completion candidate even if the
+        // previous queue ended terminal moments ago.
+        queueNotifiedRef.current = false
+        notifiedQueueIdRef.current = null
         dispatch({ type: 'SET_ACTIVE_RUN_ID', payload: null }); dispatch({ type: 'SET_ACTIVE_BATCH_ID', payload: null }); setRunMsg(r.message)
       } else if (execKind === 'batch') {
         const r = await api.startBatch({ model: selectedModels[0], benchmarks: selectedBenchmarks, ...common })

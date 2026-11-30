@@ -30,6 +30,15 @@ async function fetchJson<T>(url: string, options?: RequestInit): Promise<T> {
   return res.json();
 }
 
+/** Content-Disposition is untrusted input: a server or proxy can put path
+ *  separators, quotes or control characters in the filename. Reduce it to a
+ *  plain basename before handing it to `a.download`, and fall back to a safe
+ *  name when nothing usable remains. */
+function sanitizeDownloadFilename(value: string): string {
+  const basename = value.split(/[\\/]/).pop() ?? ''
+  return basename.replace(/[\\/"'\x00-\x1f\x7f]/g, '').trim()
+}
+
 /** Fetch a file from /api with the LAN Bearer token attached, then trigger a
  *  browser download. Plain `<a href>` links never carry Authorization, so
  *  they 401 on LAN-gated servers. Honours the server's Content-Disposition
@@ -44,8 +53,9 @@ export async function downloadAuthorized(path: string, fallbackFilename: string)
     throw new Error(`HTTP ${res.status}: ${text}`);
   }
   const cd = res.headers.get('content-disposition') || '';
-  const match = cd.match(/filename="?([^";]+)"?/i);
-  const filename = match?.[1] || fallbackFilename;
+  const match = cd.match(/filename\s*=\s*(?:"([^"]*)"|([^;\s]+))/i);
+  const serverName = sanitizeDownloadFilename(match?.[1] ?? match?.[2] ?? '');
+  const filename = serverName || sanitizeDownloadFilename(fallbackFilename) || 'download';
   const blob = await res.blob();
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
@@ -95,7 +105,16 @@ export interface ModelMetadata {
   context_length?: number | string;
   max_context_length?: number | string;
   context_window?: number | string;
-  [key: string]: any;
+  [key: string]: unknown;
+}
+
+/** Providers expose context length under different keys — one typed accessor. */
+export function modelContextLength(m: ModelMetadata | undefined | null): number | string | null {
+  if (!m) return null
+  for (const v of [m.context_length, m.max_context_length, m.context_window]) {
+    if (v !== undefined && v !== null && v !== '') return v
+  }
+  return null
 }
 
 interface ConnectResult {
@@ -167,7 +186,7 @@ interface BatchResponse {
   run_id: number | null;
   batch_id: string | null;
   message: string;
-  summary: any[];
+  summary: Record<string, unknown>[];
   batch_id_display: string;
 }
 
@@ -285,7 +304,7 @@ export interface RunStatus {
   thinking_tokens: number;
   response_tokens: number;
   repetition_warnings: number;
-  safety_metrics?: any;
+  safety_metrics?: Record<string, unknown>;
   notes?: string;
   created_at?: string;
 }
@@ -294,23 +313,30 @@ export function getRunStatus(runId: number) {
   return fetchJson<RunStatus>(`/run/${runId}/status`);
 }
 
+/** Hardware metrics from `GET /api/telemetry` and the poll payload's
+ *  `telemetry` key — the backend builds both from the same sampled dict. */
+export interface HardwareMetrics {
+  cpu_percent: number;
+  ram_used_gb: number;
+  ram_total_gb: number;
+  ram_percent: number;
+  gpu_available: boolean;
+  gpu_name: string | null;
+  gpu_load: number;
+  vram_total_mb: number;
+  vram_used_mb: number;
+  vram_percent: number;
+}
+
+/** Mirrors backend `build_poll_payload()`; shared by REST poll and SSE. */
 export interface PollResponse {
-  telemetry: {
-    cpu_percent: number;
-    ram_used_gb: number;
-    ram_total_gb: number;
-    ram_percent: number;
-    gpu_available: boolean;
-    gpu_name: string | null;
-    gpu_load: number;
-    vram_total_mb: number;
-    vram_used_mb: number;
-    vram_percent: number;
-  };
+  telemetry: HardwareMetrics;
   run_progress: {
     progress: number;
     status_md: string;
     active_task: string;
+    /** Backend `build_poll_payload()` currently sends only `status_md`; keep
+     *  this optional for forward compatibility with payloads that add it. */
     status?: string;
     current?: number;
     total?: number;
@@ -325,12 +351,14 @@ export interface PollResponse {
     progress: number;
     status_md: string;
     eta: string;
-    summary: any[];
+    summary: Record<string, unknown>[];
     batch_id: string;
     completed: number;
     total: number;
     current_benchmark: string;
   };
+  /** Backend always includes this (zeroed default when no run is active). */
+  anti_loop?: { rejected: number; tokens_saved: number; time_saved_s: number };
   active_run_override?: number | null;
   live_turn?: { run_id: number; turn: number; max_turns: number; elapsed: number; ts: number } | null;
   active_runs?: { run_id: number; model_name: string; benchmark_name: string; status: string; batch_id: string | null; current_index: number; total_samples: number }[];
@@ -407,20 +435,114 @@ export function loadHistory(limit?: number) {
   return fetchJson<{ runs: HistoryEntry[] }>(`/runs`);
 }
 
+/** One row of `GET /api/runs/{id}`'s `samples` array. Old runs carry snake_case
+ *  keys, newer runs the display keys — use the accessors below, never raw
+ *  dual-key `||` chains scattered across the UI. Extra scoring columns are
+ *  genuinely dynamic (per-benchmark scoring_details), hence the index sig. */
+export interface RunSample {
+  ID?: number;
+  Task?: string;
+  task_id?: string;
+  Correct?: string | boolean;
+  TPS?: number | string;
+  tps?: number | string;
+  'TTFT (s)'?: number | string;
+  ttft?: number | string;
+  Tokens?: number;
+  Thinking?: number;
+  Response?: number;
+  Error?: string;
+  error_message?: string;
+  Elapsed?: number | string;
+  elapsed_time?: number | string;
+  'ITL p95 (ms)'?: number | string | null;
+  'Transport KB'?: number | string | null;
+  category?: string;
+  Category?: string;
+  turns?: unknown;
+  [key: string]: unknown;
+}
+
+export const sampleTask = (s: RunSample): string => String(s.Task ?? s.task_id ?? '')
+/** Display form for task ids. `sampleTask()` deliberately keeps its raw `''`
+ *  semantics for keys/filters; use this where an empty string would render as
+ *  a blank dropdown option or enable a no-op "Generate diff" button. */
+export const sampleTaskLabel = (s: RunSample): string => sampleTask(s) || '—'
+export const sampleTtft = (s: RunSample): string | number => s['TTFT (s)'] ?? s.ttft ?? '—'
+export const sampleTps = (s: RunSample): string | number => s.TPS ?? s.tps ?? '—'
+export const sampleElapsed = (s: RunSample): string | number => s.Elapsed ?? s.elapsed_time ?? '—'
+export const sampleError = (s: RunSample): string => String(s.Error ?? s.error_message ?? '')
+export const sampleCategory = (s: RunSample): string => String(s.category ?? s.Category ?? '')
+
+export interface TurnMessage {
+  turn: number;
+  role: string;
+  content: string;
+  tool?: string;
+  tps?: number;
+  ttft?: number;
+  thinking_tokens?: number;
+  response_tokens?: number;
+  prompt_tokens?: number;
+  elapsed_time?: number;
+  [key: string]: unknown;
+}
+
+/** Every consumer dereferences `role`, `content`, and the numeric timing
+ *  fields (`tps.toFixed`, `content.length`, …), so a malformed element would
+ *  crash the whole conversation pane. Drop bad elements and flag the parse. */
+const isOptionalNumber = (v: unknown): boolean =>
+  v === undefined || (typeof v === 'number' && Number.isFinite(v))
+
+/** Parse `scoring_details.turns` when it arrives as a JSON string; returns only
+ *  well-formed turns plus a flag when any element was dropped or unparseable. */
+export function sampleTurns(s: RunSample): { turns: TurnMessage[]; parseError: boolean } {
+  const raw = s.turns
+  let list: unknown
+  if (Array.isArray(raw)) {
+    list = raw
+  } else if (typeof raw === 'string' && raw.trim()) {
+    try {
+      list = JSON.parse(raw)
+    } catch {
+      return { turns: [], parseError: true }
+    }
+  } else {
+    return { turns: [], parseError: false }
+  }
+  if (!Array.isArray(list)) return { turns: [], parseError: true }
+
+  const turns: TurnMessage[] = []
+  let dropped = false
+  for (const item of list) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) { dropped = true; continue }
+    const t = item as Record<string, unknown>
+    if (typeof t.role !== 'string' || typeof t.content !== 'string'
+        || !isOptionalNumber(t.turn) || !isOptionalNumber(t.tps) || !isOptionalNumber(t.ttft)
+        || !isOptionalNumber(t.thinking_tokens) || !isOptionalNumber(t.response_tokens)
+        || !isOptionalNumber(t.prompt_tokens) || !isOptionalNumber(t.elapsed_time)) {
+      dropped = true
+      continue
+    }
+    turns.push(t as unknown as TurnMessage)
+  }
+  return { turns, parseError: dropped }
+}
+
 export interface RunDetails {
   summary: string;
   benchmark_name?: string;
   context_length?: number | null;
-  samples: any[];
+  samples: RunSample[];
   samples_total?: number;
   sample_offset?: number;
   sample_limit?: number;
   failed_tasks: string[];
   selected_failed: string | null;
-  token_chart: any[];
-  ttft_histogram: any[];
-  tps_histogram: any[];
-  category_chart: any[];
+  token_chart: Record<string, unknown>[];
+  ttft_histogram: Record<string, unknown>[];
+  tps_histogram: Record<string, unknown>[];
+  category_chart: Record<string, unknown>[];
   // Effective-accuracy chain (retry_of null / retry_count 0 when un-retried)
   effective_correct?: number;
   effective_total?: number;
@@ -439,7 +561,7 @@ export interface RunDetails {
   ended_at?: string | null;
   error_class?: string | null;
   failed_at_index?: number | null;
-  run_meta?: Record<string, any>;
+  run_meta?: Record<string, unknown>;
 }
 
 export function loadRunDetails(runId: number, sampleLimit?: number) {
@@ -546,9 +668,9 @@ export function loadDepthResults(runId: number) {
 }
 
 export interface BatchSummary {
-  summary: any[];
-  chart: any[];
-  latency_chart: any[];
+  summary: Record<string, unknown>[];
+  chart: Record<string, unknown>[];
+  latency_chart: Record<string, unknown>[];
 }
 
 export function loadBatchSummary(batchId: string) {
@@ -608,10 +730,32 @@ export function skipModelQueue() {
   return fetchJson<{ status: string }>('/model-queue/skip', { method: 'POST' });
 }
 
+/** One merged row of the three comparison frames. Extra columns are dynamic. */
+export interface ComparisonRow {
+  'Run ID'?: number;
+  Run?: string | number;
+  Model?: string;
+  Benchmark?: string;
+  Status?: string;
+  Accuracy?: number | string;
+  Correct?: number | string;
+  Total?: number | string;
+  'Avg TPS'?: number | string;
+  'Avg TTFT (s)'?: number | string;
+  'Avg Prompt TPS (t/s)'?: number | string;
+  Thinking?: number;
+  Response?: number;
+  'Total Tokens'?: number;
+  'Avg Tokens/Sample'?: number | string;
+  'Median Tokens/Sample'?: number | string;
+  Skipped?: number;
+  [key: string]: unknown;
+}
+
 export interface ComparisonResult {
-  accuracy: any[];
-  latency: any[];
-  tokens: any[];
+  accuracy: ComparisonRow[];
+  latency: ComparisonRow[];
+  tokens: ComparisonRow[];
 }
 
 export function loadComparison(runIds: string) {
@@ -653,7 +797,7 @@ export function deleteRuns(runIds: number[]) {
 }
 
 export function clearAllHistory(confirmText: string) {
-  return fetchJson<{ history: any[]; leaderboard: LeaderboardEntry[]; status: string }>('/leaderboard/clear', {
+  return fetchJson<{ history: HistoryEntry[]; leaderboard: LeaderboardEntry[]; status: string }>('/leaderboard/clear', {
     method: 'POST',
     body: JSON.stringify({ confirm_text: confirmText }),
   });
@@ -677,18 +821,8 @@ export function syncLeaderboard(apiKey?: string) {
   });
 }
 
-export interface TelemetryData {
-  cpu_percent: number;
-  ram_total_gb: number;
-  ram_used_gb: number;
-  ram_percent: number;
-  gpu_available: boolean;
-  gpu_name: string | null;
-  vram_total_mb: number;
-  vram_used_mb: number;
-  vram_percent: number;
-  gpu_load: number;
-}
+/** Back-compat alias: HardwareMetrics is the shared poll/REST telemetry shape. */
+export type TelemetryData = HardwareMetrics;
 
 export function getTelemetry() {
   return fetchJson<TelemetryData>('/telemetry');
@@ -724,6 +858,18 @@ export function getBenchmarks() {
 
 export function invalidateBenchmarksCache() {
   _benchmarksCache = null
+}
+
+// Custom benchmarks can be created from the API/CLI with this tab open, so a
+// 5-minute TTL alone is too stale. Revalidate when the user comes back to the
+// page; guarded so SSR and non-DOM test runners can import this module safely.
+if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+  window.addEventListener('focus', invalidateBenchmarksCache);
+  if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible') invalidateBenchmarksCache();
+    });
+  }
 }
 
 export function downloadRuntimes() {

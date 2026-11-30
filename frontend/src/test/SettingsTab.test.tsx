@@ -1,4 +1,4 @@
-import { render, screen, fireEvent, waitFor } from '@testing-library/react'
+import { render, screen, fireEvent, waitFor, within } from '@testing-library/react'
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import SettingsTab from '@/pages/SettingsTab'
 import { BenchMaxProvider } from '@/lib/context'
@@ -100,6 +100,35 @@ describe('SettingsTab', () => {
       expect(api.installMcp).toHaveBeenCalledWith({ clients: ['all'], url: window.location.origin })
       expect(screen.getByText(/Connected claude/)).toBeInTheDocument()
     })
+  })
+
+  it('keeps Tab focus inside the custom-benchmark dialog', async () => {
+    renderSettings()
+    fireEvent.click(screen.getByRole('button', { name: 'New benchmark' }))
+    const dialog = screen.getByRole('dialog', { name: /New custom benchmark/ })
+    const focusable = Array.from(dialog.querySelectorAll<HTMLElement>('button, [href], input, textarea, select, [tabindex]:not([tabindex="-1"])'))
+      .filter(el => !el.hasAttribute('disabled') && el.tabIndex !== -1)
+    expect(focusable.length).toBeGreaterThan(2)
+    const first = focusable[0]
+    const last = focusable[focusable.length - 1]
+    last.focus()
+    fireEvent.keyDown(last, { key: 'Tab' })
+    expect(document.activeElement).toBe(first)
+    first.focus()
+    fireEvent.keyDown(first, { key: 'Tab', shiftKey: true })
+    expect(document.activeElement).toBe(last)
+  })
+
+  it('invalidates the benchmark cache after saving a custom benchmark', async () => {
+    const api = await import('@/lib/api')
+    vi.mocked(api.invalidateBenchmarksCache).mockClear()
+    renderSettings()
+    fireEvent.click(screen.getByRole('button', { name: 'New benchmark' }))
+    fireEvent.change(screen.getByLabelText('Custom benchmark name'), { target: { value: 'Company eval' } })
+    const dialog = screen.getByRole('dialog', { name: /New custom benchmark/ })
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Save' }))
+    await waitFor(() => expect(vi.mocked(api.createCustomBenchmark)).toHaveBeenCalled())
+    expect(vi.mocked(api.invalidateBenchmarksCache)).toHaveBeenCalled()
   })
 
   it('persists a changed default to localStorage', async () => {

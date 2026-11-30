@@ -1,19 +1,36 @@
-import { useState, useEffect } from 'react'
+import { useState, useEffect, useMemo } from 'react'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
-import { getTelemetry } from '@/lib/api'
+import { getTelemetry, type TelemetryData } from '@/lib/api'
 import { useApp } from '@/lib/context'
 import { AreaChart, Area, XAxis, YAxis, Tooltip, ResponsiveContainer } from 'recharts'
 import ChartEmpty from '@/components/ui/chart-empty'
+
+/** A compact history tick carries percentages, not absolute GB/MB readings.
+ *  Missing fields stay absent here — the cards render "—" for them instead of
+ *  inventing a 0.0 measurement while the richer REST payload is pending. */
+type CurrentMetrics = Partial<Pick<TelemetryData,
+  'cpu_percent' | 'ram_percent' | 'ram_used_gb' | 'ram_total_gb' |
+  'gpu_available' | 'gpu_name' | 'gpu_load' | 'vram_used_mb' | 'vram_total_mb' | 'vram_percent'>>
 
 function MetricChart({ title, data, dataKey, color, unit, desc }: { title: string; data: { t: number; [k: string]: number }[]; dataKey?: string; color?: string; unit?: string; desc?: string }) {
   const c = color || 'var(--chart-cpu)'
   const key = dataKey || 'v'
   const gid = `g-${title.replace(/\W/g,'')}`
-  const latest = data.length ? data[data.length-1][key] : 0
-  const max = data.length ? Math.max(...data.map(d=>d[key])) : 0
-  const min = data.length ? Math.min(...data.map(d=>d[key])) : 0
+  // One pass over the series per render (instead of two map + spread passes)
+  // and only when the memoized series actually changes.
+  const stats = useMemo(() => {
+    if (!data.length) return { latest: 0, max: 0, min: 0 }
+    let max = data[0][key], min = data[0][key]
+    for (const point of data) {
+      const v = point[key]
+      if (v > max) max = v
+      if (v < min) min = v
+    }
+    return { latest: data[data.length - 1][key], max, min }
+  }, [data, key])
+  const { latest, max, min } = stats
   return (
     <div className="rounded-xl border bg-card p-4 overflow-hidden relative">
       <div className="absolute inset-0 opacity-[0.06] pointer-events-none" style={{ background: `radial-gradient(520px 200px at 85% 0%, ${c}, transparent 60%)` }} />
@@ -44,7 +61,7 @@ function MetricChart({ title, data, dataKey, color, unit, desc }: { title: strin
             <YAxis hide domain={[0,100]} />
             <Tooltip
               contentStyle={{ background: 'var(--card-bg)', border: '1px solid var(--border-color)', borderRadius: 10, fontSize: 12 }}
-              formatter={(v:number)=>[`${v.toFixed(1)}${unit||''}`, title]}
+              formatter={(v)=>[`${(v as number).toFixed(1)}${unit||''}`, title]}
               labelFormatter={()=>''}
             />
             <Area type="monotone" dataKey={key} stroke={c} strokeWidth={2} fill={`url(#${gid})`} isAnimationActive={false} dot={false} activeDot={{ r: 3, fill: c, strokeWidth: 0 }} />
@@ -60,31 +77,47 @@ export default function HardwareTab() {
   const { state, dispatch } = useApp()
   const history = state.hardwareHistory
   const tick = state.hardwareTick
-  const [current, setCurrent] = useState<import('@/lib/api').TelemetryData | null>(null)
+  const [restCurrent, setRestCurrent] = useState<TelemetryData | null>(null)
 
+  // REST-only mode: `useHardwarePolling` feeds history, but this fetch keeps the
+  // richer current-value fields (GPU name, VRAM MB). While SSE is live the
+  // stream tick already feeds hardwareHistory — a second HTTP poller here would
+  // double every chart point and race the authoritative stream data.
   useEffect(() => {
-    // Don't duplicate polling while telemetry is paused (the global poller
-    // respects pause; this one did not).
-    if (state.telemetryPaused) return
+    if (state.sseActive || state.telemetryPaused) return
     let cancelled = false
     async function fetchCurrent() {
       try {
         const t = await getTelemetry()
-        if (!cancelled) setCurrent(t)
+        if (!cancelled) setRestCurrent(t)
       } catch (err) {
         console.warn('Hardware telemetry poll failed:', err)
       }
     }
     fetchCurrent(); const id = setInterval(fetchCurrent, 3000)
     return () => { cancelled = true; clearInterval(id) }
-  }, [state.telemetryPaused])
+  }, [state.sseActive, state.telemetryPaused])
 
-  useEffect(() => {
-    if (history.length && !current) {
-      const last = history[history.length-1]
-      setCurrent(prev => prev ?? { cpu_percent:last.cpu, ram_percent:last.ram, ram_used_gb:0, ram_total_gb:0, gpu_available: last.gpu>0||last.vram>0, gpu_name:null, gpu_load:last.gpu, vram_used_mb:0, vram_total_mb:0, vram_percent:last.vram } as any)
+  // Current cards follow the last history tick on every render — never frozen
+  // into state on the first tick (SSE ticks would otherwise stop updating them).
+  const lastTick = history.length ? history[history.length - 1] : undefined
+  const historyCurrent: CurrentMetrics | null = useMemo(() => lastTick ? {
+    cpu_percent: lastTick.cpu, ram_percent: lastTick.ram,
+    gpu_available: lastTick.gpu > 0 || lastTick.vram > 0,
+    gpu_load: lastTick.gpu, vram_percent: lastTick.vram,
+  } : null, [lastTick])
+  const current: CurrentMetrics | null = state.sseActive ? historyCurrent : (restCurrent ?? historyCurrent)
+
+  // Chart series are derived once per history change, not on every tick render.
+  const series = useMemo(() => {
+    const recent = history.slice(-80)
+    return {
+      cpu: recent,
+      ram: recent.map(p => ({ t: p.t, v: p.ram })),
+      gpu: recent.map(p => ({ t: p.t, v: p.gpu })),
+      vram: recent.map(p => ({ t: p.t, v: p.vram })),
     }
-  }, [history, current])
+  }, [history])
 
   const gpuAvail = current?.gpu_available
   const paused = state.telemetryPaused
@@ -119,31 +152,31 @@ export default function HardwareTab() {
         <Card>
           <CardHeader className="pb-2"><CardTitle className="text-xs">System RAM</CardTitle></CardHeader>
           <CardContent>
-            <div className="text-[18px] font-display font-semibold tracking-tight leading-none">{current ? `${current.ram_used_gb.toFixed(1)} / ${current.ram_total_gb.toFixed(1)} GB` : '—'}</div>
+            <div className="text-[18px] font-display font-semibold tracking-tight leading-none">{current?.ram_used_gb != null && current.ram_total_gb != null ? `${current.ram_used_gb.toFixed(1)} / ${current.ram_total_gb.toFixed(1)} GB` : '—'}</div>
             <div className="text-xs text-muted-foreground mt-1">{current?.ram_percent?.toFixed(1) ?? '—'}% used</div>
           </CardContent>
         </Card>
         <Card>
           <CardHeader className="pb-2"><CardTitle className="text-xs">GPU</CardTitle></CardHeader>
           <CardContent>
-            <div className="text-[22px] font-display font-semibold tracking-tight leading-none">{gpuAvail ? `${current!.gpu_load.toFixed(1)}%` : 'N/A'}</div>
-            <div className="text-xs text-muted-foreground truncate mt-1">{gpuAvail ? (current!.gpu_name || 'GPU detected') : 'No GPU — CPU/MPS fallback'}</div>
+            <div className="text-[22px] font-display font-semibold tracking-tight leading-none">{gpuAvail ? (current?.gpu_load != null ? `${current.gpu_load.toFixed(1)}%` : '—') : 'N/A'}</div>
+            <div className="text-xs text-muted-foreground truncate mt-1">{gpuAvail ? (current?.gpu_name || 'GPU detected') : 'No GPU — CPU/MPS fallback'}</div>
           </CardContent>
         </Card>
         <Card>
           <CardHeader className="pb-2"><CardTitle className="text-xs">VRAM</CardTitle></CardHeader>
           <CardContent>
-            <div className="text-[18px] font-display font-semibold tracking-tight leading-none">{gpuAvail ? `${current!.vram_used_mb.toFixed(0)} / ${current!.vram_total_mb.toFixed(0)} MB` : 'N/A'}</div>
-            <div className="text-xs text-muted-foreground mt-1">{gpuAvail ? `${current!.vram_percent.toFixed(1)}% used` : '—'}</div>
+            <div className="text-[18px] font-display font-semibold tracking-tight leading-none">{gpuAvail ? (current?.vram_used_mb != null && current.vram_total_mb != null ? `${current.vram_used_mb.toFixed(0)} / ${current.vram_total_mb.toFixed(0)} MB` : '—') : 'N/A'}</div>
+            <div className="text-xs text-muted-foreground mt-1">{gpuAvail ? (current?.vram_percent != null ? `${current.vram_percent.toFixed(1)}% used` : '—') : '—'}</div>
           </CardContent>
         </Card>
       </div>
 
       <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-        <MetricChart title="CPU usage" data={history.slice(-80)} dataKey="cpu" color="var(--chart-cpu)" unit="%" />
-        <MetricChart title="RAM usage" data={history.slice(-80).map(p=>({ t:p.t, v:p.ram }))} color="var(--chart-ram)" unit="%" />
-        <MetricChart title="GPU load" data={history.slice(-80).map(p=>({ t:p.t, v:p.gpu }))} color="var(--chart-gpu)" unit="%" />
-        <MetricChart title="VRAM usage" data={history.slice(-80).map(p=>({ t:p.t, v:p.vram }))} color="var(--chart-vram)" unit="%" />
+        <MetricChart title="CPU usage" data={series.cpu} dataKey="cpu" color="var(--chart-cpu)" unit="%" />
+        <MetricChart title="RAM usage" data={series.ram} color="var(--chart-ram)" unit="%" />
+        <MetricChart title="GPU load" data={series.gpu} color="var(--chart-gpu)" unit="%" />
+        <MetricChart title="VRAM usage" data={series.vram} color="var(--chart-vram)" unit="%" />
       </div>
 
       {!history.length && (

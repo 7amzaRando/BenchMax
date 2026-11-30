@@ -77,6 +77,21 @@ describe('RunTelemetryCharts', () => {
     expect(getRunTelemetry).toHaveBeenCalledWith(7)
   })
 
+  it('themes every tooltip instead of Recharts\' white default', async () => {
+    ;(getRunTelemetry as any).mockResolvedValue(populated)
+    render(<RunTelemetryCharts runId={7} />)
+    await screen.findAllByTestId('linechart')
+    expect(tooltipProps).toHaveLength(3)
+    tooltipProps.forEach(props => {
+      expect(props.contentStyle).toMatchObject({
+        background: 'var(--card-bg)',
+        border: '1px solid var(--border-color)',
+        color: 'var(--foreground)',
+      })
+      expect(props.labelStyle).toMatchObject({ color: 'var(--muted-fg)' })
+    })
+  })
+
   it('shows the unavailable message when the fetch fails', async () => {
     ;(getRunTelemetry as any).mockRejectedValue(new Error('nope'))
     render(<RunTelemetryCharts runId={9} />)
@@ -104,7 +119,9 @@ describe('RunTelemetryCharts', () => {
       expect(props.tickFormatter(1560)).toBe('26.0m')
     })
     tooltipProps.forEach(props => {
-      expect(props.labelFormatter).toBe(formatElapsed)
+      // Recharts v3 passes ReactNode labels; the thin adapter must render the
+      // same text as formatElapsed for the chart's numeric `t` values.
+      expect(props.labelFormatter(1560)).toBe(formatElapsed(1560))
       expect(props.labelFormatter(1560)).toBe('26.0m')
     })
     expect(screen.getByText(/312 samples over 26\.0m/)).toBeInTheDocument()

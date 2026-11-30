@@ -12,15 +12,15 @@ import { useApp } from '@/lib/context'
 import { REDUCED_MOTION } from '@/lib/motion'
 
 function getSyncStyle(status: string): string {
-  const isError = status.includes('Error') || status.includes('failed') || status.includes('❌') || status.includes('first') || status.includes('enter') || status.includes('Synced 0/')
+  const isError = status.includes('Error') || status.includes('failed') || status.includes('❌') || status.includes('first') || status.includes('enter') || status.includes('masked') || status.includes('Synced 0/')
   const isSuccess = status.includes('✅')
   if (isError) return 'text-xs px-3 py-2 rounded-lg border bg-red-50 text-red-700 border-red-200 dark:bg-red-950/30 dark:text-red-300 dark:border-red-900'
   if (isSuccess) return 'text-xs px-3 py-2 rounded-lg border bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950/30 dark:text-emerald-300 dark:border-emerald-900'
   return 'text-xs px-3 py-2 rounded-lg border bg-muted text-muted-foreground'
 }
 function Medal({ rank }: { rank: number }) {
-  if (rank === 1) return <span className="inline-flex items-center justify-center w-7 h-7 rounded-full bg-amber-400 text-white text-xs font-bold">1</span>
-  if (rank === 2) return <span className="inline-flex items-center justify-center w-7 h-7 rounded-full bg-zinc-400 text-white text-xs font-bold">2</span>
+  if (rank === 1) return <span className="inline-flex items-center justify-center w-7 h-7 rounded-full bg-amber-400 text-slate-900 text-xs font-bold">1</span>
+  if (rank === 2) return <span className="inline-flex items-center justify-center w-7 h-7 rounded-full bg-zinc-400 text-slate-900 text-xs font-bold">2</span>
   if (rank === 3) return <span className="inline-flex items-center justify-center w-7 h-7 rounded-full bg-amber-700 text-white text-xs font-bold">3</span>
   return <span className="inline-flex items-center justify-center w-7 h-7 rounded-full bg-muted text-muted-foreground text-xs font-mono">{rank}</span>
 }
@@ -53,7 +53,29 @@ export default function LeaderboardTab({ onDelete }: { onDelete?: () => void }) 
   const [hideQuickTests, setHideQuickTests] = useState(false)
 
   useEffect(()=>{ loadLeaderboard()}, [historyRefreshKey])
-  useEffect(()=>{ api.getLeaderboardSettings().then(d=>{ const k=d.api_key||''; if(k.includes('*')) setKeyExists(true); else if(k){ setKeyExists(true); localStorage.setItem('lbApiKey',k); setApiKey(k)} else setKeyExists(false)}).catch(()=>{})},[])
+  useEffect(()=>{
+    // Older builds persisted the raw key here. The backend already stores it,
+    // so delete the legacy copy on load instead of carrying it past logout.
+    try { localStorage.removeItem('lbApiKey') } catch { /* storage unavailable */ }
+    let mounted = true
+    api.getLeaderboardSettings().then(d=>{
+      if (!mounted) return
+      const k = d.api_key || ''
+      setKeyExists(!!k)
+      // The settings endpoint masks stored keys. Any plaintext key lives only
+      // in this component's memory for the session — never in localStorage,
+      // where it would survive logout and be readable by XSS/extensions.
+      if (k && !k.includes('*')) setApiKey(k)
+    }).catch(()=>{})
+    return ()=>{ mounted = false }
+  },[])
+  // LanLoginGate broadcasts when LAN auth is dropped (including Settings'
+  // "Log out of this browser"). Drop the in-memory key with the session.
+  useEffect(()=>{
+    const onLogout = () => setApiKey('')
+    window.addEventListener('benchmax:lan-logout', onLogout)
+    return ()=> window.removeEventListener('benchmax:lan-logout', onLogout)
+  },[])
 
   async function loadLeaderboard(){ try{ const d=await api.loadLeaderboard(); setEntries(d.leaderboard||[])}catch{ setSyncStatus('Failed to load leaderboard')} }
 
@@ -80,13 +102,18 @@ export default function LeaderboardTab({ onDelete }: { onDelete?: () => void }) 
   async function handleDelete(runId:number){ try{ const d=await api.deleteLeaderboardEntry(runId); setEntries(d.leaderboard||[]); onDelete?.(); dispatch({ type:'INCREMENT_HISTORY_REFRESH'}) }catch{ setSyncStatus('Failed to delete entry') } }
   function handleViewInHistory(runId:number){ dispatch({ type:'SET_ACTIVE_TAB', payload:'history'}); setTimeout(()=>{ document.querySelector(`[data-run-id="${runId}"]`)?.scrollIntoView({ behavior:'smooth', block:'center'})},300)}
   async function handleSaveKey(){
-    const v=apiKey.trim(); if(!v || v.includes('*')) return
-    try{ localStorage.setItem('lbApiKey',v); const d=await api.saveLeaderboardSettings(v); setSyncStatus(d.status); setKeyExists(true)}catch(e:any){ setSyncStatus(e.message)}
+    const v=apiKey.trim()
+    if(!v){ setSyncStatus('❌ Enter an API key before saving.'); return }
+    if(v.includes('*')){ setSyncStatus('❌ That key is masked — paste the real key to replace it.'); return }
+    try{ const d=await api.saveLeaderboardSettings(v); setSyncStatus(d.status); setKeyExists(true)}catch(e:any){ setSyncStatus(e.message)}
   }
   async function handleSync(){
-    if(!apiKey.trim() || apiKey.includes('*')){ setSyncStatus('❌ Enter your leaderboard API key first (contact the project author).'); return}
-    const key=apiKey || localStorage.getItem('lbApiKey') || ''
-    try{ localStorage.setItem('lbApiKey',key); const d=await api.syncLeaderboard(key); setSyncStatus(d.status)}catch(e:any){ setSyncStatus(e.message)}
+    const key=apiKey.trim()
+    if(key.includes('*')){ setSyncStatus('❌ That key is masked — paste the real key to sync with it.'); return }
+    if(!key && !keyExists){ setSyncStatus('❌ Enter your leaderboard API key first (contact the project author).'); return }
+    // Fresh key from memory wins; otherwise an empty value tells the backend
+    // to use its stored key (the settings endpoint only returns a mask).
+    try{ const d=await api.syncLeaderboard(key || ''); setSyncStatus(d.status)}catch(e:any){ setSyncStatus(e.message)}
   }
   function handleExportLB(){
     // Browser-side for CSV (properly escaped) and JSON; Excel goes through
@@ -214,7 +241,7 @@ export default function LeaderboardTab({ onDelete }: { onDelete?: () => void }) 
             <Input type="password" placeholder={keyExists ? 'Key saved — type to replace' : 'Leaderboard API key'} value={apiKey} onChange={e=>setApiKey(e.target.value)} className="font-mono text-xs" />
             {keyExists && <span className="text-xs text-emerald-600 dark:text-emerald-400 self-center hidden sm:inline">✓ Saved</span>}
             <Button variant="outline" size="sm" onClick={handleSaveKey}>Save</Button>
-            <Button size="sm" onClick={handleSync} disabled={!apiKey.trim()}>Sync</Button>
+            <Button size="sm" onClick={handleSync} disabled={!apiKey.trim() && !keyExists}>Sync</Button>
           </div>
           {syncStatus && <div className={getSyncStyle(syncStatus)}>{syncStatus}</div>}
         </CardContent>
