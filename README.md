@@ -39,7 +39,7 @@ BenchMax has been quiet since v2.0.3. **Project Phoenix** is the comeback releas
 
 - **A full eval suite, not a demo.** 35 benchmarks and 42,572 samples across code, math, reasoning, knowledge, instruction following, tool calling, safety, vision, long context, and agentic tasks.
 - **Everything stays local.** Runs, answers, diffs, token counts, and hardware telemetry live in SQLite. No cloud account, no API key for the app itself.
-- **Speed is measured, not guessed.** Time-to-first-token, tokens/sec, thinking vs answer tokens, and per-run hardware charts are captured for every sample.
+- **Latency is measured; token counts are estimated.** Time-to-first-token and elapsed time come from the live stream, and per-run hardware charts are captured for every sample. When a provider reports only a total token count (or none), the thinking/answer split and tokens/sec fall back to a ratio-based or ~4-chars-per-token estimate — accurate enough for comparisons, not billing-grade.
 - **Built for comparing models.** Batch queues, multi-model load/unload queues, pause/resume from the exact sample, retries, head-to-head charts, and exports.
 - **Agent-ready.** A 52-command CLI, a 20-tool MCP server, a REST API, and run-completion webhooks.
 - **Extensible.** Drop a JSON benchmark into Settings and run it with the same scorers — no Python and no rebuild.
@@ -155,19 +155,19 @@ A deeper map — module boundaries, run lifecycle, invariants, and sharp edges �
 ## Development
 
 ```powershell
-# Backend (1,020 tests)
+# Backend (1,251 tests across 73 files)
 .venv\Scripts\python -m pytest -q
-.venv\Scripts\python -m pytest -q -m docker      # 20 Docker-graded tests
+.venv\Scripts\python -m pytest -q -m docker      # Docker-graded tests skip without benchmax-sandbox
 .venv\Scripts\ruff check .
 
-# Frontend (147 tests)
+# Frontend (212 tests across 32 files)
 cd frontend
 npm test
 npx tsc --noEmit
 npm run build
 ```
 
-The backend suite uses temporary databases and never touches `records/benchmax.db`. Docker-marked tests skip automatically when the `benchmax-sandbox` image is missing.
+The backend suite uses temporary databases and never touches `records/benchmax.db`. Docker-marked tests skip automatically when the `benchmax-sandbox` image is missing. Test counts are refreshed on each release; when docs and the tree disagree, the tree wins.
 
 ---
 

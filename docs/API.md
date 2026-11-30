@@ -24,7 +24,7 @@
 | `POST` | `/api/run/{id}/cancel-resume` | Cancel a queued run (never auto-starts; restores a visible, resumable status — PAUSED if it never started) | — | `{status}` (404 missing, 409 not queued) |
 | `POST` | `/api/resume-queue/{id}/move` | Move a queued run up/down in the FIFO queue | `{direction: "up" \| "down"}` | `{status}` (409 not queued / at edge) |
 | `POST` | `/api/run/{id}/halt` | Halt a run (resumable later via resume) | — | `{status}` |
-| `POST` | `/api/run/{id}/retry-failed` | Re-run only the failed samples of the run itself, in place (HTTP 201; 409 wrong state / no failures / runtime-generated benchmark) | Optional `{api_url, api_key}` (cloud-provider auth) | `{run_id, parent_run_id (null), retried, message}` |
+| `POST` | `/api/run/{id}/retry-failed` | Re-run only the failed samples of the run itself, in place (HTTP 201; 409 wrong state / no failures / unknown failure type / runtime-generated benchmark) | Optional `{api_url, api_key, only_skipped?, failure_types?}` (see below) | `{run_id, parent_run_id (null), retried, message}` |
 | `GET` | `/api/provider` | Saved default provider endpoint | — | `{url, set}` |
 | `POST` | `/api/provider` | Validate + probe + save default endpoint | `{url, api_key?}` (key probe-only) | `{url, reachable, latency_ms, models_loaded}` |
 | `GET` | `/api/provider/health` | Backend reachable? (`?api_url=` overrides default) | — | `{reachable, latency_ms, models_loaded, models}` |
@@ -61,12 +61,29 @@ All three share a `BaseRunParams` base:
 
 Omit `api_url` to use the saved default provider (`POST /api/provider`); omit `api_key` for local backends. Keys are never stored server-side.
 
+### Retry failed samples by failure type
+
+`POST /api/run/{id}/retry-failed` accepts an optional body. `failure_types` narrows the in-place retry to specific failure classes (single-source classification in `backend/ops/failures.py`):
+
+```json
+{ "failure_types": ["repetition", "skipped"], "only_skipped": false }
+```
+
+| Field | Meaning |
+|-------|---------|
+| `failure_types` | Optional list of bucket names; omitted/`[]` retries **all** failures. Unknown names → HTTP 409 with the valid list. |
+| `only_skipped` | Legacy shortcut equivalent to `failure_types: ["skipped"]` (Docker-unavailable samples). |
+
+Valid buckets (also the keys of `failure_breakdown` below): `repetition`, `skipped`, `no_answer`, `extraction`, `execution`, `wrong_answer`, `other`. A row maps to exactly one bucket; precedence is fixed (repetition → skipped → no_answer → extraction → execution → wrong_answer → other). `skipped` also matches historical rows whose error message names the Docker daemon/image.
+
+Equivalents: CLI `--failure-type TYPE` (repeatable) or `--failure-types "TYPE,TYPE"`; MCP `retry_failed_samples(run_id, failure_types=[...])`.
+
 ## Data & Export
 
 | Method | Endpoint | Description |
 |--------|----------|-------------|
 | `GET` | `/api/runs` | List all runs (`?offset=N&limit=N`, limit capped at 500, `limit=0` = all) |
-| `GET` | `/api/runs/{id}` | Full run details + per-sample results (samples paginated via `?sample_offset=N&sample_limit=N`, `sample_limit=0` = all) |
+| `GET` | `/api/runs/{id}` | Full run details + per-sample results (samples paginated via `?sample_offset=N&sample_limit=N`, `sample_limit=0` = all); includes `failure_breakdown` (counts per valid bucket above) and `failure_total` (sum) for the retry-by-type control |
 | `DELETE` | `/api/runs?run_ids=1,2` | Delete multiple runs (canonical path; empty/invalid IDs → HTTP 400) |
 | `GET` | `/api/runs/{id}/card` | Copy-paste Trusted Card block for a run |
 | `GET` | `/api/runs/{id}/telemetry` | Per-run hardware telemetry: sampled CPU/RAM/GPU/VRAM (5s), peak/raw stats + derived metrics (`tokens_per_gb_vram`, `avg_tps_per_gb_vram` — derived, not official). `max_points` 0=raw (cap 20,000), 50-2000, default 600. Old runs → `enabled:true` + empty series, HTTP 200 |
@@ -153,7 +170,7 @@ in the Run tab under the **Custom** category without a server restart.
 - `201` — `POST /api/run/start`, `/api/batch/start`, `/api/model-queue/start`, `POST /api/custom-benchmarks`, `POST /api/run/{id}/retry-failed` on success.
 - `400` — empty selection (`benchmarks: []` / `models: []`), unknown benchmark name on run/batch/model-queue start; empty/unparseable bulk delete (`DELETE /api/runs`, `/api/leaderboard` with no valid IDs); invalid custom-benchmark definition (`POST`/`PUT /api/custom-benchmarks*` — body is `{detail: {errors: [...]}}` listing every problem found).
 - `404` — unknown run (`GET /run/{id}/status`, `PATCH /runs/{id}/notes`, `GET /runs/{id}/card`), empty export (nothing to download), unknown custom-benchmark slug.
-- `409` — run control refused for the current status (pause a completed run, resume a running run, halt a finished run); `POST /api/run/{id}/retry-failed` on an active run, a run with no failures, or a runtime-generated benchmark (NIAHS/RULER); `POST /api/model-queue/start` while a queue is already running.
+- `409` — run control refused for the current status (pause a completed run, resume a running run, halt a finished run); `POST /api/run/{id}/retry-failed` on an active run, a run with no failures (for the selected types), an unknown `failure_types` bucket, or a runtime-generated benchmark (NIAHS/RULER); `POST /api/model-queue/start` while a queue is already running.
 - `429` — reserved for the historical contract (currently unused): a run start when `MAX_CONCURRENT_RUNS` was already saturated. Fresh runs and resumes now queue automatically and start one at a time; nothing is refused for busyness.
 - `500` — unrecognized service failure. The body carries the raw message (the UI surfaces it as an error toast); detailed tracebacks are logged server-side.
 
@@ -199,7 +216,7 @@ py cli.py results --run-id 1 --json                        # Results as JSON
 | `cancel-resume --run-id N` | Cancel a queued run (the run never auto-starts) |
 | `queue-move --run-id N --direction up\|down` | Move a queued run in the queue |
 | `halt --run-id N` | Halt a run |
-| `retry-failed --run-id N` | Re-run only the failed samples of a finished run in place — the same run is re-opened for just the failures and re-scored, no child run is created (`--api-url`/`--api-key` for cloud-backed parents; `--only-skipped` retries solely the Docker-unavailable skipped samples, e.g. HumanEval when Docker was down; `--wait` to block) |
+| `retry-failed --run-id N` | Re-run only the failed samples of a finished run in place — the same run is re-opened for just the failures and re-scored, no child run is created (`--api-url`/`--api-key` for cloud-backed parents; `--only-skipped` retries solely the Docker-unavailable skipped samples; `--failure-type TYPE` repeatable or `--failure-types "TYPE,TYPE"` select failure buckets: repetition, skipped, no_answer, extraction, execution, wrong_answer, other; `--wait` to block) |
 | `export --run-id N --format CSV` | Export results |
 | `export-selected --run-ids 1,2 --format CSV` | Export selected runs |
 | `export-batch --batch-id UUID` | Export batch results |
@@ -248,7 +265,7 @@ Register an HTTP(S) URL once; every run that reaches COMPLETED/FAILED/HALTED fir
 
 ## MCP Server
 
-BenchMax speaks the Model Context Protocol two ways (20 tools: benchmarks/history/results/status/control/resume-queue/cancel-resume/move/retry-failed/telemetry plus `run_benchmark`, `run_batch`, `compare_runs`, `set_endpoint`, `get_endpoint`, `list_models`, `check_endpoint_health`, `register_webhook`, `list_webhooks`, `delete_webhook`):
+BenchMax speaks the Model Context Protocol two ways (20 tools: benchmarks/history/results/status/control/resume-queue/cancel-resume/move/retry-failed/telemetry plus `run_benchmark`, `run_batch`, `compare_runs`, `set_endpoint`, `get_endpoint`, `list_models`, `check_endpoint_health`, `register_webhook`, `list_webhooks`, `delete_webhook`). `retry_failed_samples(run_id, failure_types=[...])` takes the same bucket list as the REST body; `get_results(run_id)` proxies `GET /api/runs/{id}` and exposes each run's `failure_breakdown`/`failure_total`:
 
 - **Stdio** (same machine): `.venv\Scripts\python mcp_server.py` — point any MCP client at it.
 - **Remote** (LAN included): `http://127.0.0.1:8000/mcp` (Streamable HTTP, LAN clients need the Bearer token).

@@ -112,8 +112,19 @@ py cli.py model-queue-active  # check progress
 | `cancel-resume --run-id N` | Cancel a queued run (never starts) | `py cli.py cancel-resume --run-id 1` |
 | `queue-move --run-id N --direction up\|down` | Move a queued run in the queue | `py cli.py queue-move --run-id 1 --direction up` |
 | `halt` | Stop permanently | `py cli.py halt --run-id 1` |
-| `retry-failed` | Re-run only the failed samples of a finished run in place — the same run is re-opened for just the failures, no child run (409 on an active run, no failures, or NIAHS/RULER; `--only-skipped` retries just the Docker-unavailable skipped samples) | `py cli.py retry-failed --run-id 1 --wait` (add `--only-skipped` for Docker-skipped samples; `--api-url`/`--api-key` for cloud-backed parents - keys are never persisted) |
+| `retry-failed` | Re-run only the failed samples of a finished run in place — the same run is re-opened for just the failures, no child run (409 on an active run, no failures for the selection, an unknown failure type, or NIAHS/RULER) | `py cli.py retry-failed --run-id 1 --wait` (select buckets with `--failure-type TYPE` / `--failure-types "TYPE,TYPE"`; `--only-skipped` is the legacy Docker-skip shortcut; `--api-url`/`--api-key` for cloud-backed parents — keys are never persisted) |
 | `poll` | Live telemetry | `py cli.py poll --run-id 1` |
+
+#### Retry by failure type
+
+`retry-failed` can target one or more failure buckets instead of every failed sample. Classification is single-source (`backend/ops/failures.py`) and shared with the run-details breakdown. Valid buckets: `repetition`, `skipped`, `no_answer`, `extraction`, `execution`, `wrong_answer`, `other`. `skipped` covers Docker-unavailable samples (marked skips **or** historical rows whose error message names the Docker daemon/image). A row belongs to exactly one bucket; precedence is repetition → skipped → no_answer → extraction → execution → wrong_answer → other.
+
+```powershell
+py cli.py retry-failed --run-id 7 --failure-type repetition --failure-type skipped --wait
+py cli.py retry-failed --run-id 7 --failure-types "repetition,skipped" --wait   # same selection, comma form
+```
+
+The same selection is available over REST (`POST /api/run/{id}/retry-failed` with `{"failure_types": [...]}`; `only_skipped: true` is the legacy equivalent of `["skipped"]`) and via MCP (`retry_failed_samples(run_id=..., failure_types=[...])`). An unknown bucket returns HTTP 409 with the valid list and makes no changes. Before retrying, inspect `GET /api/runs/{id}` — it includes `failure_breakdown` (per-bucket counts) and `failure_total`; the MCP equivalent is `get_results(run_id=...)`.
 
 ### Results & History
 
@@ -302,8 +313,8 @@ Every command supports `--json`. Use this for programmatic parsing.
 8. Check `py cli.py status --run-id N` if a run seems stuck
 9. Use `pause`/`resume` to manage long runs without losing progress
 10. Export to CSV for spreadsheets, JSON for code
-11. Code benchmarks use Docker sandbox (`benchmax-sandbox` — Docker-only, clear error if unavailable). Ensure Docker Desktop is running and image is built (`GET /api/docker/status`).
-12. Aider Polyglot uses Docker `benchmax-sandbox` (network-allowed container) — no separate runtime download; `py cli.py build-docker` builds the image
+11. The six code benchmarks (HumanEval, HumanEval+, BigCodeBench ×2, LiveCodeBench, Aider Polyglot) are Docker-only (`benchmax-sandbox`) and error clearly if Docker is unavailable — check `GET /api/docker/status` and build with `py cli.py build-docker`. The *mixed* benchmarks differ: CRUXEval's input-generation tasks and LiveBench's coding questions **skip with a warning** when the sandbox is down (LiveBench coding also skips unconditionally — it ships no upstream tests); they are recorded as skips, not failures. Re-grade them later with `retry-failed --only-skipped`.
+12. Aider Polyglot grades all 6 languages in the Docker sandbox with **network off by default** — no separate runtime download. Only 3 Rust samples whose `Cargo.toml` needs crates.io (`gigasecond`, `grep`, `simple-cipher`) get a network-enabled container, with `host.docker.internal` pinned to loopback so model-generated code cannot reach the host. Those 3 are being made skip-on-network by a security agent; if that path is unavailable they may appear as skips rather than failures.
 13. Benchmark runs never overlap — a start (single/batch/model queue from the Run tab, retry, or resume) while something is active is queued FIFO and auto-starts when the active run finishes; the multi-model queue waits for idle before loading its first model; `py cli.py resume-queue` lists the queue, `queue-move` reorders it (↑/↓ buttons in the History tab strip), `cancel-resume` removes an entry; pause/halt/resume on a missing run is 404, on a wrong-state run is 409
 14. Same API under `/api/v1/*` (e.g. `GET /api/v1/poll`); bulk delete via `DELETE /api/runs?run_ids=1,2` (the `/api/leaderboard` delete paths are deprecated aliases)
 15. Unattended quality loop: `py cli.py run ... --wait` then `py cli.py retry-failed --run-id N --wait` — only the failed samples re-run, scored back into the same run; run status exposes `effective_accuracy`/`retry_count` for the run (merged chain for legacy child runs; runtime-generated benchmarks like NIAHS and RULER refuse retries with 409)

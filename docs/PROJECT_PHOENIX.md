@@ -9,7 +9,7 @@
 | Base | `main` @ `3dd34db` — v2.0.3, 2026-09-19 |
 | Target | `v3.0.0`, built on a `phoenix/v3.0.0` branch |
 | Working tree | 251 paths · 163 modified · 6 deleted · 82 new · +18,115 / −7,689 lines |
-| Health today | 1,020 backend tests, 147 frontend tests, 17/17 project invariants green |
+| Health today | 1,251 backend tests, 212 frontend tests, 17/17 project invariants green |
 
 _Counts audited on 2026-11-19. The new-file set now also contains `NOTICE.md` (un-ignored during
 preflight) and this document._
@@ -25,7 +25,7 @@ accumulated the entire body of work since then:
 |---|---:|---|
 | Backend benchmarks | 35 | 6 new evals, every existing module touched by the scoring sweep |
 | Backend ops / infra | ~20 | per-run telemetry, unified run queue, in-place retry, custom registry, webhooks, auth hardening |
-| Tests | 49 | 29 new files; suite grew to 1,020 |
+| Tests | 49 | 29 new files; suite now 1,233 |
 | Data | 21 | 12 new datasets, 6 refreshed |
 | Frontend | ~43 | full redesign, 7 themes, command palette, per-run charts |
 | Marketing site | 17 | docs/stats/features refresh |
@@ -270,7 +270,7 @@ tests/test_xstest.py tests/test_ruler.py -q` · `py cli.py --help`
 | 9 | `Add: design system, seven themes, command palette` | `components/*` + `ui/*`, `lib/{themes,motion}.ts`, `index.css`, `tailwind.config.js`, `App.tsx`, `index.html`, `public/fonts/`, `package.json`/lock, `tsconfig.json` + 11 test files | 40 |
 | 10 | `Add: redesigned pages, live run telemetry charts, version wiring` | `pages/*` (7), `lib/{api,context,hooks,version}.ts`, `RunTelemetryCharts`, `GettingStarted` + 14 test files | 28 |
 
-**Gate M4** — `npm ci` · `npm test -- --run` (**147**) · `npx tsc --noEmit` · `npm run build` ·
+**Gate M4** — `npm ci` · `npm test -- --run` (**151**) · `npx tsc --noEmit` · `npm run build` ·
 browser check of all six tabs against a restarted server.
 
 ### Milestone M5 — Docs, release, site
@@ -291,7 +291,7 @@ browser check of all six tabs against a restarted server.
 |---|---|---|
 | **G0** | Before any commit | Imports resolve, invariants pass, no secret/large file staged |
 | **G1** | End of each milestone | The milestone's own surface works; `ruff` clean |
-| **G2** | Release candidate (end of M5) | Full parity with CI: 1,020 tests, coverage ≥ 55, 20 Docker tests, `ruff`, `pip-audit`, `npm audit --audit-level=high`, 147 frontend tests, both builds |
+| **G2** | Release candidate (end of M5) | Full parity with CI: 1,251 tests, coverage ≥ 55, Docker-marked tests, `ruff`, `pip-audit`, `npm audit --audit-level=high`, 212 frontend tests, both builds |
 | **G3** | Before opening the PR | **Fresh clone** of `phoenix/v3.0.0` into `%TEMP%\opencode\phoenix-clone`, install from `requirements.lock --require-hashes`, run the suite. This is the gate that catches B1 and B3 — anything that depends on local-only files fails here. |
 | **G4** | After the tag | Release workflow green; download `BenchMax.exe`; launch it; `/api/health` reports `3.0.0`; one Quick Test run completes |
 
@@ -367,7 +367,7 @@ The backup tag is pushed **before** any slicing, so a botched `reset` costs minu
 | G2/G3 gates + PR/release | 2 h |
 | **Total** | **~1 working day, realistically two sessions** |
 
-The dominant cost is not editing — it is waiting on `pytest` (1,020 tests) and two `npm ci` runs.
+The dominant cost is not editing — it is waiting on `pytest` (1,251 tests) and two `npm ci` runs.
 
 ---
 
@@ -380,10 +380,10 @@ The dominant cost is not editing — it is waiting on `pytest` (1,020 tests) and
       in the commit; `NOTICE.md` is.
 - [ ] `git status` on `main` is clean; `git status --ignored` shows only expected local artifacts.
 - [ ] CI green on `main`, including the Linux Docker job.
-- [ ] 1,020 backend tests, 147 frontend tests, `ruff` clean, both audits clean.
+- [ ] 1,251 backend tests, 212 frontend tests, `ruff` clean, both audits clean (counts refreshed on release).
 - [ ] `v3.0.0` release exists with `BenchMax.exe` + `NOTICE.md` + `THIRD_PARTY_LICENSES.json`.
 - [ ] The `.exe` launches, serves on :8000, reports `3.0.0`, and completes one Quick Test.
-- [ ] Site shows 35 benchmarks / 42,488 samples / 10 categories and the new docs.
+- [ ] Site shows 35 benchmarks / 42,572 samples / 10 categories and the new docs.
 - [ ] README matches the shipped tree (counts, Docker split, test counts, links).
 - [ ] Journal + changelog record the session.
 
