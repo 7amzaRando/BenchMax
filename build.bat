@@ -49,7 +49,7 @@ call npm ci --silent
 rem NOTE: same early-expansion rule as step 1, use IF ERRORLEVEL here.
 if errorlevel 1 (
     echo ERROR: npm ci failed. The lockfile is authoritative; fix frontend/package-lock.json
-    echo        (or run npm install manually) instead of silently drifting dependencies.
+    echo        by running npm install manually, instead of silently drifting dependencies.
     cd /d "%~dp0"
     pause
     exit /b 1
