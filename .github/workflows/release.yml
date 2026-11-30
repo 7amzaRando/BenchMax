@@ -1,7 +1,7 @@
 name: Release build
 
 # Builds BenchMax.exe on a GitHub-hosted runner and attaches it to the
-# GitHub Release — mirrors build.bat steps (pip install backend/requirements,
+# GitHub Release — mirrors build.bat steps (hash-pinned requirements.lock,
 # npm ci + build, pyinstaller benchmax.spec) without the interactive pauses.
 # The user only pushes source (small); the runner does all heavy downloading.
 #
@@ -149,6 +149,7 @@ jobs:
             dist/BenchMax.exe
             LICENSE
             NOTICE.md
+            licenses/Apache-2.0.txt
             THIRD_PARTY_LICENSES.json
           fail_on_unmatched_files: true
           body_path: release_body.md
