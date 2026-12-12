@@ -105,4 +105,25 @@ describe('HistoryResultsTab with production-shaped run rows', () => {
     fireEvent.click(loadAll)
     await waitFor(() => expect(vi.mocked(loadRunDetails)).toHaveBeenCalledWith(1, undefined))
   })
+
+  it('hides empty Error/Elapsed columns and sorts questions by a header', async () => {
+    await openRun({
+      summary: '', failed_tasks: [], selected_failed: null,
+      token_chart: [], ttft_histogram: [], tps_histogram: [], category_chart: [],
+      samples: [
+        { ID: 1, Task: 'a/1', Correct: '✅', TPS: 10, 'TTFT (s)': 0.2 },
+        { ID: 2, Task: 'a/2', Correct: '❌', TPS: 30, 'TTFT (s)': 0.1 },
+      ],
+    } as never)
+    // No sample carries an error or an elapsed time → those columns are dropped.
+    expect(screen.queryByRole('columnheader', { name: 'Error' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('columnheader', { name: 'Elapsed' })).not.toBeInTheDocument()
+
+    // Numeric columns sort descending on first click (highest TPS first).
+    fireEvent.click(screen.getByRole('button', { name: 'TPS' }))
+    const tpsHeader = screen.getByRole('columnheader', { name: /TPS/ })
+    expect(tpsHeader).toHaveAttribute('aria-sort', 'descending')
+    const tasks = screen.getAllByRole('button', { name: /Inspect sample/ }).map(b => b.textContent)
+    expect(tasks).toEqual(['a/2', 'a/1'])
+  })
 })

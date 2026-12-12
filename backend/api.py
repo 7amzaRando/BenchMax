@@ -159,7 +159,6 @@ class MaintenanceRequest(BaseModel):
     keep: int | None = None
     confirm: bool = False
     dry_run: bool = True
-    keep_incomplete: bool = True
 
 
 class ScheduleCreateRequest(BaseModel):
@@ -1056,7 +1055,7 @@ def api_poll(active_run_id: int = Query(default=0)):
 @router.get("/poll/stream")
 async def api_poll_stream(active_run_id: int = Query(default=0)):
     """SSE stream alternative to GET /poll — pushes same JSON every 3s via text/event-stream."""
-    import orjson
+    import json
 
     async def gen():
         yield "retry: 3000\n\n"
@@ -1065,8 +1064,8 @@ async def api_poll_stream(active_run_id: int = Query(default=0)):
                 result = await asyncio.to_thread(poll, active_run_id or None)
                 payload = build_poll_payload(result)
                 # Match GET /api/poll: NaN/Inf from external telemetry must
-                # become 0.0 before serialization (orjson emits null otherwise).
-                data = orjson.dumps(sanitize_for_json(payload)).decode()
+                # become 0.0 before serialization (allow_nan=False rejects them).
+                data = json.dumps(sanitize_for_json(payload), allow_nan=False)
                 yield f"data: {data}\n\n"
             except asyncio.CancelledError:
                 break
@@ -1379,15 +1378,14 @@ def api_maintenance_overview():
 def api_run_maintenance(action: str, body: Optional[MaintenanceRequest] = None):
     """Preview or run one maintenance action.
 
-    ``action``: vacuum | prune_exports | prune_backups | hf_prune |
-    looplab_cleanup. Destructive forms require ``confirm=true``.
+    ``action``: vacuum | prune_exports | prune_backups | hf_prune.
+    Destructive forms require ``confirm=true``.
     """
     from backend.ops.maintenance import run_maintenance
     body = body or MaintenanceRequest()
     kwargs = {
         "confirm": body.confirm,
         "dry_run": body.dry_run,
-        "keep_incomplete": body.keep_incomplete,
     }
     if body.keep is not None:
         kwargs["keep"] = body.keep

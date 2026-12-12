@@ -1,6 +1,6 @@
 # BenchMax REST API
 
-77 route handlers under `/api/` - 75 in `backend/api.py` plus `GET /api/health` and `POST /api/shutdown` in `backend/main.py` (67 unique paths; several serve two methods). Interactive docs (Swagger UI) at **http://localhost:8000/docs** when the server is running. MCP lives at `POST /mcp` (Streamable HTTP, outside the `/api` router).
+92 route handlers under `/api/` - 90 in `backend/api.py` plus `GET /api/health` and `POST /api/shutdown` in `backend/main.py` (78 unique paths). Interactive docs (Swagger UI) at **http://localhost:8000/docs** when the server is running. MCP lives at `POST /mcp` (Streamable HTTP, outside the `/api` router).
 
 **Versioning:** `/api/*` is frozen for back-compat. The same router is also served under `/api/v1/*` (same paths, e.g. `GET /api/v1/poll`) so new clients can pin a versioned base path; future breaking changes go under `/api/v2`.
 
@@ -15,6 +15,7 @@
 | `GET` | `/api/model-queue/active` | Get active model queue status | — | `{queue_id, models, current_model_index, ...}` |
 | `POST` | `/api/model-queue/halt` | Halt the active model queue | — | `{status}` |
 | `POST` | `/api/model-queue/skip` | Skip current model in queue | — | `{status}` |
+| `POST` | `/api/model-queue/resume` | Resume a paused model queue | — | `{status}` |
 | `GET` | `/api/run/{id}/status` | Live run status | — | `{run_id, status, accuracy, avg_tps, ...}` |
 | `GET` | `/api/poll` | Combined telemetry + progress | `?active_run_id=N` | `{telemetry, run_progress, batch_progress, live_turn, active_runs, resume_queue, docker_notice}` |
 | `GET` | `/api/poll/stream` | Same as `/poll` as SSE stream (3s heartbeat) | `?active_run_id=N` | `text/event-stream` |
@@ -31,8 +32,10 @@
 | `POST` | `/api/provider` | Validate + probe + save default endpoint | `{url, api_key?}` (key probe-only) | `{url, reachable, latency_ms, models_loaded}` |
 | `GET` | `/api/provider/health` | Backend reachable? (`?api_url=` overrides default) | — | `{reachable, latency_ms, models_loaded, models}` |
 | `GET` | `/api/models` | Loaded model IDs (`?api_url=` overrides default) | — | `{url, models}` |
-| `POST` | `/api/webhooks` | Register run-completion webhook (HTTP 201) | `{url}` | `{id, url}` |
+| `POST` | `/api/webhooks` | Register a run-event webhook (HTTP 201) | `{url, events?}` | `{id, url}` |
 | `GET` | `/api/webhooks` | List webhooks | — | `{webhooks}` |
+| `GET` | `/api/webhooks/events` | List subscribable event types | — | `{events}` |
+| `PATCH` | `/api/webhooks/{id}` | Update a webhook's event subscriptions | `{events}` | `{id, events}` |
 | `DELETE` | `/api/webhooks/{id}` | Delete a webhook | — | `{status}` |
 
 ## RunRequest / BatchRequest / ModelQueueRequest
@@ -103,6 +106,8 @@ Sandbox-mode benchmarks (HumanEval(+), BigCodeBench(×2), LiveCodeBench, LiveBen
 | `GET` | `/api/runs/{id}/card` | Copy-paste Trusted Card block for a run; the `Config:` line shows the quantization captured at run start (falls back to live LM Studio metadata, then `?`) |
 | `GET` | `/api/runs/{id}/telemetry` | Per-run hardware telemetry: sampled CPU/RAM/GPU/VRAM (5s), peak/raw stats + derived metrics (`tokens_per_gb_vram`, `avg_tps_per_gb_vram` — derived, not official). `max_points` 0=raw (cap 20,000), 50-2000, default 600. Old runs → `enabled:true` + empty series, HTTP 200 |
 | `GET` | `/api/runs/{id}/diff/{task_id}` | Side-by-side diff for a task |
+| `GET` | `/api/runs/{id}/samples/{task_id}` | Full stored detail for one sample |
+| `GET` | `/api/runs/{id}/samples/{sample_id}/meta` | Full stored metadata for one sample: usage, ITL percentiles, token split, tool calls, anti-loop trigger, request messages, sandbox details |
 | `GET` | `/api/runs/{id}/depth-results` | Per-depth results for NIAHS runs |
 | `PATCH` | `/api/runs/{id}/notes` | Update run notes/annotations |
 | `GET` | `/api/batch/{id}` | Batch summary + charts |
@@ -131,6 +136,30 @@ Rows created before these fields existed have `Detection Off` backfilled from st
 `GET /api/storage/locations` resolves the dataset, benchmark, custom-benchmark, records and database paths for the current install. `mode` is `source` (repo checkout) or `exe` (PyInstaller onefile, where bundled datasets live in the per-launch `_MEIPASS` folder and built-in benchmarks are compiled into the executable). Each entry in `locations` has `{key, label, path, exists, kind, note, file_count}`; `dataset_dirs` lists every folder the loader/installer searches. The Settings → Data → **Show storage locations** button renders this payload.
 
 `POST /api/storage/open` accepts a location `key` (never a path) and opens it in the OS file manager. Loopback only, and only for existing directories, so a LAN visitor cannot open folders on the server.
+
+## Scheduled runs
+
+Cron-scheduled benchmark runs (`backend/ops/schedules.py`). A schedule never overlaps an active run and never stores API keys.
+
+| Method | Endpoint | Description |
+|--------|----------|-------------|
+| `POST` | `/api/schedules` | Create a schedule (HTTP 201) — `{model, benchmark, cron, tz?, name?, api_url?, quick_test?, ...run params}` |
+| `GET` | `/api/schedules` | List schedules with their next/last fire times |
+| `GET` | `/api/schedules/{id}` | One schedule |
+| `PATCH` | `/api/schedules/{id}` | Update fields (cron, tz, name, enabled, run params) |
+| `DELETE` | `/api/schedules/{id}` | Delete a schedule (runs it already started are untouched) |
+| `POST` | `/api/schedules/{id}/run-now` | Fire a schedule immediately (manual runs do not consume a cron slot) |
+
+## Data maintenance
+
+Read-only storage overview plus preview-first cleanup actions. Every destructive action defaults to a preview; `confirm=true` is required to delete. No request value ever becomes a filesystem path.
+
+| Method | Endpoint | Description |
+|--------|----------|-------------|
+| `GET` | `/api/maintenance/overview` | Read-only footprint: database (size, rows, reclaimable), backups, exports, logs, HuggingFace cache |
+| `POST` | `/api/maintenance/{action}` | Preview or run one action: `vacuum` (refused with 409 while a run is active), `prune_exports` (`keep`, default 50), `prune_backups` (`keep`, default 1), `hf_prune` (`dry_run`, `confirm`) |
+
+Body: `{keep?, confirm?, dry_run?}`. Invalid `keep` → 400; VACUUM during an active run → 409.
 
 ## Leaderboard
 
@@ -200,7 +229,7 @@ in the Run tab under the **Custom** category without a server restart.
 
 ## CLI Reference
 
-`cli.py` wraps every endpoint — 52 commands for scripting and agent automation:
+`cli.py` wraps every endpoint — 63 commands for scripting and agent automation:
 
 ```powershell
 py cli.py serve                                            # Start the server (auto-starts if not running)
@@ -228,9 +257,11 @@ py cli.py results --run-id 1 --json                        # Results as JSON
 | `model-queue-active` | Check model queue status |
 | `model-queue-halt` | Halt model queue |
 | `model-queue-skip` | Skip current model |
+| `model-queue-resume` | Resume a paused model queue |
 | `status --run-id N` | Check run progress (use `--wait` to block until done) |
 | `poll --run-id N` | Poll live telemetry |
 | `results --run-id N` | Show run results |
+| `sample-meta --run-id N --sample-id N` | Show full stored metadata for one sample |
 | `history` | List all past runs |
 | `diff --run-id N --task-id T` | Show answer diff |
 | `comparison --run-ids 1,2,3` | Compare runs |
@@ -257,14 +288,22 @@ py cli.py results --run-id 1 --json                        # Results as JSON
 | `models` | List loaded models |
 | `build-docker` | Build Docker sandbox image |
 | `docker-status` | Check Docker status |
+| `maintenance-overview` | Show the local storage footprint (read-only) |
+| `maintenance --action A [--confirm]` | Preview or run a maintenance action (`vacuum`, `prune_exports`, `prune_backups`, `hf_prune`) |
+| `schedules` | List scheduled runs |
+| `schedule-add --model M --benchmark B --cron C` | Create a cron schedule |
+| `schedule-get --id N` / `schedule-update --id N` / `schedule-delete --id N` | Read, edit or delete a schedule |
+| `schedule-run --id N` | Fire a schedule now |
 | `update-check --refresh` | Check GitHub releases for a newer BenchMax |
 | `install-mcp --client all` | Register BenchMax MCP in app configs (claude/opencode/cursor/vscode) |
 | `provider` | Show the saved default provider endpoint |
 | `provider-set --url URL` | Set the default provider endpoint (validated + probed) |
 | `provider-health` | Check the LLM backend is serving (no run burned) |
-| `webhook-add --url URL` | Register a run-completion webhook |
-| `webhooks` | List run-completion webhooks |
-| `webhook-delete --id ID` | Delete a run-completion webhook |
+| `webhook-add --url URL` | Register a run-event webhook |
+| `webhooks` | List webhooks |
+| `webhook-events` | List subscribable event types |
+| `webhook-events-set --id ID --events ...` | Update a webhook's event subscriptions |
+| `webhook-delete --id ID` | Delete a webhook |
 
 **Global flags** (before subcommand): `--json` (machine-readable output), `--server URL` (override server address), `--verbose` (debug HTTP traffic on stderr), `--yes` (skip confirmation prompts).
 
@@ -279,19 +318,21 @@ BenchMax keeps one server-side default LLM provider (`records/.provider.json`, U
 | `GET /api/provider/health` | Reachability + latency + loaded-model count (`?api_url=` overrides the default) |
 | `GET /api/models` | Model IDs loaded at the provider (`?api_url=` overrides the default) |
 
-## Completion webhooks
+## Run webhooks
 
-Register an HTTP(S) URL once; every run that reaches COMPLETED/FAILED/HALTED fires one background JSON POST (`{event: "run.completed", run_id, status, model_name, benchmark_name, samples_done, total_samples}`) so agents don't poll:
+Register an HTTP(S) URL once and choose which run events it receives. Completion (`run.completed`) is the legacy default; a hook can also subscribe to `run.progress`, `run.started`, `run.paused`, `run.resumed`, `run.halted`, `run.cancelled` and `run.queued`. Each delivery is one background JSON POST carrying `{event, run_id, ...}` (progress is throttled and de-duplicated) so agents don't poll:
 
 | Endpoint | What it does |
 |----------|-------------|
-| `POST /api/webhooks` | Register a webhook (`{url}` → `{id, url}`) |
-| `GET /api/webhooks` | List webhooks |
+| `POST /api/webhooks` | Register a webhook (`{url, events?}` → `{id, url, events}`; unknown events → 400) |
+| `GET /api/webhooks` | List webhooks (URLs masked) with their event subscriptions |
+| `GET /api/webhooks/events` | List the subscribable event names |
+| `PATCH /api/webhooks/{id}` | Replace a hook's event subscriptions |
 | `DELETE /api/webhooks/{id}` | Delete a webhook |
 
 ## MCP Server
 
-BenchMax speaks the Model Context Protocol two ways (20 tools: benchmarks/history/results/status/control/resume-queue/cancel-resume/move/retry-failed/telemetry plus `run_benchmark`, `run_batch`, `compare_runs`, `set_endpoint`, `get_endpoint`, `list_models`, `check_endpoint_health`, `register_webhook`, `list_webhooks`, `delete_webhook`). `retry_failed_samples(run_id, failure_types=[...])` takes the same bucket list as the REST body; `get_results(run_id)` proxies `GET /api/runs/{id}` and exposes each run's `failure_breakdown`/`failure_total`:
+BenchMax speaks the Model Context Protocol two ways (31 tools): benchmarks and runs (`list_benchmarks`, `run_benchmark`, `run_batch`, `get_status`, `control_run`), retry and rescore (`retry_failed_samples`, `rescore_preview`, `rescore_run`, `sample_meta`), the run queue (`resume_queue`, `cancel_resume`, `move_queued_resume`), reads (`get_results`, `list_history`, `compare_runs`, `get_telemetry`), endpoint and models (`set_endpoint`, `get_endpoint`, `list_models`, `check_endpoint_health`), webhooks (`register_webhook`, `list_webhooks`, `list_webhook_events`, `set_webhook_events`, `delete_webhook`), data maintenance (`maintenance_overview`, `run_maintenance`), and schedules (`list_schedules`, `create_schedule`, `delete_schedule`, `run_schedule_now`). `retry_failed_samples(run_id, failure_types=[...])` takes the same bucket list as the REST body; `get_results(run_id)` proxies `GET /api/runs/{id}` and exposes each run's `failure_breakdown`/`failure_total`:
 
 - **Stdio** (same machine): `.venv\Scripts\python mcp_server.py` — point any MCP client at it.
 - **Remote** (LAN included): `http://127.0.0.1:8000/mcp` (Streamable HTTP, LAN clients need the Bearer token).

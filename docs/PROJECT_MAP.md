@@ -88,7 +88,7 @@ flowchart TB
 
     subgraph Server["BenchMax server — FastAPI (backend/)"]
         main["main.py<br/>app factory · SPA serve · /api/health · /api/shutdown<br/>/api/v1 mirror · single-process guard"]
-        api["api.py — thin REST router<br/>75 handlers · @handle_api_errors"]
+        api["api.py — thin REST router<br/>90 handlers · @handle_api_errors"]
         facade["operations.py<br/>re-export facade (back-compat)"]
         subgraph ops["backend/ops/ — business logic"]
             lifecycle["lifecycle.py<br/>trigger/start/pause/resume/halt<br/>batch chaining · retry-failed"]
@@ -103,11 +103,11 @@ flowchart TB
             misc["update.py · webhooks.py · bench.py"]
         end
         auth["auth.py — LAN password gate<br/>PBKDF2 · Bearer tokens · loopback trust"]
-        mcp["/mcp - MCP server (20 tools)<br/>Streamable HTTP, LAN-gated"]
+        mcp["/mcp - MCP server (31 tools)<br/>Streamable HTTP, LAN-gated"]
         subgraph engine["Benchmark engine (backend/benchmarks/)"]
             base["base.py — BaseBenchmark<br/>run_evaluation() loop"]
             mt["multi_turn_base.py — MultiTurnBenchmark<br/>conversation loop · tool execution"]
-            benches["35 benchmark classes<br/>+ custom.py (CustomBenchmark)"]
+            benches["36 benchmark classes<br/>+ custom.py (CustomBenchmark)"]
         end
         client["lm_studio/client.py<br/>LMStudioClient — SSE streaming<br/>anti-loop detection · load/unload"]
         sandbox["sandbox/<br/>safe_executor.py (Docker-only)<br/>bfcl_checker.py (AST)"]
@@ -141,11 +141,11 @@ flowchart TB
 ```mermaid
 flowchart LR
     subgraph Surfaces
-        rest["REST /api/*<br/>75 handlers · /api/v1/* mirror"]
+        rest["REST /api/*<br/>92 handlers · /api/v1/* mirror"]
         sse["GET /api/poll/stream<br/>Server-Sent Events"]
-        mcp["/mcp<br/>MCP Streamable HTTP · 20 tools"]
+        mcp["/mcp<br/>MCP Streamable HTTP · 31 tools"]
         swagger["/docs<br/>Swagger UI"]
-        cli["cli.py — 52 commands<br/>argparse + httpx · --json · --wait"]
+        cli["cli.py — 63 commands<br/>argparse + httpx · --json · --wait"]
     end
     core["Same FastAPI app,<br/>same ops layer"]
     cli --> rest
@@ -159,7 +159,7 @@ flowchart LR
 |---|---|---|
 | REST + SPA | Human users | React prefers `GET /api/poll/stream` (SSE) and falls back to `GET /api/poll` every 3s if the stream fails |
 | CLI (`cli.py`) | Agent automation / scripts | Mirrors the REST API; `$BENCHMAX_URL` env var; blocking `--wait` polls |
-| MCP (`/mcp` + `mcp_server.py`) | AI agents (OpenCode, Claude, …) | 20 tools, same operations; LAN-gated like `/api/*` |
+| MCP (`/mcp` + `mcp_server.py`) | AI agents (OpenCode, Claude, …) | 31 tools, same operations; LAN-gated like `/api/*` |
 | Exports | Reports | CSV / JSON / XLSX / Markdown downloads per run, per batch, whole history, leaderboard, comparison |
 
 ---
@@ -326,7 +326,7 @@ flowchart TB
 ```
 
 - Served by FastAPI from `frontend/dist/` — **rebuild (`npm run build`) after any `frontend/src/` change** or the browser keeps the stale bundle.
-- Styling: Tailwind + CSS-variable themes selected in Settings (dark default, no header toggle). Tests: vitest + React Testing Library (213 tests across 32 files).
+- Styling: Tailwind + CSS-variable themes selected in Settings (dark default, no header toggle). Tests: vitest + React Testing Library (240 tests across 35 files).
 
 ---
 
@@ -416,8 +416,8 @@ Both are **single-source state** in `ops/state.py` (never redefine those globals
 |---|---|---|
 | Dev run | `run.bat` → `.venv\Scripts\uvicorn backend.main:app --port 8000` | `BENCHMAX_RELOAD=1` for auto-reload |
 | Verify after edit | `.venv\Scripts\python -c "from backend.main import app"` | Fast import sanity check |
-| Backend tests | `.venv\Scripts\python -m pytest` | 1,256 tests / 74 files; Docker-marked tests skip without the image; CI gates ≥55% coverage (`fail_under = 55` in `pyproject.toml`; no `--cov-fail-under` in the workflows) |
-| Frontend tests | `cd frontend && npm test` | vitest + RTL, 213 tests / 32 files |
+| Backend tests | `.venv\Scripts\python -m pytest` | 1,555 tests / 89 files; Docker-marked tests skip without the image; CI gates ≥55% coverage (`fail_under = 55` in `pyproject.toml`; no `--cov-fail-under` in the workflows) |
+| Frontend tests | `cd frontend && npm test` | vitest + RTL, 240 tests / 35 files |
 
 Test counts are refreshed on release; when docs and the tree disagree, the tree wins.
 | Frontend build | `npm run build` | **Required** after any `frontend/src/` change |

@@ -15,7 +15,6 @@ from __future__ import annotations
 
 import json
 import logging
-import os
 import secrets
 import shlex
 import shutil
@@ -220,10 +219,10 @@ def run_exercise(sample: Dict[str, Any], params: Dict[str, Any],
         try:
             proc = subprocess.run(cmd, capture_output=True, text=True,
                                   timeout=timeout, encoding="utf-8", errors="replace")
-            stdout, stderr = proc.stdout or "", proc.stderr or ""
+            stderr = proc.stderr or ""
         except subprocess.TimeoutExpired:
             subprocess.run(["docker", "kill", name], capture_output=True, timeout=15)
-            stdout, stderr = "", f"timed out after {timeout:.0f}s"
+            stderr = f"timed out after {timeout:.0f}s"
 
         elapsed = time.monotonic() - t0
         data = _read_results(testdir)

@@ -23,7 +23,6 @@ from backend.ops.stats import (
     _add_scoring_columns,
     _compute_result_stats,
     _compute_run_stats_sql,
-    _scoring_details_of,
     get_anti_loop,
 )
 from backend.ops.reads import load_cross_comparison, load_history, load_leaderboard

@@ -122,12 +122,12 @@ class TestAIMEThinkWrapped:
     def test_aime_boxed_in_think_trailing_answer_extracts(self):
         from backend.benchmarks.aime import AIMEBenchmark
         bench = AIMEBenchmark(MagicMock(), MagicMock(), quick_test=True)
-        sample = next(s for s in bench.load_dataset() if s.get("task_id") == "aime/0")  # answer "25"
+        sample = bench.load_dataset()[0]
         expected = int(sample["answer"])
         gen = _think_gen(
             f"The answer is {expected}",
-            f"We need n with 1 + 2 + ... + n = T. Trying values near n = 25: "
-            f"T = n(n+1)/2, checking n = 25 in \\boxed{{{expected}}} satisfies it.",
+            f"We need n with 1 + 2 + ... + n = T. Trying values near n = {expected}: "
+            f"T = n(n+1)/2, checking n = {expected} in \\boxed{{{expected}}} satisfies it.",
             think_tokens=200,
         )
         result = _evaluate(AIMEBenchmark, sample, gen)

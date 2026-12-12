@@ -45,9 +45,11 @@ py cli.py results --run-id 1 --json
 | `provider-set` | Set the default provider endpoint | `py cli.py provider-set --url http://127.0.0.1:1234/v1` |
 | `provider-health` | Check the LLM backend is serving | `py cli.py provider-health` |
 | `models` | List loaded models (default or `--api-url`) | `py cli.py models` |
-| `webhook-add` | Notify a URL when runs finish | `py cli.py webhook-add --url https://agent.example.com/hook` |
-| `webhooks` | List completion webhooks | `py cli.py webhooks` |
-| `webhook-delete` | Delete a completion webhook | `py cli.py webhook-delete --id abc123` |
+| `webhook-add` | Notify a URL when run events fire | `py cli.py webhook-add --url https://agent.example.com/hook` |
+| `webhooks` | List webhooks | `py cli.py webhooks` |
+| `webhook-events` | List subscribable run events | `py cli.py webhook-events` |
+| `webhook-events-set` | Update a webhook's subscriptions | `py cli.py webhook-events-set --id abc123 --events run.completed,run.progress` |
+| `webhook-delete` | Delete a webhook | `py cli.py webhook-delete --id abc123` |
 
 ### Connection
 
@@ -97,6 +99,7 @@ py cli.py batch-status --batch-id UUID   # check batch status
 py cli.py model-queue --models model-a model-b --benchmarks HumanEval MMLU-Pro --wait
 py cli.py model-queue-halt    # stop the queue
 py cli.py model-queue-skip    # skip current model
+py cli.py model-queue-resume  # resume a paused queue
 py cli.py model-queue-active  # check progress
 ```
 
@@ -142,6 +145,7 @@ The same selection is available over REST (`POST /api/run/{id}/retry-failed` wit
 | `history --status X` | Filter by status | `py cli.py history --status COMPLETED` |
 | `diff` | Answer comparison | `py cli.py diff --run-id 1 --task-id HumanEval/0` |
 | `comparison` | Compare runs | `py cli.py comparison --run-ids 1,2,3` |
+| `sample-meta` | Full stored metadata for one sample | `py cli.py sample-meta --run-id 1 --sample-id 42` |
 
 ### Export
 
@@ -172,6 +176,22 @@ py cli.py hf-token --token hf_...
 py cli.py build-docker   # sandbox image for the 6 code benchmarks
                         # (native Aider: python scripts/aider_native.py build)
 py cli.py docker-status  # Docker daemon/image availability probe
+```
+
+### Maintenance & schedules
+
+```bash
+py cli.py maintenance-overview                                  # read-only storage footprint
+py cli.py maintenance --action prune_exports --keep 20          # preview (default)
+py cli.py maintenance --action prune_exports --keep 20 --confirm
+py cli.py maintenance --action vacuum --confirm                  # refused (409) while a run is active
+
+py cli.py schedules
+py cli.py schedule-add --model qwen3.5-0.8b --benchmark HumanEval --cron "0 3 * * *" --tz UTC
+py cli.py schedule-get --id 1
+py cli.py schedule-update --id 1 --enabled false
+py cli.py schedule-run --id 1
+py cli.py schedule-delete --id 1
 ```
 
 ### System

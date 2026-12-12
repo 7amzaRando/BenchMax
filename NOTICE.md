@@ -18,6 +18,11 @@ The following components are vendored or ported from Apache-2.0 projects:
 - **RULER generators** (`backend/benchmarks/ruler_tasks.py`) — a port of the
   synthetic tasks from NVIDIA/RULER (NVIDIA Corporation, Apache-2.0), scoped to
   the synthetic tasks only; QA tasks are intentionally excluded.
+- **EvalPlus grading core** (`backend/benchmarks/evalplus_official/`) — from
+  evalplus/evalplus (Apache-2.0; see that directory's `NOTICE.md` for file-level
+  provenance). The HumanEval+ dataset is the official v0.1.10 release.
+- **GAIA scorer** (`backend/benchmarks/gaia_scorer.py`) — a quasi-exact-match
+  port of the official GAIA leaderboard scorer (GAIA authors, Apache-2.0).
 - **BFCL AST checker** (`backend/sandbox/bfcl_checker.py`) — adapted from the
   function-call checker in `bfcl-eval` (Gorilla team, University of California
   Berkeley, Apache-2.0). Extraction is reduced to a standalone AST comparison
@@ -42,10 +47,7 @@ The full Apache-2.0 license text is preserved in `licenses/Apache-2.0.txt`.
 
 ## Elsewhere in the stack
 
-- **orjson** (`requirements.txt`, MPL-2.0) — fast JSON (de)serialization used
-  by the API layer. MPL-2.0 requires notice preservation; this file is the
-  notice. Unmodified, not redistributed in source form.
-- The remaining Python/npm dependencies are unmodified upstream packages
+- The Python/npm dependencies are unmodified upstream packages
   installed by `pip`/`npm` at build/install time under their own upstream
   license terms (see `backend/requirements.lock` and
   `frontend/package-lock.json`). A full third-party license inventory can be

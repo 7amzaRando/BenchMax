@@ -8,7 +8,7 @@ import {
 import { useToast } from '@/components/ui/toast-provider'
 import { Button } from '@/components/ui/button'
 
-type ActionKey = 'vacuum' | 'prune_exports' | 'prune_backups' | 'hf_prune' | 'looplab_cleanup'
+type ActionKey = 'vacuum' | 'prune_exports' | 'prune_backups' | 'hf_prune'
 type Section = Record<string, unknown>
 
 const UNKNOWN = 'Not reported'
@@ -82,7 +82,6 @@ function OverviewSummary({ data }: { data: MaintenanceOverview }) {
   const backups = asSection(data.backups)
   const exports = asSection(data.exports)
   const logs = asSection(data.logs)
-  const lab = asSection(data.looplab)
   const hf = asSection(data.hf_cache)
   const backupItems = asList(backups.items ?? backups.backups)
 
@@ -111,12 +110,6 @@ function OverviewSummary({ data }: { data: MaintenanceOverview }) {
         <OverviewGroup title="Logs" error={sectionError(data.logs)}>
           <Metric label="Files" value={fmtCount(logs.count)} />
           <Metric label="Total size" value={fmtBytes(logs.total_bytes)} />
-        </OverviewGroup>
-        <OverviewGroup title="Loop Lab" error={sectionError(data.looplab)}>
-          <Metric label="Total size" value={fmtBytes(lab.total_bytes ?? lab.size_bytes)} />
-          <Metric label="Files" value={fmtCount(lab.file_count)} />
-          <Metric label="DB traces / proxy streams" value={`${fmtCount(lab.db_traces)} / ${fmtCount(lab.proxy_recordings)}`} />
-          <Metric label="Human labels" value={fmtCount(lab.human_labels)} />
         </OverviewGroup>
         <OverviewGroup title="HuggingFace cache" error={sectionError(data.hf_cache)}>
           <Metric label="Present" value={hf.exists === undefined ? UNKNOWN : hf.exists === true ? 'Yes' : 'No'} />
@@ -294,9 +287,11 @@ export default function DataMaintenancePanel() {
     setErrors(prev => ({ ...prev, [action]: undefined }))
     try {
       const result = await runMaintenance(action, opts)
+      const failed = result.status === 'unavailable' || result.status === 'error'
       setResults(prev => ({ ...prev, [action]: result }))
-      setPreviewed(prev => ({ ...prev, [action]: preview }))
-      if (result.status === 'unavailable' || result.status === 'error') {
+      // A preview only unlocks Confirm when it actually succeeded.
+      setPreviewed(prev => ({ ...prev, [action]: preview && !failed }))
+      if (failed) {
         const detail = typeof result.reason === 'string' && result.reason
           ? result.reason
           : typeof result.error === 'string' && result.error
@@ -431,26 +426,6 @@ export default function DataMaintenancePanel() {
             <Button variant="destructive" size="sm" aria-label="Confirm HF cache prune"
               disabled={disabled || !previewed.hf_prune}
               onClick={() => { if (confirmAllowed('hf_prune')) void execute('hf_prune', { dry_run: false, confirm: true }, false, 'HuggingFace cache pruned') }}>
-              Confirm
-            </Button>
-          </div>
-        </ActionCard>
-
-        <ActionCard
-          title="Clean Loop Lab recordings"
-          description="Remove duplicate proxy recordings that are already stored as exact-stream database traces."
-          warning="Only recordings whose filename can be safely matched to a db-<id> trace are removed; unmatched capture streams are left alone. Labels, features and reports are never deleted."
-          result={results.looplab_cleanup}
-          error={errors.looplab_cleanup}
-        >
-          <div className="flex flex-wrap items-center gap-2">
-            <Button variant="outline" size="sm" disabled={disabled} aria-label="Preview Loop Lab cleanup"
-              onClick={() => void execute('looplab_cleanup', { dry_run: true }, true, 'Loop Lab cleanup preview ready')}>
-              Preview
-            </Button>
-            <Button variant="destructive" size="sm" aria-label="Confirm Loop Lab cleanup"
-              disabled={disabled || !previewed.looplab_cleanup}
-              onClick={() => { if (confirmAllowed('looplab_cleanup')) void execute('looplab_cleanup', { dry_run: false, confirm: true }, false, 'Loop Lab recordings cleaned') }}>
               Confirm
             </Button>
           </div>

@@ -6,7 +6,6 @@ tmp_path sandbox. subprocess.run is always mocked -- the real hf CLI is never
 invoked.
 """
 import os
-import sqlite3
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -74,9 +73,6 @@ def test_overview_absent_dirs_is_zeroed_and_read_only(env, monkeypatch):
     assert data["exports"] == {"count": 0, "total_bytes": 0, "oldest": None,
                                "newest": None, "error": None}
     assert data["logs"] == {"count": 0, "total_bytes": 0, "error": None}
-    assert data["looplab"]["file_count"] == 0
-    assert data["looplab"]["human_labels"] == 0
-    assert data["looplab"]["total_bytes"] == 0
     assert data["hf_cache"]["exists"] is False
     assert data["hf_cache"]["size_bytes"] == 0
     assert all(section.get("error") is None for key, section in data.items()
@@ -108,22 +104,6 @@ def test_overview_counts_files_sizes_and_labels(env, monkeypatch):
     # Rotated logs.
     (records / "benchmax.log").write_bytes(b"l" * 7)
     (records / "benchmax.log.1").write_bytes(b"l" * 11)
-
-    # Loop Lab traces, proxy captures, derived caches, one human label.
-    lab = root / "looplab" / "data"
-    day = lab / "recordings" / "20261127"
-    day.mkdir(parents=True)
-    (day / "db-142.jsonl").write_bytes(b"t" * 40)
-    (day / "proxy-uuid.jsonl").write_bytes(b"p" * 60)
-    (lab / "reports").mkdir()
-    (lab / "reports" / "report.md").write_bytes(b"r" * 9)
-    analysis = lab / "analysis.sqlite3"
-    conn = sqlite3.connect(analysis)
-    conn.execute("CREATE TABLE labels (recording_id TEXT, human_label TEXT, auto_label TEXT)")
-    conn.execute("INSERT INTO labels VALUES ('db-142', 'clean', 'loop')")
-    conn.execute("INSERT INTO labels VALUES ('db-143', NULL, 'clean')")
-    conn.commit()
-    conn.close()
 
     # HF cache with an incomplete download.
     hf = root / "hf_cache"
@@ -163,15 +143,6 @@ def test_overview_counts_files_sizes_and_labels(env, monkeypatch):
     assert exports_section["oldest"] and exports_section["newest"]
     assert data["logs"] == {"count": 2, "total_bytes": 18, "error": None}
 
-    lab_section = data["looplab"]
-    assert lab_section["file_count"] == 4
-    assert lab_section["size_bytes"] == 40 + 60 + 9 + analysis.stat().st_size
-    assert lab_section["total_bytes"] == lab_section["size_bytes"]
-    assert lab_section["db_traces"] == 1
-    assert lab_section["proxy_recordings"] == 1
-    assert lab_section["derived_caches"] == 1
-    assert lab_section["human_labels"] == 1
-
     hf = data["hf_cache"]
     assert hf["exists"] is True
     assert hf["file_count"] == 2
@@ -185,19 +156,19 @@ def test_overview_isolates_section_errors(env, monkeypatch):
     records.mkdir()
     engine, _ = _engine(root)
     monkeypatch.setattr(maintenance, "engine", engine)
-    monkeypatch.setattr(maintenance, "HF_CACHE_DIR", root / "absent")
+    hf = root / "hf"
+    hf.mkdir()
+    monkeypatch.setattr(maintenance, "HF_CACHE_DIR", hf)
 
-    (root / "looplab" / "data").mkdir(parents=True)
+    def boom(_root):
+        raise OSError("unreadable cache")
 
-    def boom(_path):
-        raise OSError("unreadable labels db")
-
-    monkeypatch.setattr(maintenance, "_count_human_labels", boom)
+    monkeypatch.setattr(maintenance, "_walk_files", boom)
     data = maintenance.storage_overview()
-    assert "unreadable labels db" in data["looplab"]["error"]
+    assert "unreadable cache" in data["hf_cache"]["error"]
     assert data["backups"]["error"] is None
     assert data["database"]["error"] is None
-    assert data["hf_cache"]["exists"] is False
+    assert data["exports"]["error"] is None
 
 
 # ---------------------------------------------------------------------------
@@ -278,6 +249,22 @@ def test_prune_exports_validates_keep(env, keep):
     records.mkdir()
     with pytest.raises(ValueError, match="keep must be an integer"):
         maintenance.prune_exports(keep=keep)
+
+
+def test_prune_exports_confirm_reports_delegate_failure(env, monkeypatch):
+    _, records = env
+    records.mkdir()
+    for name in ("run_140_20260102.csv", "run_141_20260103.csv"):
+        (records / name).write_bytes(b"x")
+
+    def boom(*, keep):
+        raise OSError(f"disk busy while pruning to {keep}")
+
+    monkeypatch.setattr(exports, "prune_old_exports", boom)
+    result = maintenance.prune_exports(keep=1, confirm=True)
+    assert result["status"] == "error"
+    assert "disk busy" in result["error"]
+    assert result["removed"] == []
 
 
 # ---------------------------------------------------------------------------
@@ -447,140 +434,6 @@ def test_resolve_hf_cache_dir_precedence(monkeypatch, tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# Loop Lab cleanup
-# ---------------------------------------------------------------------------
-
-def _lab(root):
-    day = root / "looplab" / "data" / "recordings" / "20261127"
-    day.mkdir(parents=True)
-    (day / "db-142.jsonl").write_text(
-        '{"recording_id": "db-142", "db_result_id": 142, "kind": "db_import"}\n',
-        encoding="utf-8",
-    )
-    return day
-
-
-def test_looplab_cleanup_does_nothing_without_safe_match(env):
-    root, _ = env
-    day = _lab(root)
-    anonymous = day / "0123456789abcdef.jsonl"
-    anonymous.write_text("proxy")
-    incomplete = day / "999999-incomplete.jsonl"
-    incomplete.write_text("partial")
-
-    result = maintenance.looplab_cleanup(dry_run=False, confirm=True)
-    assert result["candidates"] == []
-    assert result["removed"] == []
-    assert result["freed_bytes"] == 0
-    assert "No proxy filename" in result["reason"]
-    assert anonymous.exists() and incomplete.exists()
-
-
-def test_looplab_cleanup_preview_and_confirm_delete_only_candidates(env):
-    root, _ = env
-    day = _lab(root)
-    duplicate = day / "142-qwen3.5.jsonl"
-    duplicate.write_bytes(b"d" * 50)
-    unmatched = day / "999-other.jsonl"
-    unmatched.write_bytes(b"u" * 20)
-    incomplete = day / "142-incomplete.jsonl"
-    incomplete.write_bytes(b"i" * 30)
-    (day / "db-142.jsonl").write_bytes(
-        b'{"recording_id": "db-142", "db_result_id": 142, "kind": "db_import"}\n')
-    (root / "looplab" / "data" / "analysis.sqlite3").write_bytes(b"db")
-
-    preview = maintenance.looplab_cleanup()
-    assert preview["dry_run"] is True
-    assert [c["name"] for c in preview["candidates"]] == [duplicate.name]
-    assert preview["candidates"][0]["size_bytes"] == 50
-    assert preview["removed"] == []
-    assert preview["freed_bytes"] == 50
-    assert duplicate.exists()
-
-    with_incomplete = maintenance.looplab_cleanup(keep_incomplete=False)
-    assert {c["name"] for c in with_incomplete["candidates"]} == {
-        duplicate.name, incomplete.name}
-
-    done = maintenance.looplab_cleanup(dry_run=False, confirm=True)
-    assert done["dry_run"] is False
-    assert done["removed"] == [duplicate.name]
-    assert done["freed_bytes"] == 50
-    assert not duplicate.exists()
-    assert unmatched.exists() and incomplete.exists()
-    assert (root / "looplab" / "data" / "analysis.sqlite3").exists()
-    assert (day / "db-142.jsonl").exists()
-
-
-def test_looplab_cleanup_missing_directory_is_noop(env):
-    root, _ = env
-    result = maintenance.looplab_cleanup(confirm=True)
-    assert result["candidates"] == []
-    assert result["removed"] == []
-    assert result["freed_bytes"] == 0
-    assert "not found" in result["reason"]
-    assert not (root / "looplab").exists()
-
-
-def test_looplab_cleanup_ignores_non_leading_result_id(env):
-    root, _ = env
-    day = _lab(root)
-    embedded = day / "qwen-142.jsonl"
-    embedded.write_text("proxy")
-
-    result = maintenance.looplab_cleanup()
-    assert result["candidates"] == []
-    assert embedded.exists()
-
-
-def test_looplab_cleanup_rejects_mismatched_db_header(env):
-    root, _ = env
-    day = _lab(root)
-    (day / "db-142.jsonl").write_text('{"db_result_id": 999}\n')
-    duplicate = day / "142-qwen3.5.jsonl"
-    duplicate.write_text("proxy")
-
-    result = maintenance.looplab_cleanup()
-    assert result["candidates"] == []
-    assert duplicate.exists()
-
-
-def test_looplab_cleanup_reads_id_from_truncated_header(env):
-    root, _ = env
-    day = _lab(root)
-    # The header line exceeds the bounded read because of the base64 request
-    # body; the id appears before it and must still be recovered.
-    (day / "db-142.jsonl").write_text(
-        '{"recording_id": "db-142", "db_result_id": 142, "request": {"body_b64": "'
-        + "A" * 100_000 + '"}}')
-    duplicate = day / "142-qwen3.5.jsonl"
-    duplicate.write_text("proxy")
-
-    result = maintenance.looplab_cleanup()
-    assert [c["name"] for c in result["candidates"]] == [duplicate.name]
-
-
-def test_looplab_cleanup_revalidates_identity_before_delete(env, monkeypatch):
-    root, _ = env
-    day = _lab(root)
-    duplicate = day / "142-qwen3.5.jsonl"
-    duplicate.write_text("proxy")
-
-    calls = {"n": 0}
-
-    def flaky(path):
-        calls["n"] += 1
-        return "142" if calls["n"] == 1 else "999"
-
-    monkeypatch.setattr(maintenance, "_db_trace_result_id", flaky)
-    result = maintenance.looplab_cleanup(confirm=True)
-    # The preview-time identity looked valid, but the confirm pass re-read it
-    # and refused to delete.
-    assert result["candidates"]
-    assert result["removed"] == []
-    assert duplicate.exists()
-
-
-# ---------------------------------------------------------------------------
 # Dispatcher
 # ---------------------------------------------------------------------------
 
@@ -597,8 +450,6 @@ def test_run_maintenance_dispatches_and_filters_kwargs(env, monkeypatch):
     assert preview["dry_run"] is True
     hf = maintenance.run_maintenance("hf_prune", dry_run=True, bogus="ignored")
     assert hf["status"] == "unavailable"
-    lab = maintenance.run_maintenance("looplab_cleanup")
-    assert lab["candidates"] == []
 
     with pytest.raises(ValueError, match="Unknown maintenance action"):
         maintenance.run_maintenance("drop_all")

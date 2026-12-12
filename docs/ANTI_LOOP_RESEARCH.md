@@ -3,6 +3,8 @@
 > **Generated:** 2026-11-30
 > **Status:** Complete — labeling, datasets, sweeps, mutation analysis, and one production change done.
 > **Related:** `looplab/README.md`, `looplab/NOTES.md`, `looplab/data/reports/`, `looplab/data/reports_merged/`, `looplab/data/reports_ext/`
+>
+> **Note:** the Loop Lab is a local-only research workspace (git-excluded), so the `looplab/...` paths and corpus counts below are not present in a public checkout. This document records the findings; it is not required to run BenchMax.
 
 ---
 

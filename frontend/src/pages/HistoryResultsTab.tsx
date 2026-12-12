@@ -9,6 +9,7 @@ import { CopyButton } from '@/components/ui/copy-button'
 import { Hint } from '@/components/ui/hint'
 import { ConfirmDialog } from '@/components/ui/confirm-dialog'
 import { SampleInspectorDrawer } from '@/components/SampleInspectorDrawer'
+import { SkeletonCard } from '@/components/Skeleton'
 import { TurnCharts, ConversationViewer } from '@/components/TurnCharts'
 import { RunTelemetryCharts } from '@/components/RunTelemetryCharts'
 import * as api from '@/lib/api'
@@ -27,6 +28,36 @@ const fmtMetric = (v: unknown, digits = 1) =>
   v === undefined || v === null || Number.isNaN(Number(v)) ? '—' : Number(v).toFixed(digits)
 const intMetric = (v: unknown) =>
   v === undefined || v === null ? '—' : Number(v).toLocaleString()
+// Accuracy is the one number people scan the run list for — color it by band so
+// a 91% run and a 4% run never look the same at a glance.
+const accuracyTone = (acc?: string | null): string => {
+  const n = parseFloat(String(acc ?? '').replace(/[^0-9.-]/g, ''))
+  if (Number.isNaN(n)) return 'text-muted-foreground'
+  return n >= 80 ? 'text-emerald-600 dark:text-emerald-400'
+    : n >= 50 ? 'text-amber-600 dark:text-amber-400'
+    : 'text-red-600 dark:text-red-400'
+}
+const pctTone = (pct: number): string => pct >= 80 ? 'bg-emerald-500' : pct >= 50 ? 'bg-amber-500' : 'bg-red-500'
+// Tokens for one sample: the stored API count when present, else the phase split.
+const sampleTokens = (s: { Tokens?: number; Thinking?: number; Response?: number }): number =>
+  s.Tokens ?? ((s.Thinking || 0) + (s.Response || 0))
+
+// Run summaries arrive as "Title\nKey: value | Key: value\n..." text. Split
+// them into a title + key/value pairs so the pane can render a scannable grid
+// instead of one wall of pre-wrapped text.
+function parseSummary(summary: string): { title?: string; pairs: [string, string][] } {
+  const pairs: [string, string][] = []
+  let title: string | undefined
+  for (const line of summary.trim().split('\n').filter(Boolean)) {
+    for (const chunk of line.split(' | ')) {
+      const idx = chunk.indexOf(': ')
+      if (idx > 0) pairs.push([chunk.slice(0, idx), chunk.slice(idx + 2)])
+      else if (!title) title = chunk
+      else pairs.push(['', chunk])
+    }
+  }
+  return { title, pairs }
+}
 // fetchJson throws Error("HTTP <status>: <detail>"); keep that text in toasts.
 const errMsg = (e: unknown, fallback = 'Unexpected error') =>
   e instanceof Error ? (e.message || fallback) : (typeof e === 'string' && e ? e : fallback)
@@ -60,6 +91,7 @@ export default function HistoryResultsTab({ onRerun }: { onRerun?: (model: strin
   const [selectedIds, setSelectedIds] = useState<Set<number>>(new Set())
   const anchorRef = useRef<number | null>(null)
   const [runDetails, setRunDetails] = useState<api.RunDetails | null>(null)
+  const [detailsLoading, setDetailsLoading] = useState(false)
   const [batchId, setBatchId] = useState('')
   const [batchSummary, setBatchSummary] = useState<api.BatchSummary | null>(null)
   const [compareIds, setCompareIds] = useState('')
@@ -88,6 +120,8 @@ export default function HistoryResultsTab({ onRerun }: { onRerun?: (model: strin
   const [selFormat, setSelFormat] = useState<'CSV' | 'JSON' | 'XLSX'>('CSV')
   const [page, setPage] = useState(0)
   const [sampleCategoryFilter, setSampleCategoryFilter] = useState('__all')
+  // null = dataset order; clicking a Questions header sorts within each category.
+  const [sampleSort, setSampleSort] = useState<{ col: 'task' | 'result' | 'ttft' | 'tps' | 'tokens' | 'elapsed'; dir: 'asc' | 'desc' } | null>(null)
   const [depthResults, setDepthResults] = useState<api.DepthResult[]>([])
   const [editingNotes, setEditingNotes] = useState<number | null>(null)
   const [notesValue, setNotesValue] = useState('')
@@ -103,6 +137,31 @@ export default function HistoryResultsTab({ onRerun }: { onRerun?: (model: strin
   const [pendingDelete, setPendingDelete] = useState<PendingDelete | null>(null)
   const [pendingSeconds, setPendingSeconds] = useState(0)
   const pendingRef = useRef<PendingDelete | null>(null)
+  // Master–detail split (xl only): persisted so the layout survives reloads.
+  const SPLIT_STORAGE_KEY = 'benchmax-history-split'
+  const [splitPct, setSplitPct] = useState<number>(() => {
+    const v = Number(localStorage.getItem('benchmax-history-split'))
+    return Number.isFinite(v) && v >= 25 && v <= 75 ? v : 45
+  })
+  const splitRef = useRef<HTMLDivElement>(null)
+  const splitDraggingRef = useRef(false)
+  const commitSplit = (value: number) => { setSplitPct(value); try { localStorage.setItem(SPLIT_STORAGE_KEY, String(value)) } catch { /* storage may be unavailable */ } }
+  const onSplitPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    splitDraggingRef.current = true
+    try { e.currentTarget.setPointerCapture(e.pointerId) } catch { /* jsdom / older browsers */ }
+    e.preventDefault()
+  }
+  const onSplitPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!splitDraggingRef.current || !splitRef.current) return
+    const rect = splitRef.current.getBoundingClientRect()
+    if (!rect.width) return
+    setSplitPct(Math.min(75, Math.max(25, Math.round(((e.clientX - rect.left) / rect.width) * 100))))
+  }
+  const endSplitDrag = () => {
+    if (!splitDraggingRef.current) return
+    splitDraggingRef.current = false
+    commitSplit(splitPct)
+  }
   const { toast } = useToast()
 
   // Benchmark meta (runtime_generated flag) for the retry button's disabled state.
@@ -195,7 +254,7 @@ export default function HistoryResultsTab({ onRerun }: { onRerun?: (model: strin
         const d = await api.clearAllHistory('CONFIRM')
         setRuns(d.history || [])
         setClearConfirm('')
-        setSelectedRunId(null); setRunDetails(null); setBatchSummary(null); setComparison(null); setDiffHtml('')
+        setSelectedRunId(null); setRunDetails(null); setDetailsLoading(false); setBatchSummary(null); setComparison(null); setDiffHtml('')
         setSelectedIds(new Set()); anchorRef.current = null
       }
       dispatch({ type: 'INCREMENT_HISTORY_REFRESH' })
@@ -233,7 +292,7 @@ export default function HistoryResultsTab({ onRerun }: { onRerun?: (model: strin
     setPendingSeconds(Math.ceil(DELETE_GRACE_MS / 1000))
     setHiddenIds(prev => { const next = new Set(prev); uniqueIds.forEach(id => next.add(id)); return next })
     // Hide-and-clear any selection/details pointing at the staged rows, like the old delete did.
-    if (selectedRunId !== null && uniqueIds.includes(selectedRunId)) { setSelectedRunId(null); setRunDetails(null) }
+    if (selectedRunId !== null && uniqueIds.includes(selectedRunId)) { setSelectedRunId(null); setRunDetails(null); setDetailsLoading(false) }
     setSelectedIds(prev => { const next = new Set(prev); uniqueIds.forEach(id => next.delete(id)); return next })
     if (anchorRef.current !== null && uniqueIds.includes(anchorRef.current)) anchorRef.current = null
   }
@@ -397,9 +456,9 @@ export default function HistoryResultsTab({ onRerun }: { onRerun?: (model: strin
     const totalTokens = filteredRuns.reduce((sum, r) => sum + (r['Total Tokens'] || 0), 0)
     const benchmarks = [...new Set(filteredRuns.map(r => r.Benchmark))]
     const models = [...new Set(filteredRuns.map(r => r.Model))]
-    let bestAcc = 0, bestModel = '—', bestBench = '—'
-    for (const r of filteredRuns) { const acc = parseFloat((r.Accuracy || '0%').replace(/[^0-9.-]/g, '')); if (!isNaN(acc) && acc > bestAcc) { bestAcc = acc; bestModel = r.Model; bestBench = r.Benchmark } }
-    return { total_runs: total, completed_runs: completed, total_tokens_generated: totalTokens, benchmarks_run: benchmarks, models_tested: models, best_accuracy: { model: bestModel, benchmark: bestBench, accuracy: bestAcc || '—' } }
+    let bestAcc = 0, bestModel = '—', bestBench = '—', bestRunId: number | string = '—'
+    for (const r of filteredRuns) { const acc = parseFloat((r.Accuracy || '0%').replace(/[^0-9.-]/g, '')); if (!isNaN(acc) && acc > bestAcc) { bestAcc = acc; bestModel = r.Model; bestBench = r.Benchmark; bestRunId = r['Run ID'] } }
+    return { total_runs: total, completed_runs: completed, total_tokens_generated: totalTokens, benchmarks_run: benchmarks, models_tested: models, best_accuracy: { model: bestModel, benchmark: bestBench, accuracy: bestAcc || '—', run_id: bestRunId } }
   }, [filteredRuns])
 
   // Only modifier keys are read, so keyboard activation can share this handler.
@@ -470,7 +529,8 @@ export default function HistoryResultsTab({ onRerun }: { onRerun?: (model: strin
   async function loadDetails(runId: number, loadAll = false) {
     loadDetailsRunIdRef.current = runId
     setRetryMenuOpen(false)
-    setSelectedRunId(runId); setDiffHtml(''); setDiffAttempted(false); setRunDetails(null); setLoadError(null); setDepthResults([]); setSampleCategoryFilter('__all')
+    setSelectedRunId(runId); setDiffHtml(''); setDiffAttempted(false); setRunDetails(null); setLoadError(null); setDepthResults([]); setSampleCategoryFilter('__all'); setSampleSort(null)
+    setDetailsLoading(true)
     try {
       const data = await api.loadRunDetails(runId, loadAll ? undefined : 200)
       if (!mountedRef.current || loadDetailsRunIdRef.current !== runId) return
@@ -487,7 +547,9 @@ export default function HistoryResultsTab({ onRerun }: { onRerun?: (model: strin
           setLoadError('Failed to load depth results for this run')
         }
       }
-    } catch { setLoadError('Failed to load run details') }
+    } catch { setLoadError('Failed to load run details') } finally {
+      if (mountedRef.current && loadDetailsRunIdRef.current === runId) setDetailsLoading(false)
+    }
   }
   async function saveNotes(runId: number) {
     try { await api.updateRunNotes(runId, notesValue); setEditingNotes(null); setRuns(prev => prev.map(r => r['Run ID']===runId ? { ...r, Notes: notesValue }: r)); toast({ title: 'Notes saved', variant: 'default' }) } catch { toast({ title: 'Failed to save notes', variant: 'error' }) }
@@ -603,9 +665,49 @@ export default function HistoryResultsTab({ onRerun }: { onRerun?: (model: strin
   }, [runDetails])
 
   const visibleSampleGroups = useMemo(() => {
-    if (sampleCategoryFilter === '__all') return sampleGroups
-    return sampleGroups.filter(g => g.name === sampleCategoryFilter)
-  }, [sampleGroups, sampleCategoryFilter])
+    const groups = sampleCategoryFilter === '__all' ? sampleGroups : sampleGroups.filter(g => g.name === sampleCategoryFilter)
+    if (!sampleSort) return groups
+    const { col, dir } = sampleSort
+    const sortValue = (s: api.RunSample): string | number => {
+      switch (col) {
+        case 'task': return api.sampleTask(s)
+        case 'result': return s.Correct === '✅' ? 1 : 0
+        case 'ttft': return api.sampleTtft(s)
+        case 'tps': return api.sampleTps(s)
+        case 'tokens': return sampleTokens(s)
+        case 'elapsed': return api.sampleElapsed(s)
+      }
+    }
+    const sign = dir === 'asc' ? 1 : -1
+    return groups.map(g => {
+      const rows = [...g.rows].sort((a, b) => {
+        const va = sortValue(a), vb = sortValue(b)
+        if (col === 'task') return String(va).localeCompare(String(vb)) * sign
+        const na = parseFloat(String(va).replace(/[^0-9.-]/g, ''))
+        const nb = parseFloat(String(vb).replace(/[^0-9.-]/g, ''))
+        const ma = Number.isNaN(na), mb = Number.isNaN(nb)
+        // Missing values sink to the bottom in both directions.
+        if (ma || mb) return ma && mb ? 0 : ma ? 1 : -1
+        return (na - nb) * sign
+      })
+      return { ...g, rows }
+    })
+  }, [sampleGroups, sampleCategoryFilter, sampleSort])
+
+  function handleSampleSort(col: NonNullable<typeof sampleSort>['col']) {
+    setSampleSort(s => s && s.col === col ? { col, dir: s.dir === 'asc' ? 'desc' : 'asc' } : { col, dir: col === 'task' ? 'asc' : 'desc' })
+  }
+
+  // Hide columns that carry no data for this run (Elapsed/Error are usually
+  // empty dashes on normal runs) instead of showing dead columns.
+  const sampleColumnFlags = useMemo(() => {
+    const rows = visibleSampleGroups.flatMap(g => g.rows)
+    return {
+      elapsed: rows.some(s => String(api.sampleElapsed(s)) !== '—'),
+      error: rows.some(s => api.sampleError(s)),
+    }
+  }, [visibleSampleGroups])
+  const sampleColumnCount = 5 + (sampleColumnFlags.elapsed ? 1 : 0) + (sampleColumnFlags.error ? 1 : 0)
 
   // Analysis-pane derivations (formerly inline JSX IIFEs). Keeping them in
   // useMemo means no recompute on unrelated selection/hover state changes.
@@ -616,6 +718,8 @@ export default function HistoryResultsTab({ onRerun }: { onRerun?: (model: strin
     const assistantTurns = turns.filter(t => t.role === 'assistant' && (t.turn ?? -1) >= 0)
     return { turns: turns as TurnMessage[], assistantTurns, parseError }
   }, [runDetails, selectedTask])
+
+  const summaryPairs = useMemo(() => parseSummary(runDetails?.summary || ''), [runDetails])
 
   const tokenStats = useMemo(() => {
     const samples = runDetails?.samples || []
@@ -688,19 +792,21 @@ export default function HistoryResultsTab({ onRerun }: { onRerun?: (model: strin
 
   return (
     <div className="space-y-5 max-w-[1680px] w-full">
-      {/* stats */}
-      <div className="grid grid-cols-3 lg:grid-cols-6 gap-3">
+      {/* stats — compact strip (label + number on one line) so the runs list gets the height */}
+      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2">
         {[
-          { label:'Total runs', value: stats.total_runs },
-          { label:'Completed', value: stats.completed_runs },
-          { label:'Total tokens', value: (stats.total_tokens_generated||0).toLocaleString() },
-          { label:'Benchmarks', value: (stats.benchmarks_run||[]).length },
-          { label:'Models', value: (stats.models_tested||[]).length },
-          { label:'Best accuracy', value: stats.best_accuracy?.accuracy==='—' ? '—' : `${stats.best_accuracy?.accuracy}%`, sub: stats.best_accuracy?.accuracy==='—' ? undefined : `${stats.best_accuracy?.benchmark} · ${String(stats.best_accuracy?.model ?? '').slice(0,24)}` },
-        ].map((s: { label: string; value: string | number; sub?: string })=>(
-          <div key={s.label} className="rounded-xl border bg-card px-3.5 py-3 min-w-0">
-            <div className="text-[11px] tracking-widest uppercase text-muted-foreground font-semibold">{s.label}</div>
-            <div className="font-mono text-sm font-semibold mt-1">{s.value}</div>
+          { label:'Total runs', value: stats.total_runs, title: `${stats.total_runs} runs match the current filter` },
+          { label:'Completed', value: stats.completed_runs, title: `${stats.completed_runs} completed runs` },
+          { label:'Total tokens', value: (stats.total_tokens_generated||0).toLocaleString(), title: 'Generated tokens across the filtered runs' },
+          { label:'Benchmarks', value: (stats.benchmarks_run||[]).length, title: (stats.benchmarks_run||[]).join(', ') || 'No benchmarks' },
+          { label:'Models', value: (stats.models_tested||[]).length, title: (stats.models_tested||[]).join(', ') || 'No models' },
+          { label:'Best accuracy', value: stats.best_accuracy?.accuracy==='—' ? '—' : `${stats.best_accuracy?.accuracy}%`, sub: stats.best_accuracy?.accuracy==='—' ? undefined : `#${stats.best_accuracy?.run_id} · ${stats.best_accuracy?.benchmark}`, title: stats.best_accuracy?.accuracy==='—' ? undefined : `Run #${stats.best_accuracy?.run_id} · ${stats.best_accuracy?.benchmark} · ${stats.best_accuracy?.model} (max over the filtered runs)` },
+        ].map((s: { label: string; value: string | number; sub?: string; title?: string })=>(
+          <div key={s.label} className="rounded-lg border bg-card px-3 py-2 min-w-0" title={s.title}>
+            <div className="flex items-baseline justify-between gap-2">
+              <span className="text-[10px] tracking-widest uppercase text-muted-foreground font-semibold truncate">{s.label}</span>
+              <span className="font-mono text-sm font-semibold whitespace-nowrap">{s.value}</span>
+            </div>
             {s.sub && <div className="text-[10px] text-muted-foreground truncate mt-0.5" title={s.sub}>{s.sub}</div>}
           </div>
         ))}
@@ -709,7 +815,11 @@ export default function HistoryResultsTab({ onRerun }: { onRerun?: (model: strin
       {loadError && <div className="rounded-lg border border-red-200 bg-red-50 text-red-700 dark:bg-red-950/30 dark:text-red-300 dark:border-red-900 px-3 py-2 text-xs">{loadError}</div>}
 
       {/* master–detail: the run list drives a persistent analysis pane on the right */}
-      <div className="grid grid-cols-1 xl:grid-cols-[minmax(0,9fr)_minmax(0,11fr)] gap-5 items-start">
+      <div
+        ref={splitRef}
+        className="grid grid-cols-1 xl:grid-cols-[minmax(0,var(--split-left))_6px_minmax(0,1fr)] gap-0 xl:gap-5 items-start"
+        style={{ '--split-left': `${splitPct}%` } as React.CSSProperties}
+      >
       <div className="space-y-4 min-w-0">
       <div className="flex flex-wrap items-center gap-3">
         <h2 className="text-sm font-semibold tracking-tight">All runs</h2>
@@ -727,7 +837,16 @@ export default function HistoryResultsTab({ onRerun }: { onRerun?: (model: strin
       </div>
 
       <div className="flex gap-3 items-center">
-        <Input placeholder="Filter by model, benchmark or status…" value={historyFilter} onChange={e=>setHistoryFilter(e.target.value)} className="h-8 text-xs max-w-sm" />
+        <div className="relative w-full max-w-sm">
+          <Input placeholder="Filter by model, benchmark or status…" value={historyFilter} onChange={e=>setHistoryFilter(e.target.value)} className="h-8 text-xs pr-8" />
+          {historyFilter && (
+            <button
+              type="button" aria-label="Clear filter" title="Clear filter"
+              onClick={()=>setHistoryFilter('')}
+              className="absolute right-1 top-1/2 -translate-y-1/2 rounded p-1 text-muted-foreground hover:text-foreground hover:bg-muted"
+            >✕</button>
+          )}
+        </div>
         <span className="text-xs text-muted-foreground hidden sm:inline">{filteredRuns.length} shown · {PAGE_SIZE}/page<Hint text="Ctrl+click toggles a run, Shift+click selects a range." /></span>
       </div>
       {selectedIds.size > 0 && (
@@ -789,6 +908,7 @@ export default function HistoryResultsTab({ onRerun }: { onRerun?: (model: strin
               })
             }}
           />
+          <span className="ml-1.5 normal-case tracking-normal text-muted-foreground/60">Sort</span>
           {[
             { k: 'Run ID', label: 'Run' },
             { k: 'Model', label: 'Model' },
@@ -796,11 +916,15 @@ export default function HistoryResultsTab({ onRerun }: { onRerun?: (model: strin
             { k: 'Status', label: 'Status' },
             { k: 'Accuracy', label: 'Accuracy' },
           ].map(col => (
-            <button key={col.k} type="button" onClick={() => handleSort(col.k)} className="px-1.5 py-1 rounded hover:text-foreground hover:bg-muted transition-colors whitespace-nowrap">
+            <button
+              key={col.k} type="button" onClick={() => handleSort(col.k)}
+              aria-pressed={sortColumn === col.k}
+              title={`Sort by ${col.label}`}
+              className={`px-1.5 py-1 rounded transition-colors whitespace-nowrap ${sortColumn === col.k ? 'text-foreground bg-muted' : 'hover:text-foreground hover:bg-muted'}`}
+            >
               {col.label}{sortColumn === col.k && <span className="ml-1 text-primary">{sortDir === 'asc' ? '▲' : '▼'}</span>}
             </button>
           ))}
-          <span className="ml-auto normal-case tracking-normal">{filteredRuns.length} shown</span>
         </div>
         <CardContent className="p-0 overflow-y-auto max-h-[560px]">
           <div className="divide-y divide-border/60">
@@ -816,7 +940,7 @@ export default function HistoryResultsTab({ onRerun }: { onRerun?: (model: strin
                   tabIndex={0}
                   aria-selected={isSelected}
                   aria-label={`Run ${r['Run ID']}, ${r.Model}, ${r.Benchmark}, ${r.Status}, ${r.Accuracy} — Enter to open`}
-                  className={`group cursor-pointer outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--ring)] ${isSelected ? 'bg-primary/[0.06]' : 'hover:bg-muted/40'}`}
+                  className={`group cursor-pointer outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--ring)] ${isSelected ? 'bg-primary/10' : 'hover:bg-muted/40'}`}
                   onClick={e => handleRowClick(e, r['Run ID'], safePage * PAGE_SIZE + i)}
                   onKeyDown={e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); handleRowClick(e, r['Run ID'], safePage * PAGE_SIZE + i) } }}
                 >
@@ -828,7 +952,7 @@ export default function HistoryResultsTab({ onRerun }: { onRerun?: (model: strin
                     <div className="min-w-0 flex-1">
                       <div className="flex items-center gap-2 min-w-0">
                         <span className="font-mono text-[11px] font-medium shrink-0 whitespace-nowrap">#{r['Run ID']}{(r['Retry Count'] ?? 0) > 0 ? <span className="text-muted-foreground" title={`Retried ${r['Retry Count']}x in place`}> ↻{r['Retry Count']}</span> : (r['Retry Of'] ? <span className="text-muted-foreground" title={`Retry of run ${r['Retry Of']}`}> ↻</span> : null)}</span>
-                        {(r['Anti-loop Rejected'] ?? 0) > 0 && <span className="text-muted-foreground shrink-0" title="Anti-loop rejected samples. Tokens/time saved are upper bounds (assumes the model would have run to max_tokens).">↻ {r['Anti-loop Rejected']} · {(r['Anti-loop Tokens Saved'] ?? 0) >= 1000 ? `${Math.round((r['Anti-loop Tokens Saved'] ?? 0) / 1000)}K` : (r['Anti-loop Tokens Saved'] ?? 0)} tok · {(r['Anti-loop Time Saved S'] ?? 0) >= 3600 ? `${((r['Anti-loop Time Saved S'] ?? 0) / 3600).toFixed(1)}h` : (r['Anti-loop Time Saved S'] ?? 0) >= 60 ? `${Math.round((r['Anti-loop Time Saved S'] ?? 0) / 60)}m` : `${r['Anti-loop Time Saved S'] ?? 0}s`} saved</span>}
+                        {(r['Anti-loop Rejected'] ?? 0) > 0 && <span className="text-muted-foreground shrink-0" title="Anti-loop rejected samples. Tokens/time saved are upper bounds (assumes the model would have run to max_tokens).">↻ {r['Anti-loop Rejected']} loop{(r['Anti-loop Rejected'] ?? 0) === 1 ? '' : 's'} · {(r['Anti-loop Tokens Saved'] ?? 0) >= 1000 ? `${Math.round((r['Anti-loop Tokens Saved'] ?? 0) / 1000)}K` : (r['Anti-loop Tokens Saved'] ?? 0)} tok · {(r['Anti-loop Time Saved S'] ?? 0) >= 3600 ? `${((r['Anti-loop Time Saved S'] ?? 0) / 3600).toFixed(1)}h` : (r['Anti-loop Time Saved S'] ?? 0) >= 60 ? `${Math.round((r['Anti-loop Time Saved S'] ?? 0) / 60)}m` : `${r['Anti-loop Time Saved S'] ?? 0}s`} saved</span>}
                         <span className="truncate text-xs font-semibold" title={r.Model}>{r.Model}</span>
                         <CopyButton value={r.Model} className="shrink-0 opacity-70 hover:opacity-100" />
                         <span className="ml-auto shrink-0"><Badge variant={statusBadge} className="text-[10px]">{r.Status}</Badge></span>
@@ -843,7 +967,7 @@ export default function HistoryResultsTab({ onRerun }: { onRerun?: (model: strin
                       ) : null}
                     </div>
                     <div className="shrink-0 w-14 text-right">
-                      <div className="text-xs font-bold leading-none">{r.Accuracy}</div>
+                      <div className={`text-xs font-bold leading-none tabular-nums ${accuracyTone(r.Accuracy)}`}>{r.Accuracy}</div>
                     </div>
                     <div className="shrink-0 flex items-center gap-0.5" onClick={e => e.stopPropagation()} onKeyDown={e => e.stopPropagation()}>
                       <Button variant="outline" size="xs" aria-label={`Re-run ${r.Benchmark}`} title={`Re-run ${r.Benchmark}`} className="px-2" onClick={() => onRerun?.(r.Model, r.Benchmark, {})}>↻</Button>
@@ -857,7 +981,10 @@ export default function HistoryResultsTab({ onRerun }: { onRerun?: (model: strin
                       <Button variant="ghost" size="xs" onClick={() => saveNotes(r['Run ID'])}>✓</Button>
                     </div>
                   ) : (
-                    <div className="px-3 pb-1.5 -mt-0.5" onClick={e => e.stopPropagation()} onKeyDown={e => e.stopPropagation()}>
+                    <div
+                      className={`px-3 pb-1.5 -mt-0.5 transition-opacity ${r.Notes && r.Notes !== '—' ? '' : 'opacity-0 group-hover:opacity-100 focus-within:opacity-100 [@media(hover:none)]:opacity-100'}`}
+                      onClick={e => e.stopPropagation()} onKeyDown={e => e.stopPropagation()}
+                    >
                       <button className="text-[10px] text-muted-foreground hover:text-primary block text-left" onClick={() => { setEditingNotes(r['Run ID']); setNotesValue(!r.Notes || r.Notes === '—' ? '' : r.Notes) }}>＋ notes</button>
                     </div>
                   )}
@@ -879,27 +1006,59 @@ export default function HistoryResultsTab({ onRerun }: { onRerun?: (model: strin
 
       </div>{/* ── end left column: master list ── */}
 
+      {/* drag handle: resize the master list vs. the analysis pane (xl only) */}
+      <div
+        role="separator"
+        aria-orientation="vertical"
+        aria-label="Resize run list and analysis pane"
+        aria-valuenow={splitPct}
+        aria-valuemin={25}
+        aria-valuemax={75}
+        tabIndex={0}
+        title="Drag to resize · double-click to reset"
+        onPointerDown={onSplitPointerDown}
+        onPointerMove={onSplitPointerMove}
+        onPointerUp={endSplitDrag}
+        onPointerCancel={endSplitDrag}
+        onDoubleClick={() => commitSplit(45)}
+        onKeyDown={e => {
+          if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return
+          e.preventDefault()
+          commitSplit(Math.min(75, Math.max(25, splitPct + (e.key === 'ArrowLeft' ? -2 : 2))))
+        }}
+        className="hidden xl:flex self-stretch min-h-[60vh] cursor-col-resize touch-none items-center justify-center rounded-full hover:bg-muted/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--ring)]"
+      >
+        <div aria-hidden className="h-16 w-1 rounded-full bg-border" />
+      </div>
+
       {/* ── right column: persistent analysis pane ── */}
       <aside className="space-y-4 min-w-0 xl:sticky xl:top-[4.5rem] xl:max-h-[calc(100vh-6rem)] xl:overflow-y-auto xl:pr-1" aria-label="Run details">
         {!runDetails && (
-          <Card>
-            <CardHeader><CardTitle className="text-sm">Run analysis</CardTitle></CardHeader>
-            <CardContent className="h-48"><ChartEmpty message="Select a run from the list to see its full analysis." className="h-full" /></CardContent>
-          </Card>
+          detailsLoading ? (
+            <div className="space-y-4" aria-busy="true" aria-label="Loading run details">
+              <SkeletonCard />
+              <SkeletonCard />
+            </div>
+          ) : (
+            <Card>
+              <CardHeader><CardTitle className="text-sm">Run analysis</CardTitle></CardHeader>
+              <CardContent className="h-48"><ChartEmpty message="Select a run from the list to see its full analysis." className="h-full" /></CardContent>
+            </Card>
+          )
         )}
 
       {runDetails && (
         <div className="space-y-4">
           <Card>
-            <CardHeader>
+            <CardHeader className="xl:sticky xl:top-0 z-20 rounded-t-xl border-b bg-card/95 backdrop-blur">
               <CardTitle className="flex flex-wrap items-center gap-2 text-sm">
                 Run #{selectedRunId}
                 {runDetails.benchmark_name==='NIAHS' && runDetails.context_length && <Badge variant="outline" className="font-mono text-xs" title={typeof runDetails.context_length==='number' ? `${runDetails.context_length.toLocaleString()} tokens` : String(runDetails.context_length)}>{typeof runDetails.context_length==='number' ? `${Math.floor((runDetails.context_length as number)/1024)}K` : String(runDetails.context_length)}</Badge>}
                 {runDetails.benchmark_name && <Badge variant="soft">{runDetails.benchmark_name}</Badge>}
                 <Badge variant="outline" className="font-mono text-xs" title="Whether repetition/loop detection was disabled for this run. Use detection-off runs as clean dataset input.">Detection {runDetails.detection_off ? 'OFF' : 'ON'}</Badge>
                 {!!runDetails.termination_reason && <Badge variant="outline" className="text-xs" title={runDetails.error_class ? `Error class: ${runDetails.error_class}` : undefined}>End: {runDetails.termination_reason}{runDetails.failed_at_index ? ` @${runDetails.failed_at_index}` : ''}</Badge>}
-                {!!runDetails.run_meta?.dataset_sha256 && <Badge variant="outline" className="font-mono text-xs" title={`Dataset: ${runDetails.run_meta?.dataset_file || 'unknown'} (${runDetails.run_meta?.dataset_samples ?? '?'} samples)`}>data {String(runDetails.run_meta.dataset_sha256).slice(0, 8)}</Badge>}
-                {api.normalizeQuantization(runDetails.run_meta?.model_quantization) && <Badge variant="outline" className="font-mono text-xs" title="Quantization captured when the run started">{api.normalizeQuantization(runDetails.run_meta?.model_quantization)}</Badge>}
+                {!!runDetails.run_meta?.dataset_sha256 && <Badge variant="outline" className="font-mono text-xs" title={`Dataset: ${runDetails.run_meta?.dataset_file || 'unknown'} (${runDetails.run_meta?.dataset_samples ?? '?'} samples)`}>dataset {String(runDetails.run_meta.dataset_sha256).slice(0, 8)}</Badge>}
+                {api.normalizeQuantization(runDetails.run_meta?.model_quantization) && <Badge variant="outline" className="font-mono text-xs" title="Quantization captured when the run started">quant {api.normalizeQuantization(runDetails.run_meta?.model_quantization)}</Badge>}
                 {!!runDetails.retry_of && <Badge variant="outline" className="text-xs" title={`This run re-ran only the failed samples of run ${runDetails.retry_of}`}>↻ Retry of run {runDetails.retry_of}</Badge>}
                 {(runDetails.retry_count ?? 0) > 0 && <Badge variant="soft" className="font-mono text-xs" title="Accuracy after re-scoring this run's failed samples (in place or via a retry chain) — latest result per question wins">↻ {runDetails.retry_count} {runDetails.retry_count===1?'retry':'retries'} · effective accuracy {runDetails.effective_correct}/{runDetails.effective_total} ({runDetails.effective_accuracy}%)</Badge>}
                 {(runDetails.anti_loop?.rejected ?? 0) > 0 && <Badge variant="soft" className="font-mono text-xs" title="Anti-loop rejected samples. Tokens/time saved are upper bounds (assumes the model would have run to max_tokens).">↻ {runDetails.anti_loop?.rejected} · {((runDetails.anti_loop?.tokens_saved ?? 0) >= 1000 ? `${Math.round((runDetails.anti_loop?.tokens_saved ?? 0) / 1000)}K` : (runDetails.anti_loop?.tokens_saved ?? 0))} tok · {((runDetails.anti_loop?.time_saved_s ?? 0) >= 3600 ? `${((runDetails.anti_loop?.time_saved_s ?? 0) / 3600).toFixed(1)}h` : (runDetails.anti_loop?.time_saved_s ?? 0) >= 60 ? `${Math.round((runDetails.anti_loop?.time_saved_s ?? 0) / 60)}m` : `${runDetails.anti_loop?.time_saved_s ?? 0}s`)} saved</Badge>}
@@ -985,7 +1144,19 @@ export default function HistoryResultsTab({ onRerun }: { onRerun?: (model: strin
               </CardTitle>
             </CardHeader>
             <CardContent className="space-y-4">
-              <div className="text-xs leading-relaxed text-muted-foreground whitespace-pre-wrap rounded-lg border bg-muted/30 p-3">{runDetails.summary?.trim() || 'No data'}</div>
+              <div className="rounded-lg border bg-muted/30 p-3">
+                {summaryPairs.title && <div className="text-sm font-semibold">{summaryPairs.title}</div>}
+                {summaryPairs.pairs.length > 0 ? (
+                  <dl className="mt-1 grid grid-cols-[auto_1fr] gap-x-3 gap-y-0.5 text-xs leading-relaxed">
+                    {summaryPairs.pairs.map(([k, v], i) => (
+                      <Fragment key={i}>
+                        <dt className="text-muted-foreground whitespace-nowrap">{k || '·'}</dt>
+                        <dd className="font-medium break-words">{v}</dd>
+                      </Fragment>
+                    ))}
+                  </dl>
+                ) : !summaryPairs.title ? <span className="text-xs text-muted-foreground">No data</span> : null}
+              </div>
               <div className="flex gap-2">
                 <ExportFormatSelect value={exportFormat} onChange={setExportFormat} />
                 <Button variant="outline" size="sm" onClick={() => selectedRunId !== null && api.downloadAuthorized(
@@ -1016,17 +1187,40 @@ export default function HistoryResultsTab({ onRerun }: { onRerun?: (model: strin
               <div className="overflow-auto rounded-lg border max-h-80">
                 <table className="w-full text-sm">
                   <thead className="bg-muted/70 sticky top-0 text-xs">
-                    <tr><th className="p-2 text-left font-semibold">Task</th><th className="p-2 text-left font-semibold">Result</th><th className="p-2 text-left font-semibold">TTFT</th><th className="p-2 text-left font-semibold">TPS</th><th className="p-2 text-left font-semibold" title="95th percentile inter-token latency">ITL p95</th><th className="p-2 text-left font-semibold" title="SSE bytes received during generation">Net KB</th><th className="p-2 text-left font-semibold">Elapsed</th><th className="p-2 text-left font-semibold">Error</th></tr>
+                    <tr>
+                      {([
+                        { col: 'task', label: 'Task', align: 'left' },
+                        { col: 'result', label: 'Result', align: 'left' },
+                        { col: 'ttft', label: 'TTFT', align: 'right' },
+                        { col: 'tps', label: 'TPS', align: 'right' },
+                        { col: 'tokens', label: 'Tokens', align: 'right', title: 'Total tokens generated for this sample (thinking + response)' },
+                        ...(sampleColumnFlags.elapsed ? [{ col: 'elapsed', label: 'Elapsed', align: 'right' }] : []),
+                      ] as { col: NonNullable<typeof sampleSort>['col']; label: string; align: 'left' | 'right'; title?: string }[]).map(h => (
+                        <th key={h.col} scope="col" aria-sort={sampleSort?.col === h.col ? (sampleSort.dir === 'asc' ? 'ascending' : 'descending') : 'none'} className={`p-2 font-semibold ${h.align === 'right' ? 'text-right' : 'text-left'}`} title={h.title}>
+                          <button
+                            type="button"
+                            onClick={() => handleSampleSort(h.col)}
+                            aria-pressed={sampleSort?.col === h.col}
+                            title={`Sort by ${h.label}`}
+                            className={`inline-flex items-center gap-1 hover:text-foreground ${sampleSort?.col === h.col ? 'text-foreground' : ''}`}
+                          >
+                            {h.label}{sampleSort?.col === h.col && <span className="text-primary">{sampleSort.dir === 'asc' ? '▲' : '▼'}</span>}
+                          </button>
+                        </th>
+                      ))}
+                      {sampleColumnFlags.error && <th scope="col" className="p-2 text-left font-semibold">Error</th>}
+                    </tr>
                   </thead>
                   <tbody className="divide-y">
                     {visibleSampleGroups.map(g=>(
                       <Fragment key={`cat-${g.name}`}>
-                        <tr className="bg-muted/50">
-                          <td colSpan={8} className="px-2 py-1.5">
+                        <tr className="bg-muted/60">
+                          <td colSpan={sampleColumnCount} className="px-2 py-1.5">
                             <div className="flex items-center gap-2">
-                              <Badge variant="soft" className="text-[11px]">{g.name}</Badge>
-                              <span className="text-[11px] font-mono text-muted-foreground">{g.correct}/{g.total} ({g.pct}%)</span>
-                              <div className="flex-1 h-1 rounded-full bg-muted overflow-hidden"><div className={`h-full ${g.pct>=80?'bg-emerald-500':g.pct>=50?'bg-amber-500':'bg-red-500'}`} style={{ width:`${g.pct}%` }} /></div>
+                              <span className="text-[10px] font-semibold uppercase tracking-widest text-muted-foreground">{g.name}</span>
+                              <span className="text-[11px] font-mono text-muted-foreground">{g.correct}/{g.total}</span>
+                              <span className={`text-[11px] font-mono font-semibold ${accuracyTone(`${g.pct}%`)}`}>{g.pct}%</span>
+                              <div className="ml-auto w-24 h-1 rounded-full bg-muted overflow-hidden"><div className={`h-full ${pctTone(g.pct)}`} style={{ width:`${g.pct}%` }} /></div>
                             </div>
                           </td>
                         </tr>
@@ -1044,17 +1238,16 @@ export default function HistoryResultsTab({ onRerun }: { onRerun?: (model: strin
                               </button>
                             </td>
                             <td className="p-2">{s.Correct==='✅' ? '✅':'❌'}</td>
-                            <td className="p-2 font-mono text-xs">{api.sampleTtft(s)}</td>
-                            <td className="p-2 font-mono text-xs">{api.sampleTps(s)}</td>
-                            <td className="p-2 font-mono text-xs">{s['ITL p95 (ms)'] ?? '—'}</td>
-                            <td className="p-2 font-mono text-xs">{s['Transport KB'] ?? '—'}</td>
-                            <td className="p-2 font-mono text-xs">{api.sampleElapsed(s)}</td>
-                            <td className="p-2 text-xs text-muted-foreground max-w-[220px] truncate" title={api.sampleError(s)}>{api.sampleError(s) || '—'}</td>
+                            <td className="p-2 font-mono text-xs text-right tabular-nums">{api.sampleTtft(s)}</td>
+                            <td className="p-2 font-mono text-xs text-right tabular-nums">{api.sampleTps(s)}</td>
+                            <td className="p-2 font-mono text-xs text-right tabular-nums">{intMetric(sampleTokens(s))}</td>
+                            {sampleColumnFlags.elapsed && <td className="p-2 font-mono text-xs text-right tabular-nums">{api.sampleElapsed(s)}</td>}
+                            {sampleColumnFlags.error && <td className="p-2 text-xs text-muted-foreground max-w-[220px] truncate" title={api.sampleError(s)}>{api.sampleError(s) || '—'}</td>}
                           </tr>
                         ))}
                       </Fragment>
                     ))}
-                    {!visibleSampleGroups.length && <tr><td colSpan={8} className="p-4 text-center text-xs text-muted-foreground">No questions in this category</td></tr>}
+                    {!visibleSampleGroups.length && <tr><td colSpan={sampleColumnCount} className="p-4 text-center text-xs text-muted-foreground">No questions in this category</td></tr>}
                   </tbody>
                 </table>
               </div>
@@ -1162,24 +1355,29 @@ export default function HistoryResultsTab({ onRerun }: { onRerun?: (model: strin
                 {comparisonData.length>0 && (
                   <div className="overflow-auto rounded-lg border max-h-[320px]">
                     <table className="w-full text-xs whitespace-nowrap">
-                      <thead className="bg-muted sticky top-0"><tr>{['Run','Model','Benchmark','Status','Acc %','Corr/Total','Avg TPS','TTFT (s)','Prompt TPS','Thinking','Response','Total Tokens','Avg Tok/Sample','Med Tok/Sample','Skipped'].map(h=><th key={h} className="p-2 text-left font-semibold">{h}</th>)}</tr></thead>
+                      <thead className="bg-muted sticky top-0"><tr>{([
+                        { h: 'Run', a: 'left' }, { h: 'Model', a: 'left' }, { h: 'Benchmark', a: 'left' }, { h: 'Status', a: 'left' },
+                        { h: 'Acc %', a: 'right' }, { h: 'Corr/Total', a: 'right' }, { h: 'Avg TPS', a: 'right' }, { h: 'TTFT (s)', a: 'right' },
+                        { h: 'Prompt TPS', a: 'right' }, { h: 'Thinking', a: 'right' }, { h: 'Response', a: 'right' }, { h: 'Total Tokens', a: 'right' },
+                        { h: 'Avg Tok/Sample', a: 'right' }, { h: 'Med Tok/Sample', a: 'right' }, { h: 'Skipped', a: 'right' },
+                      ] as { h: string; a: 'left' | 'right' }[]).map(({ h, a }) => <th key={h} className={`p-2 font-semibold ${a === 'right' ? 'text-right' : 'text-left'}`}>{h}</th>)}</tr></thead>
                       <tbody className="divide-y">{comparisonData.map((r, i) => (
                         <tr key={r['Run ID'] ?? i} className="hover:bg-muted/40">
                           <td className="p-2 font-mono">#{r['Run ID'] ?? '—'}</td>
                           <td className="p-2 max-w-[150px] truncate" title={r.Model}>{r.Model}</td>
                           <td className="p-2 max-w-[150px] truncate" title={r.Benchmark}>{r.Benchmark}</td>
                           <td className="p-2">{r.Status ?? '—'}</td>
-                          <td className="p-2 font-semibold">{fmtMetric(r.Accuracy, 2)}%</td>
-                          <td className="p-2 font-mono">{r.Correct ?? '—'} / {r.Total ?? '—'}</td>
-                          <td className="p-2 font-mono">{fmtMetric(r['Avg TPS'])}</td>
-                          <td className="p-2 font-mono">{fmtMetric(r['Avg TTFT (s)'], 3)}</td>
-                          <td className="p-2 font-mono">{fmtMetric(r['Avg Prompt TPS (t/s)'])}</td>
-                          <td className="p-2 font-mono">{intMetric(r.Thinking)}</td>
-                          <td className="p-2 font-mono">{intMetric(r.Response)}</td>
-                          <td className="p-2 font-mono">{intMetric(r['Total Tokens'])}</td>
-                          <td className="p-2 font-mono">{fmtMetric(r['Avg Tokens/Sample'])}</td>
-                          <td className="p-2 font-mono">{fmtMetric(r['Median Tokens/Sample'])}</td>
-                          <td className="p-2 font-mono">{r.Skipped ?? 0}</td>
+                          <td className={`p-2 font-semibold text-right tabular-nums ${accuracyTone(`${fmtMetric(r.Accuracy, 2)}%`)}`}>{fmtMetric(r.Accuracy, 2) === '—' ? '—' : `${fmtMetric(r.Accuracy, 2)}%`}</td>
+                          <td className="p-2 font-mono text-right tabular-nums">{r.Correct ?? '—'} / {r.Total ?? '—'}</td>
+                          <td className="p-2 font-mono text-right tabular-nums">{fmtMetric(r['Avg TPS'])}</td>
+                          <td className="p-2 font-mono text-right tabular-nums">{fmtMetric(r['Avg TTFT (s)'], 3)}</td>
+                          <td className="p-2 font-mono text-right tabular-nums">{fmtMetric(r['Avg Prompt TPS (t/s)'])}</td>
+                          <td className="p-2 font-mono text-right tabular-nums">{intMetric(r.Thinking)}</td>
+                          <td className="p-2 font-mono text-right tabular-nums">{intMetric(r.Response)}</td>
+                          <td className="p-2 font-mono text-right tabular-nums">{intMetric(r['Total Tokens'])}</td>
+                          <td className="p-2 font-mono text-right tabular-nums">{fmtMetric(r['Avg Tokens/Sample'])}</td>
+                          <td className="p-2 font-mono text-right tabular-nums">{fmtMetric(r['Median Tokens/Sample'])}</td>
+                          <td className="p-2 font-mono text-right tabular-nums">{r.Skipped ?? 0}</td>
                         </tr>
                       ))}</tbody>
                     </table>

@@ -14,11 +14,9 @@ Rules that apply to every destructive helper in this module:
 """
 from __future__ import annotations
 
-import json
 import logging
 import os
 import re
-import sqlite3
 import subprocess
 import time
 from datetime import datetime, timezone
@@ -33,14 +31,6 @@ logger = logging.getLogger(__name__)
 
 BACKUP_PREFIX = "benchmax.db.bak-"
 BACKUP_DATE_RE = re.compile(r"bak-(\d{4}-\d{2}-\d{2})")
-DB_TRACE_RE = re.compile(r"^db-(\d+)\.jsonl$", re.IGNORECASE)
-# A proxy recording is only comparable to a db trace when its filename LEADS
-# with the result id (``142-qwen3.5.jsonl``). A number anywhere else (model
-# names like ``qwen3.5``, timestamps) is not an identity claim.
-PROXY_RESULT_PREFIX_RE = re.compile(r"^(\d+)[-_.]")
-# db traces put db_result_id near the start of the header line, before the
-# (possibly multi-MB) base64 request body; a bounded read still sees it.
-DB_RESULT_ID_RE = re.compile(r'"db_result_id"\s*:\s*(\d+)')
 LOG_GLOB = "benchmax.log*"
 LIVE_DB_NAMES = frozenset({"benchmax.db", "benchmax.db-wal", "benchmax.db-shm"})
 
@@ -244,58 +234,6 @@ def _logs_section() -> dict:
     return section
 
 
-def _count_human_labels(db_path: Path) -> int:
-    """Count hand-reviewed labels in analysis.sqlite3 via a read-only URI."""
-    if not db_path.is_file():
-        return 0
-    uri = db_path.resolve().as_uri() + "?mode=ro"
-    conn = sqlite3.connect(uri, uri=True, timeout=5)
-    try:
-        table = conn.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='labels'"
-        ).fetchone()
-        if not table:
-            return 0
-        row = conn.execute(
-            "SELECT COUNT(*) FROM labels "
-            "WHERE human_label IS NOT NULL AND TRIM(human_label) != ''"
-        ).fetchone()
-        return int(row[0] or 0)
-    finally:
-        conn.close()
-
-
-def _looplab_section() -> dict:
-    root = ROOT / "looplab" / "data"
-    section = {
-        "path": str(root), "size_bytes": 0, "file_count": 0,
-        "proxy_recordings": 0, "db_traces": 0, "derived_caches": 0,
-        "human_labels": 0, "total_bytes": 0, "error": None,
-    }
-    try:
-        if root.is_dir():
-            for path, stat in _walk_files(root):
-                section["size_bytes"] += stat.st_size
-                section["file_count"] += 1
-                try:
-                    relative = path.relative_to(root)
-                except ValueError:
-                    continue
-                if relative.parts and relative.parts[0] == "recordings":
-                    if path.suffix.lower() == ".jsonl":
-                        if DB_TRACE_RE.match(path.name):
-                            section["db_traces"] += 1
-                        else:
-                            section["proxy_recordings"] += 1
-                if path.suffix.lower() == ".sqlite3":
-                    section["derived_caches"] += 1
-            section["total_bytes"] = section["size_bytes"]
-            section["human_labels"] = _count_human_labels(root / "analysis.sqlite3")
-    except Exception as exc:
-        return _section_error(section, exc, "looplab")
-    return section
-
-
 def _hf_cache_section() -> dict:
     section = {
         "path": str(HF_CACHE_DIR), "exists": False, "size_bytes": 0,
@@ -327,7 +265,6 @@ def storage_overview() -> dict:
         "backups": _backups_section(),
         "exports": _exports_section(),
         "logs": _logs_section(),
-        "looplab": _looplab_section(),
         "hf_cache": _hf_cache_section(),
         "generated_at": datetime.now(timezone.utc).isoformat(),
     }
@@ -422,8 +359,8 @@ def prune_exports(*, keep: int = 50, confirm: bool = False) -> dict:
                 prune_old_exports(keep=keep)
             except Exception as exc:
                 logger.warning("prune_exports: delegate failed: %s", exc)
-                return {"dry_run": False, "kept": len(kept), "removed": [],
-                        "freed_bytes": 0, "error": str(exc)}
+                return {"status": "error", "dry_run": False, "kept": len(kept),
+                        "removed": [], "freed_bytes": 0, "error": str(exc)}
             for path, stat in doomed:
                 if not path.exists():
                     removed.append(path.name)
@@ -578,150 +515,6 @@ def hf_cache_prune(*, dry_run: bool = True, confirm: bool = False) -> dict:
 
 
 # ---------------------------------------------------------------------------
-# Loop Lab
-# ---------------------------------------------------------------------------
-
-def _db_trace_result_id(path: Path) -> str | None:
-    """Result id recorded in a db trace's header line (None = unreadable).
-
-    The filename is only a hint: a renamed or stale ``db-<id>.jsonl`` must not
-    authorize deleting a proxy recording, so identity is read from the header.
-    Fail closed on any parse/read error.
-    """
-    try:
-        with open(path, "r", encoding="utf-8", errors="replace") as fh:
-            head = fh.readline(65536)
-    except OSError:
-        return None
-    # The header can be truncated at 64 KiB (request body_b64), so extract the
-    # id textually before attempting a full JSON parse.
-    match = DB_RESULT_ID_RE.search(head)
-    if match:
-        return match.group(1)
-    try:
-        header = json.loads(head)
-    except ValueError:
-        return None
-    if not isinstance(header, dict):
-        return None
-    recording_id = str(header.get("recording_id") or "")
-    if recording_id.lower().startswith("db-"):
-        return recording_id[3:]
-    return None
-
-
-def looplab_cleanup(*, dry_run: bool = True, confirm: bool = False,
-                    keep_incomplete: bool = True) -> dict:
-    """Preview or delete *provably* duplicated proxy recordings.
-
-    A proxy recording is only a candidate when its filename LEADS with a
-    result id (``142-...jsonl``), a ``db-<id>.jsonl`` trace exists in the same
-    day directory, and that trace's own header confirms the id. Hex UUID proxy
-    names (the normal case) cannot be matched, so they are deliberately left
-    alone with an explanatory reason.
-    """
-    recordings = ROOT / "looplab" / "data" / "recordings"
-    result = {"dry_run": not confirm, "candidates": [], "removed": [],
-              "freed_bytes": 0, "reason": ""}
-    if not recordings.is_dir():
-        result["reason"] = f"Loop Lab recordings directory not found: {recordings}"
-        return result
-
-    try:
-        db_traces_by_day: dict[str, dict[str, Path]] = {}
-        proxies: list[Path] = []
-        for path in recordings.rglob("*.jsonl"):
-            try:
-                if not path.is_file():
-                    continue
-            except OSError:
-                continue
-            match = DB_TRACE_RE.match(path.name)
-            if match:
-                db_traces_by_day.setdefault(path.parent.name, {})[match.group(1)] = path
-            else:
-                proxies.append(path)
-
-        candidates: list[dict] = []
-        skipped_incomplete = 0
-        for path in proxies:
-            name_lower = path.name.lower()
-            if keep_incomplete and "incomplete" in name_lower:
-                skipped_incomplete += 1
-                continue
-            match = PROXY_RESULT_PREFIX_RE.match(path.stem)
-            if not match:
-                continue
-            token = match.group(1)
-            db_trace = db_traces_by_day.get(path.parent.name, {}).get(token)
-            if db_trace is None or _db_trace_result_id(db_trace) != token:
-                continue
-            try:
-                size = path.stat().st_size
-            except OSError:
-                continue
-            candidates.append({
-                "name": path.name,
-                "path": str(path),
-                "day": path.parent.name,
-                "result_id": token,
-                "db_trace": db_trace.name,
-                "size_bytes": size,
-            })
-        candidates.sort(key=lambda c: c["path"])
-    except OSError as exc:
-        result["reason"] = f"Could not scan Loop Lab recordings: {exc}"
-        return result
-
-    if not candidates:
-        reason = ("No proxy filename leads with a result id whose db-<id> trace "
-                  "header matches in the same day directory — nothing deleted.")
-        if skipped_incomplete:
-            reason += f" {skipped_incomplete} incomplete capture(s) skipped."
-        result["reason"] = reason
-        return result
-
-    result["candidates"] = candidates
-    prospective = sum(c["size_bytes"] for c in candidates)
-    if not confirm:
-        result["freed_bytes"] = prospective
-        result["reason"] = (f"{len(candidates)} safe duplicate proxy recording(s) identified; "
-                            "pass confirm=True to delete.")
-        return result
-
-    root_resolved = recordings.resolve()
-    for candidate in candidates:
-        path = Path(candidate["path"])
-        # Re-validate at deletion time -- only .jsonl files directly under a
-        # day directory of recordings/ can be removed here.
-        if (path.parent.parent.resolve() != root_resolved or path.suffix.lower() != ".jsonl"
-                or DB_TRACE_RE.match(path.name)
-                or (keep_incomplete and "incomplete" in path.name.lower())):
-            continue
-        # The preview may be stale: re-check identity (filename prefix + db
-        # trace header) and that the file is unchanged (size), not just its
-        # location, before deleting anything.
-        match = PROXY_RESULT_PREFIX_RE.match(path.stem)
-        if not match or match.group(1) != candidate["result_id"]:
-            continue
-        db_trace = path.parent / candidate["db_trace"]
-        if not db_trace.is_file() or _db_trace_result_id(db_trace) != candidate["result_id"]:
-            continue
-        try:
-            if path.stat().st_size != candidate["size_bytes"]:
-                continue
-            path.unlink()
-        except OSError as exc:
-            logger.debug("looplab_cleanup: failed to remove %s: %s", path.name, exc)
-            continue
-        result["removed"].append(candidate["name"])
-        result["freed_bytes"] += candidate["size_bytes"]
-
-    result["reason"] = f"Deleted {len(result['removed'])} duplicate proxy recording(s)."
-    return result
-
-
-# ---------------------------------------------------------------------------
 # Dispatcher
 # ---------------------------------------------------------------------------
 
@@ -730,7 +523,6 @@ _DISPATCH: dict[str, tuple] = {
     "prune_exports": (prune_exports, frozenset({"keep", "confirm"})),
     "prune_backups": (prune_backups, frozenset({"keep", "confirm"})),
     "hf_prune": (hf_cache_prune, frozenset({"dry_run", "confirm"})),
-    "looplab_cleanup": (looplab_cleanup, frozenset({"dry_run", "confirm", "keep_incomplete"})),
 }
 
 

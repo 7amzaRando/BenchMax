@@ -223,7 +223,6 @@ def restore_interrupted_model_queues() -> bool:
             db.commit()
             queue_id = row.queue_id
             start_mi = int(row.current_model_index or 0)
-            start_bi = int(row.current_benchmark_index or 0)
     except Exception:
         logger.warning("Model queue restore failed (non-fatal)", exc_info=True)
         return False
