@@ -8,7 +8,6 @@ psutil>=5.9.0,<8
 gputil>=1.4.0,<2
 sqlalchemy>=2.0.0,<3
 pandas>=2.0.0,<4
-orjson>=3.0.0,<4
 absl-py>=2.0.0,<3
 langdetect>=1.0.9,<2
 immutabledict>=4.0.0,<5

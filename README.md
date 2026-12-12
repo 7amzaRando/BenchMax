@@ -41,7 +41,7 @@ BenchMax has been quiet since v2.0.3. **Project Phoenix** is the comeback releas
 - **Everything stays local.** Runs, answers, diffs, token counts, and hardware telemetry live in SQLite. No cloud account, no API key for the app itself.
 - **Latency is measured; token counts are estimated.** Time-to-first-token and elapsed time come from the live stream, and per-run hardware charts are captured for every sample. When a provider reports only a total token count (or none), the thinking/answer split and tokens/sec fall back to a ratio-based or ~4-chars-per-token estimate — accurate enough for comparisons, not billing-grade.
 - **Built for comparing models.** Batch queues, multi-model load/unload queues, pause/resume from the exact sample, retries, head-to-head charts, and exports.
-- **Agent-ready.** A 52-command CLI, a 20-tool MCP server, a REST API, and run-completion webhooks.
+- **Agent-ready.** A 63-command CLI, a 31-tool MCP server, a REST API, and run-event webhooks.
 - **Extensible.** Drop a JSON benchmark into Settings and run it with the same scorers — no Python and no rebuild.
 - **Free and open source** (AGPL v3) by [**Rando**](https://github.com/7amzaRando).
 
@@ -118,17 +118,17 @@ Full list with sample counts, scoring methods, and license notes: **[docs/BENCHM
 | **Hardware** | Real-time CPU / RAM / GPU / VRAM gauges, pausable |
 | **History & Results** | Run list + detail pane, answer diffs, per-run telemetry, charts, exports, retries |
 | **Leaderboard** | Local rankings plus optional online sync |
-| **Settings** | Run defaults, resilience, themes, polling intervals, LAN access, MCP, custom benchmarks, data import/export |
+| **Settings** | Run defaults, resilience, themes, polling intervals, LAN access, MCP, webhooks, custom benchmarks, storage locations, data maintenance, data import/export |
 
 ### Automation
 
-- **CLI** — 52 commands covering the whole API, with `--json` and `--wait` for scripts.
+- **CLI** — 63 commands covering the whole API, with `--json` and `--wait` for scripts.
   ```powershell
   py cli.py run --model qwen3.5-0.8b --benchmark HumanEval --quick-test --wait
   ```
-- **MCP** — 20 tools for Claude, OpenCode, Cursor, and VS Code; register with `py cli.py install-mcp`.
-- **REST API** — 75 handlers across 67 paths (77 including health and shutdown), mirrored under `/api/v1/*`, with Swagger UI at `/docs`.
-- **Webhooks** — one background POST whenever a run completes, fails, or is halted.
+- **MCP** — 31 tools for Claude, OpenCode, Cursor, and VS Code; register with `py cli.py install-mcp`.
+- **REST API** — 92 handlers across 78 paths (90 in `backend/api.py` plus health and shutdown), mirrored under `/api/v1/*`, with Swagger UI at `/docs`.
+- **Webhooks** — subscribe to run events (completion, progress, start/pause/resume/halt/cancel/queue) and get a background POST when they fire.
 
 Details: **[docs/API.md](docs/API.md)** and **[docs/AGENT_GUIDE.md](docs/AGENT_GUIDE.md)**.
 
@@ -155,12 +155,12 @@ A deeper map — module boundaries, run lifecycle, invariants, and sharp edges �
 ## Development
 
 ```powershell
-# Backend (1,256 tests across 74 files)
+# Backend (1,555 tests across 89 files)
 .venv\Scripts\python -m pytest -q
 .venv\Scripts\python -m pytest -q -m docker      # Docker-graded tests skip without benchmax-sandbox
 .venv\Scripts\ruff check .
 
-# Frontend (213 tests across 32 files)
+# Frontend (240 tests across 35 files)
 cd frontend
 npm test
 npx tsc --noEmit

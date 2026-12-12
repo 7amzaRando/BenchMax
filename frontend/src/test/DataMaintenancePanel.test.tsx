@@ -21,7 +21,6 @@ const overview: MaintenanceOverview = {
   backups: { items: [{ name: 'benchmax.db.bak-2026-11-29' }], total_bytes: 1024, error: null },
   exports: { count: 7, total_bytes: 2048, newest: '2026-11-29T00:00:00Z', error: null },
   logs: { count: 2, total_bytes: 4096, error: null },
-  looplab: { total_bytes: 8192, file_count: 12, db_traces: 3, proxy_recordings: 4, human_labels: 5, error: null },
   hf_cache: { exists: true, size_bytes: 16384, incomplete_count: 1, incomplete_bytes: 768, error: null },
 }
 
@@ -92,11 +91,14 @@ describe('DataMaintenancePanel', () => {
     await waitFor(() => expect(api.runMaintenance).toHaveBeenCalledWith('hf_prune', { dry_run: true }))
     fireEvent.click(screen.getByRole('button', { name: 'Confirm HF cache prune' }))
     await waitFor(() => expect(api.runMaintenance).toHaveBeenCalledWith('hf_prune', { dry_run: false, confirm: true }))
+  })
 
-    fireEvent.click(screen.getByRole('button', { name: 'Preview Loop Lab cleanup' }))
-    await waitFor(() => expect(api.runMaintenance).toHaveBeenCalledWith('looplab_cleanup', { dry_run: true }))
-    fireEvent.click(screen.getByRole('button', { name: 'Confirm Loop Lab cleanup' }))
-    await waitFor(() => expect(api.runMaintenance).toHaveBeenCalledWith('looplab_cleanup', { dry_run: false, confirm: true }))
+  it('does not unlock confirm when a preview reports a failure', async () => {
+    vi.mocked(api.runMaintenance).mockResolvedValueOnce({ status: 'unavailable', reason: 'HF CLI missing' })
+    render(<DataMaintenancePanel />)
+    fireEvent.click(screen.getByRole('button', { name: 'Preview HF cache prune' }))
+    expect(await screen.findByRole('alert')).toHaveTextContent('Unavailable — HF CLI missing')
+    expect(screen.getByRole('button', { name: 'Confirm HF cache prune' })).toBeDisabled()
   })
 
   it('shows an error toast and inline failure when an action fails', async () => {

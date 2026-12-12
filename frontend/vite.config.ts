@@ -26,6 +26,10 @@ export default defineConfig({
     environment: 'jsdom',
     setupFiles: ['./src/test/setup.ts'],
     css: true,
+    // Each jsdom environment is memory-hungry; the default worker count on a
+    // many-core machine exhausts the V8 heap. 4 keeps the suite reliable and
+    // still parallel (CI runners have fewer cores anyway).
+    maxWorkers: 4,
     // Coverage stays opt-in: thresholds are only evaluated by
     // `npm run test:coverage` (plain `npm test` ignores coverage entirely).
     // They are scoped by glob to the pure lib modules; chart and other

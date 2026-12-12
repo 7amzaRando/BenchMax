@@ -21,7 +21,7 @@ async def test_maintenance_overview_shape(client, monkeypatch):
     from backend.ops import maintenance
     monkeypatch.setattr(maintenance, "storage_overview", lambda: {
         "generated_at": "2026-01-01T00:00:00", "database": {"size_bytes": 1},
-        "backups": {}, "exports": {}, "logs": {}, "looplab": {}, "hf_cache": {},
+        "backups": {}, "exports": {}, "logs": {}, "hf_cache": {},
     })
     r = await client.get("/api/maintenance/overview")
     assert r.status_code == 200
@@ -34,7 +34,7 @@ async def test_maintenance_action_dispatch_and_bad_action(client, monkeypatch):
     seen = {}
 
     def fake(action, **kwargs):
-        if action not in {"vacuum", "prune_exports", "prune_backups", "hf_prune", "looplab_cleanup"}:
+        if action not in {"vacuum", "prune_exports", "prune_backups", "hf_prune"}:
             raise ValueError(f"Unknown maintenance action: {action}")
         seen.update(action=action, **kwargs)
         return {"status": "ok", "dry_run": True}

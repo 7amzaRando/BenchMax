@@ -1,5 +1,7 @@
 # Project Phoenix
 
+> **Historical:** this plan was executed as v3.0.0 (released 2026-12-13). The counts below are the 2026-11-19 snapshot; see `PROJECT_MAP.md` for current numbers.
+
 **Reviving BenchMax: landing two months of uncommitted work as one release.**
 
 | | |

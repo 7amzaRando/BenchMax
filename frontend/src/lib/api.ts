@@ -1152,7 +1152,6 @@ export interface MaintenanceOverview {
   backups: Record<string, unknown>
   exports: Record<string, unknown>
   logs: Record<string, unknown>
-  looplab: Record<string, unknown>
   hf_cache: Record<string, unknown>
 }
 
@@ -1174,8 +1173,8 @@ export function getMaintenanceOverview() {
 }
 
 export function runMaintenance(
-  action: 'vacuum' | 'prune_exports' | 'prune_backups' | 'hf_prune' | 'looplab_cleanup',
-  opts?: { keep?: number; confirm?: boolean; dry_run?: boolean; keep_incomplete?: boolean },
+  action: 'vacuum' | 'prune_exports' | 'prune_backups' | 'hf_prune',
+  opts?: { keep?: number; confirm?: boolean; dry_run?: boolean },
 ) {
   return fetchJson<MaintenanceResult>(`/maintenance/${action}`, {
     method: 'POST',

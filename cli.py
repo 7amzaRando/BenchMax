@@ -599,7 +599,7 @@ def cmd_maintenance_overview(args):
 def cmd_maintenance(args):
     body = {
         "keep": args.keep, "confirm": bool(args.confirm),
-        "dry_run": not bool(args.confirm), "keep_incomplete": True,
+        "dry_run": not bool(args.confirm),
     }
     with _client(args.server) as c:
         _out(_post(c, f"/api/maintenance/{args.action}", body))
@@ -1258,7 +1258,7 @@ examples:
     sub.add_parser("maintenance-overview", parents=[common], help="Show local storage footprint")
     mn = sub.add_parser("maintenance", parents=[common], help="Preview or run a maintenance action")
     mn.add_argument("--action", required=True,
-                    help="vacuum|prune_exports|prune_backups|hf_prune|looplab_cleanup")
+                    help="vacuum|prune_exports|prune_backups|hf_prune")
     mn.add_argument("--keep", type=int, default=50)
     mn.add_argument("--confirm", action="store_true", help="Actually perform the action")
 

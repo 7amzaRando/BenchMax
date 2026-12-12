@@ -4,7 +4,6 @@ import hashlib
 import json
 import re
 import threading
-import orjson as _orjson
 import logging
 from difflib import SequenceMatcher
 from typing import List, Dict, Any, Optional, Tuple, TypedDict
@@ -991,7 +990,7 @@ class LMStudioClient:
                                 await response.aclose()
                                 break
                             try:
-                                chunk_json = _orjson.loads(data_str)
+                                chunk_json = json.loads(data_str)
                             except Exception as parse_err:
                                 logger.debug(f"Chunk parsing warning: {parse_err}")
                                 continue

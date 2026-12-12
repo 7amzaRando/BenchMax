@@ -268,8 +268,8 @@ def sample_meta(run_id: int, sample_id: int) -> dict:
 
 @mcp.tool()
 def maintenance_overview() -> dict:
-    """Read-only local storage footprint: DB, backups, exports, HF cache,
-    Loop Lab traces. Safe to call at any time."""
+    """Read-only local storage footprint: DB, backups, exports, logs and
+    HuggingFace cache. Safe to call at any time."""
     return _api("GET", "/api/maintenance/overview")
 
 
@@ -277,8 +277,8 @@ def maintenance_overview() -> dict:
 def run_maintenance(action: str, dry_run: bool = True, confirm: bool = False,
                     keep: int = 50) -> dict:
     """Preview or run one maintenance action: vacuum, prune_exports,
-    prune_backups, hf_prune, looplab_cleanup. Destructive actions need
-    confirm=True; previews are the default."""
+    prune_backups, hf_prune. Destructive actions need confirm=True; previews
+    are the default."""
     return _api("POST", f"/api/maintenance/{action}",
                 body={"dry_run": dry_run, "confirm": confirm, "keep": keep})
 
