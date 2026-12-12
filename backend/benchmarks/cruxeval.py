@@ -182,10 +182,13 @@ class CRUXEvalBenchmark(BaseBenchmark):
             correct, err = self._score_output(answer, sample.get("output", ""))
         else:
             args = self._extract_input_args(answer)
-            from backend.sandbox.safe_executor import check_correctness_cruxeval
+            from backend.sandbox.safe_executor import (
+                SandboxUnavailableError,
+                check_correctness_cruxeval,
+            )
             try:
                 res = check_correctness_cruxeval(sample.get("code", ""), args, sample.get("output", ""))
-            except RuntimeError as e:
+            except SandboxUnavailableError as e:
                 # Daemon died after the per-run probe (or was never up for this
                 # sample): skip, don't fail — the documented Docker-absent path.
                 logger.warning("CRUXEval %s: Docker unavailable mid-run (%s) — skipping", sample.get("sample_id"), e)

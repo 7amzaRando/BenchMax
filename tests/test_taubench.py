@@ -4,6 +4,7 @@ Gold-replay tests require the vendored data files (scripts/fetch_taubench_airlin
 and are skipped when they are absent. Tool/grading unit tests run offline.
 """
 import asyncio
+import copy
 import json
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
@@ -377,3 +378,99 @@ class TestRegistration:
         assert type(bench).__name__ == "Tau3AirlineBenchmark"
         labels = [label for label, name in BENCHMARKS if name == "Tau3-Airline"]
         assert labels and "50" in labels[0]
+
+
+# -- Termination gate, engagement rule, grading hardening -------------
+
+class TestTerminationGate:
+    def _bench(self):
+        from backend.benchmarks.taubench_airline import Tau3AirlineBenchmark
+        bench = Tau3AirlineBenchmark(MagicMock(), MagicMock(), quick_test=True)
+        bench._load_shared()
+        return bench
+
+    def _finish(self, bench, termination, sample=None, tool_turns=0):
+        from backend.benchmarks.taubench_airline import _TurnTracker
+        sample = sample or _sample()
+        tid = sample["task_id"]
+        bench._live_db[tid] = copy.deepcopy(bench._base_db)
+        conversation = [{"role": "assistant", "content": "All done."}]
+        for i in range(tool_turns):
+            conversation.append({"role": "tool", "content": f"result {i}"})
+        return bench._finish_sample(
+            sample, tid, conversation, _TurnTracker(), 3, 50, termination)
+
+    @needs_data
+    def test_premature_end_with_tool_calls_is_incorrect(self):
+        bench = self._bench()
+        res = self._finish(bench, "empty_response", tool_turns=2)
+        assert res["correct"] is False
+        assert res["scoring_details"]["termination_gate"] is True
+        assert res["scoring_details"]["db_match"] is True
+
+    @needs_data
+    def test_transfer_is_a_proper_end(self):
+        bench = self._bench()
+        res = self._finish(bench, "transfer")
+        assert res["correct"] is True
+        assert "termination_gate" not in res["scoring_details"]
+
+    @needs_data
+    def test_agent_stop_without_tools_allowed_without_reference_actions(self):
+        bench = self._bench()
+        res = self._finish(bench, "agent_stop")
+        assert res["correct"] is True
+        assert "engagement_rule" not in res["scoring_details"]
+
+    @needs_data
+    def test_zero_tool_on_vacuous_task_with_reference_actions_is_incorrect(self):
+        from backend.benchmarks.taubench_airline import Tau3AirlineBenchmark
+        bench = self._bench()
+        user_id = next(iter(Tau3AirlineBenchmark._base_db["users"]))
+        sample = _sample(reference_actions=[
+            {"name": "get_user_details", "arguments": {"user_id": user_id}}])
+        res = self._finish(bench, "agent_stop", sample=sample)
+        assert res["correct"] is False
+        assert res["scoring_details"]["engagement_rule"] is True
+
+    @needs_data
+    def test_gold_replay_error_raises(self):
+        bench = self._bench()
+        with pytest.raises(RuntimeError, match="Gold replay failed"):
+            bench._gold_hash(_sample(reference_actions=[
+                {"name": "get_user_details", "arguments": {"user_id": "ghost"}}]))
+
+    @needs_data
+    def test_user_prompt_has_output_guard(self):
+        bench = self._bench()
+        prompt = bench._user_system_prompt(_sample())
+        assert "Never output JSON" in prompt
+        assert "Never invent reservation IDs" in prompt
+
+    @needs_data
+    def test_dataset_turn_cap(self):
+        from backend.benchmarks.taubench_airline import Tau3AirlineBenchmark
+        bench = Tau3AirlineBenchmark(MagicMock(), MagicMock(), quick_test=False)
+        assert {s["max_turns"] for s in bench.load_dataset()} == {50}
+
+
+class TestGradingHardening:
+    def test_communicate_ignores_tool_blocks(self):
+        from backend.benchmarks.taubench_airline import Tau3AirlineBenchmark as T
+        sample = {"communicate_info": ["1628"]}
+        tool_only = [{"role": "assistant", "content":
+                      '```tool\n{"name": "calculate", "arguments": {"expression": "1628"}}\n```'}]
+        assert T._communicate_match(sample, tool_only)["match"] is False
+        spoken = [{"role": "assistant", "content":
+                   '```tool\n{"name": "calculate", "arguments": {"expression": "1+1"}}\n```\n'
+                   "The total is 1628."}]
+        assert T._communicate_match(sample, spoken)["match"] is True
+
+    def test_int_args_coerced(self):
+        from backend.benchmarks.taubench_airline import _coerce_int_args
+        out = _coerce_int_args("update_reservation_baggages",
+                               {"total_baggages": "3", "nonfree_baggages": "1"})
+        assert out["total_baggages"] == 3
+        assert out["nonfree_baggages"] == 1
+        assert _coerce_int_args("update_reservation_baggages",
+                                {"total_baggages": "x"})["total_baggages"] == "x"

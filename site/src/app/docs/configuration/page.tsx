@@ -121,7 +121,7 @@ python mcp_server.py
         <div className="space-y-3">
           <div className="rounded-xl bg-card border border-border p-4">
             <h3 className="font-semibold text-sm mb-1">Which benchmarks need Docker?</h3>
-            <p className="text-sm text-muted-fg">HumanEval, BigCodeBench, BigCodeBench-Hard, LiveCodeBench, Aider Polyglot. Everything else (MMLU-Pro, IFEval, BFCL, GAIA, …) is host-local (LiveBench coding and CRUXEval input-generation need the sandbox only for part of the run).</p>
+            <p className="text-sm text-muted-fg">HumanEval, BigCodeBench, BigCodeBench-Hard, LiveCodeBench, Aider Polyglot. Everything else (MMLU-Pro, IFEval, BFCL, GAIA, …) is host-local (LiveBench coding and CRUXEval input-generation need the sandbox only for part of the run). BigCodeBench grades with network access to match the official harness.</p>
           </div>
           <div className="rounded-xl bg-card border border-border p-4">
             <h3 className="font-semibold text-sm mb-2">Build & check</h3>

@@ -77,6 +77,21 @@ describe('HistoryResultsTab', () => {
     await waitFor(() => expect(vi.mocked(loadRunDetails)).toHaveBeenCalledWith(1, 200))
     expect(await screen.findByText('Run #1')).toBeInTheDocument()
   })
+  it('shows the quantization captured with the run in run details', async () => {
+    const seedRuns = [
+      { 'Run ID': 1, Model: 'test-model', Benchmark: 'AIME', Status: 'COMPLETED', Progress: '5/5', Accuracy: '80%', 'Avg TPS': '10.0', 'Avg TTFT': '0.2', 'Avg Tokens': 100, 'Total Tokens': 500, Created: '2026-12-06' },
+    ] as any
+    vi.mocked(loadHistory).mockResolvedValueOnce({ runs: seedRuns })
+    vi.mocked(loadRunDetails).mockResolvedValueOnce({
+      summary: '', samples: [], failed_tasks: [], selected_failed: null,
+      token_chart: [], ttft_histogram: [], tps_histogram: [], category_chart: [],
+      run_meta: { model_quantization: 'Q6_K' },
+    } as never)
+    renderWithProvider(<HistoryResultsTab />)
+    const checkbox = await screen.findByRole('checkbox', { name: 'Select run 1' })
+    fireEvent.click(checkbox.closest('[role="listitem"]')!)
+    expect(await screen.findByTitle('Quantization captured when the run started')).toHaveTextContent('Q6_K')
+  })
   it('targets the resumed run and named batch after a History resume', async () => {
     const seedRuns = [
       { 'Run ID': 5, Model: 'test-model', Benchmark: 'AIME', Status: 'PAUSED', Progress: '2/5', Accuracy: '0%', 'Avg TPS': '—', 'Avg TTFT': '—', 'Avg Tokens': 0, 'Total Tokens': 0, Created: '2026-11-01' },

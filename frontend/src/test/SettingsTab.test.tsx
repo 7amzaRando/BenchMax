@@ -24,6 +24,18 @@ vi.mock('@/lib/api', () => ({
   deleteCustomBenchmark: vi.fn(() => Promise.resolve({ status: 'deleted' })),
   validateCustomBenchmark: vi.fn(() => Promise.resolve({ ok: true, errors: [], samples: 0 })),
   invalidateBenchmarksCache: vi.fn(),
+  getStorageLocations: vi.fn(() => Promise.resolve({
+    mode: 'source',
+    app_path: 'C:\\BenchMax',
+    config_root: 'C:\\BenchMax',
+    dataset_dirs: ['C:\\BenchMax\\data'],
+    locations: [
+      { key: 'datasets', label: 'Datasets (full / installed)', path: 'C:\\BenchMax\\data', exists: true, kind: 'dir', note: 'Downloaded full datasets belong here.', file_count: 40 },
+      { key: 'benchmarks', label: 'Built-in benchmarks', path: 'C:\\BenchMax\\backend\\benchmarks', exists: true, kind: 'dir', note: '', file_count: null },
+      { key: 'database', label: 'Results database', path: 'C:\\BenchMax\\records\\benchmax.db', exists: true, kind: 'file', note: '', file_count: null },
+    ],
+  })),
+  openStorageFolder: vi.fn(() => Promise.resolve({ status: 'ok', path: 'C:\\BenchMax\\data' })),
 }))
 
 vi.mock('@/components/ui/toast-provider', () => ({
@@ -100,6 +112,18 @@ describe('SettingsTab', () => {
       expect(api.installMcp).toHaveBeenCalledWith({ clients: ['all'], url: window.location.origin })
       expect(screen.getByText(/Connected claude/)).toBeInTheDocument()
     })
+  })
+
+  it('shows resolved storage paths on demand and can open a folder', async () => {
+    const api = await import('@/lib/api')
+    renderSettings()
+    fireEvent.click(screen.getByRole('button', { name: 'Show storage locations' }))
+    await waitFor(() => expect(api.getStorageLocations).toHaveBeenCalled())
+    expect((await screen.findAllByText('C:\\BenchMax\\data')).length).toBeGreaterThan(0)
+    expect(screen.getByText('Source checkout')).toBeInTheDocument()
+    expect(screen.getByText(/40 JSON files/)).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Open Datasets (full / installed) folder' }))
+    await waitFor(() => expect(api.openStorageFolder).toHaveBeenCalledWith('datasets'))
   })
 
   it('keeps Tab focus inside the custom-benchmark dialog', async () => {

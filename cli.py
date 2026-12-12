@@ -259,6 +259,16 @@ def _delete(c, path):
     return r.json()
 
 
+def _patch(c, path, body=None):
+    if _verbose_mode:
+        print(_dim(f"PATCH {path} {json.dumps(_redacted(body or {}), default=str)[:200]}"), file=sys.stderr)
+    r = c.patch(path, json=body or {})
+    if _verbose_mode:
+        print(_dim(f"  -> {r.status_code} ({len(r.content)} bytes)"), file=sys.stderr)
+    r.raise_for_status()
+    return r.json()
+
+
 # ── output ───────────────────────────────────────────────────────────────────
 
 def _out(data):
@@ -524,9 +534,10 @@ def cmd_provider_health(args):
 
 
 def cmd_webhook_add(args):
+    events = [e.strip() for e in (getattr(args, "events", "") or "").split(",") if e.strip()]
     with _client(args.server) as c:
-        d = _post(c, "/api/webhooks", {"url": args.url})
-        print(f"Webhook {d.get('id', '?')} registered for run completions.")
+        d = _post(c, "/api/webhooks", {"url": args.url, "events": events or None})
+        print(f"Webhook {d.get('id', '?')} registered for {', '.join(events) or 'run completions'}.")
 
 
 def cmd_webhooks(args):
@@ -543,6 +554,101 @@ def cmd_webhooks(args):
 def cmd_webhook_delete(args):
     with _client(args.server) as c:
         _out(_delete(c, f"/api/webhooks/{args.id}"))
+
+
+def cmd_webhook_events(args):
+    with _client(args.server) as c:
+        _out(_get(c, "/api/webhooks/events"))
+
+
+def cmd_webhook_events_set(args):
+    events = [e.strip() for e in args.events.split(",") if e.strip()]
+    with _client(args.server) as c:
+        _out(_patch(c, f"/api/webhooks/{args.id}", {"events": events}))
+
+
+# ── rescore / sample inspector ──────────────────────────────────────────────
+
+def cmd_rescore_preview(args):
+    with _client(args.server) as c:
+        _out(_get(c, f"/api/run/{args.run_id}/rescore-preview"))
+
+
+def cmd_rescore(args):
+    body = {"dry_run": bool(args.dry_run)}
+    if getattr(args, "max_samples", None):
+        body["max_samples"] = args.max_samples
+    if getattr(args, "include_skipped", False):
+        body["include_skipped"] = True
+    with _client(args.server) as c:
+        _out(_post(c, f"/api/run/{args.run_id}/rescore", body))
+
+
+def cmd_sample_meta(args):
+    with _client(args.server) as c:
+        _out(_get(c, f"/api/runs/{args.run_id}/samples/{args.sample_id}/meta"))
+
+
+# ── data maintenance ────────────────────────────────────────────────────────
+
+def cmd_maintenance_overview(args):
+    with _client(args.server) as c:
+        _out(_get(c, "/api/maintenance/overview"))
+
+
+def cmd_maintenance(args):
+    body = {
+        "keep": args.keep, "confirm": bool(args.confirm),
+        "dry_run": not bool(args.confirm), "keep_incomplete": True,
+    }
+    with _client(args.server) as c:
+        _out(_post(c, f"/api/maintenance/{args.action}", body))
+
+
+# ── scheduled runs ──────────────────────────────────────────────────────────
+
+def cmd_schedules(args):
+    with _client(args.server) as c:
+        _out(_get(c, "/api/schedules"))
+
+
+def cmd_schedule_add(args):
+    body = {
+        "name": args.name or None, "model": args.model,
+        "benchmark": args.benchmark, "cron": args.cron,
+        "tz": args.tz, "enabled": True, "params": {},
+    }
+    with _client(args.server) as c:
+        _out(_post(c, "/api/schedules", body))
+
+
+def cmd_schedule_get(args):
+    with _client(args.server) as c:
+        _out(_get(c, f"/api/schedules/{args.id}"))
+
+
+def cmd_schedule_update(args):
+    body = {}
+    if args.cron is not None:
+        body["cron"] = args.cron
+    if args.tz is not None:
+        body["tz"] = args.tz
+    if args.enabled is not None:
+        body["enabled"] = args.enabled.lower() in ("1", "true", "yes", "on")
+    if args.name is not None:
+        body["name"] = args.name
+    with _client(args.server) as c:
+        _out(_patch(c, f"/api/schedules/{args.id}", body))
+
+
+def cmd_schedule_delete(args):
+    with _client(args.server) as c:
+        _out(_delete(c, f"/api/schedules/{args.id}"))
+
+
+def cmd_schedule_run(args):
+    with _client(args.server) as c:
+        _out(_post(c, f"/api/schedules/{args.id}/run-now"))
 
 
 def cmd_benchmarks(args):
@@ -647,6 +753,12 @@ def cmd_model_queue_halt(args):
 def cmd_model_queue_skip(args):
     with _client(args.server) as c:
         _out(_post(c, "/api/model-queue/skip"))
+
+
+def cmd_model_queue_resume(args):
+    with _client(args.server) as c:
+        body = {"api_key": getattr(args, "api_key", "") or ""}
+        _out(_post(c, "/api/model-queue/resume", body))
 
 
 def cmd_status(args):
@@ -916,6 +1028,8 @@ def cmd_retry_failed(args):
             types += [t.strip() for t in args.failure_types.split(",") if t.strip()]
         if types:
             body["failure_types"] = types
+        if getattr(args, "max_completion_tokens", None):
+            body["max_completion_tokens"] = args.max_completion_tokens
         d = _post(c, f"/api/run/{args.run_id}/retry-failed", body)
         print(f"Run #{d.get('run_id', '?')} started - retrying {d.get('retried', '?')} failed samples in place.")
         if args.wait and d.get("run_id"):
@@ -1016,7 +1130,7 @@ def build_parser():
         description="BenchMax CLI — LLM benchmarking from the command line",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
-commands (52):
+commands (65):
   health                        Check server status
    connect --url URL             Connect to LM Studio / OpenAI-compatible API
    models                        List loaded models
@@ -1024,8 +1138,18 @@ commands (52):
    provider-set --url URL        Set the default provider endpoint
    provider-health               Check the LLM backend is serving
    webhook-add --url URL         Notify this URL when runs finish
-   webhooks                      List run-completion webhooks
-   webhook-delete --id ID        Delete a run-completion webhook
+   webhooks                      List webhooks
+   webhook-events                List subscribable webhook events
+   webhook-events-set --id ID --events run.completed,run.progress
+   webhook-delete --id ID        Delete a webhook
+   rescore-preview --run-id N    Check whether a finished run can be re-graded
+   rescore --run-id N [--dry-run]  Re-grade stored responses with current scorers
+   sample-meta --run-id N --sample-id N  Show full stored sample metadata
+   maintenance-overview          Show local storage footprint
+   maintenance --action A [--confirm]  Preview/run a maintenance action
+   schedules                     List scheduled runs
+   schedule-add --model M --benchmark B --cron '*/15 * * * *'
+   schedule-get/-update/-delete/-run --id N  Manage a schedule
   benchmarks                    List all benchmarks
   datasets                      Show dataset install status
   install-dataset / install-all Install (all) datasets
@@ -1106,11 +1230,58 @@ examples:
     ph = sub.add_parser("provider-health", parents=[common], help="Check the LLM backend is serving")
     ph.add_argument("--api-url", default="", help="Override API URL (default: saved provider)")
 
-    wa = sub.add_parser("webhook-add", parents=[common], help="Register a run-completion webhook")
+    wa = sub.add_parser("webhook-add", parents=[common], help="Register a webhook")
     wa.add_argument("--url", required=True, help="https:// URL receiving the JSON POST")
-    sub.add_parser("webhooks", parents=[common], help="List run-completion webhooks")
-    wd = sub.add_parser("webhook-delete", parents=[common], help="Delete a run-completion webhook")
+    wa.add_argument("--events", default="", help="Comma-separated events (default: run.completed)")
+    sub.add_parser("webhooks", parents=[common], help="List webhooks")
+    sub.add_parser("webhook-events", parents=[common], help="List subscribable webhook events")
+    wes = sub.add_parser("webhook-events-set", parents=[common], help="Set a webhook's events")
+    wes.add_argument("--id", required=True)
+    wes.add_argument("--events", required=True, help="Comma-separated event ids")
+    wd = sub.add_parser("webhook-delete", parents=[common], help="Delete a webhook")
     wd.add_argument("--id", required=True)
+
+    # rescore + sample inspector
+    rp = sub.add_parser("rescore-preview", parents=[common], help="Check if a run can be re-graded")
+    rp.add_argument("--run-id", type=int, required=True)
+    rs = sub.add_parser("rescore", parents=[common], help="Re-grade a finished run with current scorers")
+    rs.add_argument("--run-id", type=int, required=True)
+    rs.add_argument("--dry-run", action="store_true", help="Report the diff without writing")
+    rs.add_argument("--max-samples", type=int, default=None)
+    rs.add_argument("--include-skipped", action="store_true",
+                    help="Also re-grade Docker-unavailable skips (stored answers never graded)")
+    sm = sub.add_parser("sample-meta", parents=[common], help="Show full stored metadata for one sample")
+    sm.add_argument("--run-id", type=int, required=True)
+    sm.add_argument("--sample-id", type=int, required=True)
+
+    # data maintenance
+    sub.add_parser("maintenance-overview", parents=[common], help="Show local storage footprint")
+    mn = sub.add_parser("maintenance", parents=[common], help="Preview or run a maintenance action")
+    mn.add_argument("--action", required=True,
+                    help="vacuum|prune_exports|prune_backups|hf_prune|looplab_cleanup")
+    mn.add_argument("--keep", type=int, default=50)
+    mn.add_argument("--confirm", action="store_true", help="Actually perform the action")
+
+    # scheduled runs
+    sub.add_parser("schedules", parents=[common], help="List scheduled runs")
+    sa = sub.add_parser("schedule-add", parents=[common], help="Schedule a recurring benchmark run")
+    sa.add_argument("--model", required=True)
+    sa.add_argument("--benchmark", required=True)
+    sa.add_argument("--cron", required=True, help="5-field cron, e.g. '*/15 * * * *'")
+    sa.add_argument("--tz", default="UTC")
+    sa.add_argument("--name", default="")
+    sg = sub.add_parser("schedule-get", parents=[common], help="Show one schedule")
+    sg.add_argument("--id", type=int, required=True)
+    su = sub.add_parser("schedule-update", parents=[common], help="Update a schedule")
+    su.add_argument("--id", type=int, required=True)
+    su.add_argument("--cron")
+    su.add_argument("--tz")
+    su.add_argument("--name")
+    su.add_argument("--enabled", help="true|false")
+    sx = sub.add_parser("schedule-delete", parents=[common], help="Delete a schedule")
+    sx.add_argument("--id", type=int, required=True)
+    sn = sub.add_parser("schedule-run", parents=[common], help="Trigger a schedule now")
+    sn.add_argument("--id", type=int, required=True)
 
     sub.add_parser("benchmarks", parents=[common], help="List all benchmarks")
     sub.add_parser("datasets", parents=[common], help="Show dataset install status")
@@ -1181,6 +1352,8 @@ examples:
     sub.add_parser("model-queue-active", parents=[common], help="Check model queue status")
     sub.add_parser("model-queue-halt", parents=[common], help="Halt model queue")
     sub.add_parser("model-queue-skip", parents=[common], help="Skip current model in queue")
+    mqr = sub.add_parser("model-queue-resume", parents=[common], help="Resume an interrupted model queue")
+    mqr.add_argument("--api-key", default="", help="Provider API key (never persisted)")
 
     pa = sub.add_parser("pause", parents=[common], help="Pause a run")
     pa.add_argument("--run-id", type=int, required=True)
@@ -1217,6 +1390,8 @@ examples:
                          "no_answer, extraction, execution, wrong_answer, other")
     rf.add_argument("--failure-types", default="", metavar="TYPE,TYPE",
                     help="Comma-separated failure classes to retry (same values as --failure-type)")
+    rf.add_argument("--max-completion-tokens", type=int, default=None,
+                    help="One-shot generation budget for this retry pass (e.g. more room for no-answer samples)")
     rf.add_argument("--wait", action="store_true", help="Block until the retry run finishes")
 
     res = sub.add_parser("results", parents=[common], help="Show run results")
@@ -1282,11 +1457,19 @@ COMMANDS = {
     "provider-health": cmd_provider_health,
     "webhook-add": cmd_webhook_add, "webhooks": cmd_webhooks,
     "webhook-delete": cmd_webhook_delete,
+    "webhook-events": cmd_webhook_events, "webhook-events-set": cmd_webhook_events_set,
+    "rescore-preview": cmd_rescore_preview, "rescore": cmd_rescore,
+    "sample-meta": cmd_sample_meta,
+    "maintenance-overview": cmd_maintenance_overview, "maintenance": cmd_maintenance,
+    "schedules": cmd_schedules, "schedule-add": cmd_schedule_add,
+    "schedule-get": cmd_schedule_get, "schedule-update": cmd_schedule_update,
+    "schedule-delete": cmd_schedule_delete, "schedule-run": cmd_schedule_run,
     "datasets": cmd_datasets, "install-dataset": cmd_install_dataset,
     "install-all": cmd_install_all, "hf-token": cmd_hf_token,
     "run": cmd_run, "batch": cmd_batch, "model-queue": cmd_model_queue,
     "model-queue-active": cmd_model_queue_active,
     "model-queue-halt": cmd_model_queue_halt, "model-queue-skip": cmd_model_queue_skip,
+    "model-queue-resume": cmd_model_queue_resume,
     "status": cmd_status, "poll": cmd_poll, "results": cmd_results,
     "history": cmd_history, "diff": cmd_diff, "comparison": cmd_comparison,
     "export": cmd_export, "export-batch": cmd_export_batch,

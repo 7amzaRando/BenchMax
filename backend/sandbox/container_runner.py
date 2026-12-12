@@ -316,56 +316,32 @@ def _execute_bigcodebench(config):
     os.chdir(tmpdir)
     details = []
 
-    original_open = builtins.open
-    builtins.open = _sandboxed_open(tmpdir, original_open)
-
-    _DENY_BUILTINS = frozenset({
-        "exec", "eval", "compile",
-        "breakpoint", "exit", "quit", "globals", "locals",
-    })
-    safe_builtins = {k: v for k, v in vars(builtins).items() if k not in _DENY_BUILTINS}
-    safe_builtins["__import__"] = _safe_bigcodebench_import
-    # File tasks (open/read/write) are legitimate — expose the tmpdir-restricted
-    # wrapper instead of removing open entirely (writes outside tmpdir blocked).
-    safe_builtins["open"] = _sandboxed_open(tmpdir, original_open)
-
-    _DENY_OS = frozenset({
-        "system", "popen", "execle", "execl", "execlp", "execv", "execve",
-        "execvp", "execvpe", "spawnl", "spawnle", "spawnlp", "spawnlpe",
-        "spawnv", "spawnve", "spawnvp", "spawnvpe", "fork", "forkpty",
-        "kill", "abort", "_exit", "killpg",
-    })
-    import os as _os_module
-    safe_os = types.ModuleType("os")
-    for attr in dir(_os_module):
-        if attr.startswith("_"):
-            continue
-        if attr in _DENY_OS:
-            continue
-        setattr(safe_os, attr, getattr(_os_module, attr))
-    safe_os.path = _os_module.path
-
+    # Official BigCodeBench parity: untrusted_check executes with the real
+    # builtins and unrestricted imports, passing sys/os/environ to the module.
+    # The container remains the isolation boundary, exactly as upstream relies
+    # on its own sandbox.
     module_name = "__test__"
     new_module = types.ModuleType(module_name)
     new_module.__dict__.update({
-        "__builtins__": safe_builtins,
+        "__builtins__": builtins,
         "__file__": f"{module_name}.py",
         "__package__": None,
         "__doc__": None,
         "sys": sys,
-        "os": safe_os,
+        "os": os,
+        "environ": os.environ,
     })
 
     try:
         full_code = code + "\n" + test_code
         with _swallow_io():
+            exec(compile(full_code, f"{module_name}.py", "exec"), new_module.__dict__)
+            sys.modules[module_name] = new_module
+            TestCases = getattr(new_module, "TestCases")
+            loader = unittest.TestLoader()
+            suite = loader.loadTestsFromTestCase(TestCases)
+            test_result = unittest.TestResult()
             with _time_limit(timeout):
-                exec(compile(full_code, f"{module_name}.py", "exec"), new_module.__dict__)
-                sys.modules[module_name] = new_module
-                TestCases = getattr(new_module, "TestCases")
-                loader = unittest.TestLoader()
-                suite = loader.loadTestsFromTestCase(TestCases)
-                test_result = unittest.TestResult()
                 suite.run(test_result)
 
         issues = test_result.failures + test_result.errors
@@ -384,8 +360,6 @@ def _execute_bigcodebench(config):
     except BaseException as e:
         details.append(str(e)[:2000])
         return [{"result": "failed", "details": details}]
-    finally:
-        builtins.open = original_open
 
 
 # ── LiveCodeBench executor ────────────────────────────────────────
@@ -496,6 +470,9 @@ def _execute_livecodebench(config):
             if method is None:
                 return ["failed: function not found"]
 
+            if not all_inputs or not all_outputs:
+                return ["failed: no test cases"]
+
             for args, expected in zip(all_inputs, all_outputs):
                 with _time_limit(timeout):
                     prediction = method(*args)
@@ -521,6 +498,9 @@ def _execute_livecodebench(config):
                 method = exec_globals.get("wrapped_function")
             if method is None:
                 return ["failed: could not wrap code"]
+
+            if not inputs or not outputs:
+                return ["failed: no test cases"]
 
             for inp_str, expected in zip(inputs, outputs):
                 mock_stdin = _LCBStdIO(inp_str)
@@ -688,10 +668,15 @@ def _subprocess_run(cmd, cwd, timeout=120, env=None):
 def _run_python_test(sample, tmpdir):
     test_name = sample.get("test_path", "")
     module = test_name.replace(os.sep, '.').replace(".py", "")
-    return _subprocess_run(
+    r = _subprocess_run(
         [sys.executable, "-m", "unittest", module],
         cwd=tmpdir, timeout=120,
     )
+    if r["success"] and re.search(
+            r"\bRan 0 tests\b", (r.get("stderr") or "") + (r.get("stdout") or "")):
+        r["success"] = False
+        r["error"] = "No tests collected (Ran 0 tests)"
+    return r
 
 
 _js_global_root = None
@@ -788,7 +773,7 @@ def _run_java_test(sample, tmpdir):
 def _run_go_test(sample, tmpdir):
     go_tmp = os.path.join(tmpdir, ".gotmp")
     os.makedirs(go_tmp, exist_ok=True)
-    return _subprocess_run(
+    r = _subprocess_run(
         ["go", "test", "./..."],
         cwd=tmpdir, timeout=120,
         env={
@@ -798,6 +783,11 @@ def _run_go_test(sample, tmpdir):
             "TMPDIR": go_tmp,
         },
     )
+    out = (r.get("stdout") or "") + (r.get("stderr") or "")
+    if r["success"] and ("[no test files]" in out or "no tests to run" in out):
+        r["success"] = False
+        r["error"] = "No Go tests collected"
+    return r
 
 
 def _run_rust_test(sample, tmpdir):
@@ -819,11 +809,19 @@ def _run_rust_test(sample, tmpdir):
     if cargo_path:
         env["PATH"] = cargo_path + os.pathsep + os.environ.get("PATH", "")
         env["RUSTUP_HOME"] = os.path.join(os.path.dirname(cargo_path), "..", "rustup") if "rustup" in cargo_path else "/opt/rustup"
-    return _subprocess_run(
+    r = _subprocess_run(
         ["cargo", "test", "--", "--test-threads=1"],
         cwd=tmpdir, timeout=120,
         env=env,
     )
+    if r["success"]:
+        counts = [int(n) for n in re.findall(
+            r"running (\d+) tests?",
+            (r.get("stdout") or "") + (r.get("stderr") or ""))]
+        if counts and sum(counts) == 0:
+            r["success"] = False
+            r["error"] = "No Rust tests collected"
+    return r
 
 
 def _run_cpp_test(sample, tmpdir):
@@ -851,7 +849,14 @@ def _run_cpp_test(sample, tmpdir):
                 "error": f"g++ compile failed: {r['error']}"}
 
     # Run
-    return _subprocess_run([exe_path], cwd=tmpdir, timeout=30)
+    r = _subprocess_run([exe_path], cwd=tmpdir, timeout=30)
+    if r["success"]:
+        out = (r.get("stdout") or "") + (r.get("stderr") or "")
+        m = re.search(r"assertions:\s*(\d+)", out)
+        if "No tests ran" in out or (m and int(m.group(1)) == 0):
+            r["success"] = False
+            r["error"] = "No C++ assertions ran"
+    return r
 
 
 def _execute_cruxeval(config):

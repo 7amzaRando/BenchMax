@@ -39,6 +39,15 @@ def _rv(row, key, default=None):
     return getattr(row, key, default)
 
 
+def _accuracy_pct(correct: int, total: int) -> float:
+    """Accuracy percentage at 2-decimal precision.
+
+    1 decimal silently turned 67.69 into 67.7; a benchmark score must keep the
+    precision its correct/total ratio actually produced.
+    """
+    return round(correct / total * 100, 2) if total else 0.0
+
+
 def _parse_json_safe(value):
     """Parse a JSON string into a dict; tolerate None/legacy garbage."""
     if not value:
@@ -399,7 +408,7 @@ def _compute_batch_stats_sql(db, run_ids: list[int]) -> dict[int, dict]:
             "avg_prompt_tps": round(float(row.avg_prompt_tps), 1) if row.avg_prompt_tps else 0.0,
             "avg_tokens": round(int(row.total_tk or 0) / total, 1) if total else 0,
             "median_tokens": round(float(median_tk.get(row.run_id, 0.0)), 1),
-            "accuracy": round(correct / total * 100, 1) if total else 0.0,
+            "accuracy": _accuracy_pct(correct, total),
             "correct": correct, "total": total, "skipped": skipped_n,
         }
     # Fill in missing run_ids (no results yet) with empty stats
@@ -549,7 +558,7 @@ def _compute_result_stats(results):
         "avg_prompt_tps": round(sum(prompt_tps_vals) / len(prompt_tps_vals), 1) if prompt_tps_vals else 0.0,
         "avg_tokens": round(total_tk / total, 1) if total else 0,
         "median_tokens": round(statistics.median(token_vals), 1) if token_vals else 0.0,
-        "accuracy": round(correct / total * 100, 1) if total else 0.0,
+        "accuracy": _accuracy_pct(correct, total),
         "correct": correct,
         "total": total,
         "skipped": skipped,
@@ -640,7 +649,7 @@ def _build_per_category_chart(results, benchmark_name="", backfill=None) -> pd.D
         return pd.DataFrame()
     df = pd.DataFrame(rows)
     grouped = df.groupby("Category", sort=True).agg({"Correct": "sum", "Total": "sum"}).reset_index()
-    grouped["Accuracy"] = (grouped["Correct"] / grouped["Total"] * 100).round(1)
+    grouped["Accuracy"] = (grouped["Correct"] / grouped["Total"] * 100).round(2)
     grouped = grouped.sort_values("Category", key=lambda s: s.str.lower()).reset_index(drop=True)
     return grouped
 
@@ -835,7 +844,7 @@ def compute_effective_stats(run_id: int, db) -> dict:
     result = {
         "effective_correct": correct,
         "effective_total": total,
-        "effective_accuracy": round(correct / total * 100, 1) if total else 0.0,
+        "effective_accuracy": _accuracy_pct(correct, total),
         "retry_chain": chain,
         "retry_of": chain[-2] if len(chain) > 1 else None,
         "retry_count": len(chain) - 1,
@@ -1228,6 +1237,7 @@ def build_poll_payload(result: dict):
         "active_runs": result.get("active_runs", []),
         "resume_queue": result.get("resume_queue", []),
         "anti_loop": result.get("anti_loop", {"rejected": 0, "tokens_saved": 0, "time_saved_s": 0.0}),
+        "docker_notice": result.get("docker_notice"),
     }
 
 
@@ -1267,6 +1277,7 @@ def poll(active_run_id: int | None = None) -> dict:
     batch_current_name = ""
     active_run_override = None
     active_runs: list[dict] = []
+    docker_notice = None
     bid, bst = _state.get_active_batch()
 
     # Use a single DB session for all queries
@@ -1362,6 +1373,30 @@ def poll(active_run_id: int | None = None) -> dict:
             logger.debug("resume-queue snapshot failed", exc_info=True)
             resume_queue = []
 
+        # Latest Docker-aborted run: the UI turns this into a dismissible
+        # popup explaining why a benchmark stopped. Dismissal is per run id
+        # on the client, so the same notice never nags twice.
+        try:
+            aborted = (db.query(Run)
+                       .filter(Run.termination_reason == "docker_unavailable")
+                       .order_by(Run.id.desc())
+                       .first())
+            if aborted is not None:
+                docker_notice = {
+                    "run_id": aborted.id,
+                    "benchmark": aborted.benchmark_name,
+                    "model": aborted.model_name,
+                    "message": (
+                        f"Run #{aborted.id} ({aborted.benchmark_name}) was stopped because "
+                        f"Docker is unavailable. Start Docker Desktop, then retry the "
+                        f"skipped samples from History."
+                    ),
+                    "at": aborted.ended_at.isoformat() if aborted.ended_at else None,
+                }
+        except Exception:
+            logger.debug("docker notice snapshot failed", exc_info=True)
+            docker_notice = None
+
     # Live multi-turn progress (if any multi-turn benchmark is currently running)
     live_turn = None
     try:
@@ -1388,6 +1423,7 @@ def poll(active_run_id: int | None = None) -> dict:
         "live_turn": live_turn,
         "active_runs": active_runs,
         "resume_queue": resume_queue,
+        "docker_notice": docker_notice,
     }
 
 

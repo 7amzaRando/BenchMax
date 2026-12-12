@@ -35,11 +35,10 @@ from backend.benchmarks.evalplus_official.eval import (
 )
 from backend.benchmarks.evalplus_official.gen.util import trusted_exec
 from backend.benchmarks.evalplus_official.sanitize import sanitize
+from backend.paths import dataset_load_dirs
 from backend.sandbox.safe_executor import check_correctness_humaneval_plus
 
-DATA_DIR = Path(__file__).parents[2] / "data"
-FULL_DATASET = DATA_DIR / "humaneval_plus_full.json"
-MINI_DATASET = DATA_DIR / "humaneval_plus_mini.json"
+_DATASET_FILES = {False: "humaneval_plus_full.json", True: "humaneval_plus_mini.json"}
 
 # Pin the exact upstream dataset: the HF snapshot had 125,033 inputs and
 # patched tasks 1/28/32, which are NOT comparable to official v0.1.10.
@@ -59,7 +58,20 @@ def _file_key(path: Path) -> Any:
 
 
 def dataset_path(quick_test: bool = False) -> Path:
-    return MINI_DATASET if quick_test else FULL_DATASET
+    """Resolve the official dataset across bundled and persistent folders.
+
+    In a PyInstaller build only the mini dataset is bundled (in _MEIPASS); the
+    full dataset lives in the persistent install folder, so a single hardcoded
+    data root would make full runs fail in the .exe.
+    """
+    name = _DATASET_FILES[quick_test]
+    for data_dir in dataset_load_dirs():
+        candidate = data_dir / name
+        if candidate.exists():
+            return candidate
+    # Nothing installed: return the source-checkout location so the caller's
+    # FileNotFoundError names a real, actionable path.
+    return Path(__file__).parents[2] / "data" / name
 
 
 def dataset_hash(quick_test: bool = False) -> str:
@@ -158,7 +170,8 @@ def _summary(
     base_status, base_details = base
     plus_status, plus_details = plus
     return {
-        "correct": base_status == PASS and plus_status == PASS,
+        # An empty base suite would make untrusted_check pass vacuously.
+        "correct": bool(problem.get("base_input")) and base_status == PASS and plus_status == PASS,
         "base_status": base_status,
         "plus_status": plus_status,
         "base_failed": sum(1 for ok in base_details if not ok),

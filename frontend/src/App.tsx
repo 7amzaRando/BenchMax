@@ -6,6 +6,7 @@ import Sidebar from '@/components/Sidebar'
 import TopBar from '@/components/TopBar'
 import ShortcutsDialog from '@/components/ShortcutsDialog'
 import ServerStatusBanner from '@/components/ServerStatusBanner'
+import DockerNoticeDialog from '@/components/DockerNoticeDialog'
 import UpdateBanner from '@/components/UpdateBanner'
 import RunStatusStrip from '@/components/RunStatusStrip'
 import LanLoginGate from '@/components/LanLoginGate'
@@ -179,6 +180,7 @@ function AppContent() {
       </div>
 
       <ServerStatusBanner />
+      <DockerNoticeDialog />
       <ShortcutsDialog />
       <CommandPalette />
       <GettingStarted />

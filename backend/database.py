@@ -24,7 +24,7 @@ def _utcnow() -> datetime:
 # Schema version gate: migrations run once per database, not re-probed on
 # every startup. Older databases are upgraded in order before the version is
 # advanced; fresh databases start at SCHEMA_VERSION via create_all().
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 6
 schema_meta = Table(
     "schema_meta", MetaData(),
     Column("key", String, primary_key=True),
@@ -37,22 +37,35 @@ schema_meta = Table(
 os.makedirs(ROOT / "records", exist_ok=True)
 DATABASE_URL = f"sqlite:///{ROOT / 'records' / 'benchmax.db'}"
 
-engine = create_engine(DATABASE_URL, connect_args={"check_same_thread": False, "timeout": 15})
+engine = create_engine(
+    DATABASE_URL,
+    connect_args={"check_same_thread": False, "timeout": 30},
+    # Several long-lived sessions coexist (benchmark thread, telemetry
+    # sampler, SSE polls, model queue, scheduler). The default 5+10 pool can
+    # be exhausted under load, which surfaces as a result-flush failure that
+    # aborts a run, so size it explicitly and wait longer before failing.
+    pool_size=10,
+    max_overflow=20,
+    pool_timeout=60,
+)
 # Enforce FK constraints (SQLite defaults to OFF) so deleting a run cascades
 # or fails loudly instead of leaving orphaned result/telemetry rows.
 from sqlalchemy import event as _sa_event  # noqa: E402
 
 @_sa_event.listens_for(engine, "connect")
-def _enforce_sqlite_fks(dbapi_conn, _connection_record):
+def _configure_sqlite_connection(dbapi_conn, _connection_record):
     cur = dbapi_conn.cursor()
     cur.execute("PRAGMA foreign_keys=ON")
+    # Per-connection pragmas: setting these once at import does NOT apply to
+    # pooled connections. WAL is persistent in the file, but synchronous is
+    # not, so every connection must opt into NORMAL explicitly.
+    cur.execute("PRAGMA synchronous=NORMAL")
     cur.close()
 
 # Enable WAL mode for concurrent read/write from multiple threads
 from sqlalchemy import text as _sa_text_wal  # noqa: E402
 with engine.connect() as conn:
     conn.execute(_sa_text_wal("PRAGMA journal_mode=WAL"))
-    conn.execute(_sa_text_wal("PRAGMA synchronous=NORMAL"))
     conn.commit()
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
 Base = declarative_base()
@@ -63,6 +76,14 @@ def get_db():
     db = SessionLocal()
     try:
         yield db
+    except BaseException:
+        # Release the connection's transaction deterministically instead of
+        # relying on the pool's reset-on-return to roll it back.
+        try:
+            db.rollback()
+        except Exception:
+            pass
+        raise
     finally:
         db.close()
 
@@ -86,7 +107,7 @@ class Run(Base):
     """
     __tablename__ = "runs"
 
-    id = Column(Integer, primary_key=True, index=True, autoincrement=True)
+    id = Column(Integer, primary_key=True, autoincrement=True)
     model_name = Column(String, nullable=False)
     benchmark_name = Column(String, nullable=False)
     status = Column(String, default="PENDING")  # PENDING, RUNNING, PAUSED, COMPLETED, FAILED, HALTED
@@ -200,7 +221,7 @@ class Result(Base):
     """
     __tablename__ = "results"
 
-    id = Column(Integer, primary_key=True, index=True, autoincrement=True)
+    id = Column(Integer, primary_key=True, autoincrement=True)
     run_id = Column(Integer, ForeignKey("runs.id"), nullable=False)
     task_id = Column(String, nullable=False)
     prompt = Column(Text, nullable=True)
@@ -270,7 +291,7 @@ class RunTelemetry(Base):
     """
     __tablename__ = "run_telemetry"
 
-    id = Column(Integer, primary_key=True, index=True, autoincrement=True)
+    id = Column(Integer, primary_key=True, autoincrement=True)
     run_id = Column(Integer, ForeignKey("runs.id"), nullable=False)
     t_offset = Column(Float, nullable=False)  # seconds since the run started
     cpu_percent = Column(Float, default=0.0)
@@ -287,6 +308,86 @@ class RunTelemetry(Base):
     __table_args__ = (
         Index("ix_run_telemetry_run_ts", "run_id", "t_offset"),
     )
+
+
+class RunQueue(Base):
+    """Persistent FIFO of runs that are queued but not yet started.
+
+    The in-memory ``backend.ops.state._resume_queue`` is a fast mirror; this
+    table is the source of truth and survives a hard stop. ``entry_json`` is
+    the exact queue entry dict produced by ``_RunRequest.to_entry()`` (plus
+    the extra cancel-restore keys carried by in-place retry entries).
+    """
+
+    __tablename__ = "run_queue"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    # ON DELETE CASCADE keeps bulk run deletes (which bypass ORM cascades)
+    # from failing under PRAGMA foreign_keys=ON — deleting a run also drops
+    # its queue intent. The in-memory mirror is pruned by the next drain.
+    run_id = Column(Integer, ForeignKey("runs.id", ondelete="CASCADE"),
+                    nullable=False, unique=True, index=True)
+    position = Column(Integer, nullable=False)  # 0-based FIFO; renumbered on every mutation
+    entry_json = Column(Text, nullable=False)
+    kind = Column(String, nullable=True)  # fresh | batch | resume | retry
+    queued_at = Column(DateTime, default=_utcnow)
+
+    __table_args__ = (
+        # No UNIQUE on position: a swap/renumber would clash transiently.
+        Index("ix_run_queue_position", "position"),
+    )
+
+
+class ScheduledRun(Base):
+    """Definition + runtime state for a cron-scheduled benchmark run.
+
+    Added in schema v4 for the scheduler feature. The scheduler owns all
+    mutations; this model only owns storage.
+    """
+
+    __tablename__ = "scheduled_runs"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    name = Column(String, nullable=True)
+    model_name = Column(String, nullable=False)
+    benchmark_name = Column(String, nullable=False)
+    params_json = Column(Text, nullable=False)
+    cron = Column(String, nullable=False)
+    tz = Column(String, nullable=False, default="UTC")
+    enabled = Column(Boolean, nullable=False, default=True)
+    next_run_at = Column(DateTime, nullable=True)
+    last_run_at = Column(DateTime, nullable=True)
+    last_run_id = Column(Integer, nullable=True)
+    last_status = Column(String, nullable=True)
+    run_count = Column(Integer, nullable=False, default=0)
+    created_at = Column(DateTime, default=_utcnow)
+    updated_at = Column(DateTime, default=_utcnow, onupdate=_utcnow)
+
+
+class ModelQueue(Base):
+    """Definition + progress checkpoint for a multi-model queue.
+
+    One row per queue, written when the queue starts and checkpointed as it
+    advances. ``_cleanup_queue()`` stamps the terminal status. A row found in
+    a non-terminal state at startup means the server stopped mid-queue, so the
+    queue is rehydrated and resumed from ``current_model_index`` /
+    ``current_benchmark_index``.
+
+    ``definition_json`` never contains the provider ``api_key``: keys are
+    ephemeral (see ``backend/ops/queue_store.py``), and a resumed queue falls
+    back to the locally connected provider.
+    """
+
+    __tablename__ = "model_queues"
+
+    queue_id = Column(String, primary_key=True)
+    definition_json = Column(Text, nullable=False)
+    current_model_index = Column(Integer, nullable=False, default=0)
+    current_benchmark_index = Column(Integer, nullable=False, default=0)
+    status = Column(String, nullable=False, default="running")
+    created_at = Column(DateTime, default=_utcnow)
+    updated_at = Column(DateTime, default=_utcnow, onupdate=_utcnow)
+
 
 # A "skip" row records an aborted sample (repetition, stream timeout, hard
 # error) rather than a grade. When deduplicating legacy rows we keep a graded
@@ -477,4 +578,53 @@ def init_db():
             conn.execute(sa_text(
                 "INSERT INTO schema_meta(key, value) VALUES('version', '3') "
                 "ON CONFLICT(key) DO UPDATE SET value='3'"))
+            conn.commit()
+
+        if version < 4:
+            # v4 adds the persistent run queue and scheduled-run definitions.
+            # Base.metadata.create_all() above already created both tables on
+            # every database (fresh or legacy); no existing column changes and
+            # no data backfill are needed, so this migration only records the
+            # new version. Keeping the guard explicit makes old databases
+            # advance past v3 even when nothing else has to be rewritten.
+            conn.execute(sa_text(
+                "INSERT INTO schema_meta(key, value) VALUES('version', '4') "
+                "ON CONFLICT(key) DO UPDATE SET value='4'"))
+            conn.commit()
+
+        if version < 5:
+            # Index reconciliation. create_all() never adds indexes to tables
+            # that already exist, so long-lived databases drifted from the ORM
+            # (and some carried a duplicate legacy unique index on results).
+            # Drop the known legacy duplicate, then create every metadata
+            # index that is missing. checkfirst is by index name.
+            conn.execute(sa_text("DROP INDEX IF EXISTS ux_results_run_task"))
+            for table in Base.metadata.sorted_tables:
+                for index in table.indexes:
+                    try:
+                        index.create(bind=conn, checkfirst=True)
+                    except Exception as exc:
+                        logger.warning("Schema v5: could not create index %s: %s",
+                                       index.name, exc)
+            conn.commit()
+            conn.execute(sa_text(
+                "INSERT INTO schema_meta(key, value) VALUES('version', '5') "
+                "ON CONFLICT(key) DO UPDATE SET value='5'"))
+            conn.commit()
+
+        if version < 6:
+            # v6 drops the redundant ix_*_id indexes. In SQLite an INTEGER
+            # PRIMARY KEY is the rowid, so a separate index on it duplicates
+            # the table's own B-tree and costs space plus write time on every
+            # insert. The ORM no longer declares them (index=True removed), so
+            # create_all() cannot resurrect them after this migration.
+            for index_name in (
+                "ix_runs_id", "ix_results_id", "ix_run_telemetry_id",
+                "ix_run_queue_id", "ix_scheduled_runs_id",
+            ):
+                conn.execute(sa_text(f"DROP INDEX IF EXISTS {index_name}"))
+            conn.commit()
+            conn.execute(sa_text(
+                "INSERT INTO schema_meta(key, value) VALUES('version', '6') "
+                "ON CONFLICT(key) DO UPDATE SET value='6'"))
             conn.commit()

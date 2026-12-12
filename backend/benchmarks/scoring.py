@@ -83,6 +83,29 @@ def _expand_valid_letters(valid_letters: str) -> set:
     return allowed
 
 
+def _mcq_letters(response: str, allowed: set | None = None) -> List[str]:
+    """Standalone option letters, ignoring the English pronoun "I".
+
+    In an A-J universe every standalone "I" is a legal option, so "I think
+    the answer is C" used to register as hedging. "I" followed by a lowercase
+    word (or I'm/I'd/I've) is prose, never a choice; an option-I answer is
+    written "I", "(I)" or "option I". "A" is left alone: "A or B" is a real
+    two-option answer, while the article case stays under the documented
+    strict hedging rule.
+    """
+    matches = list(re.finditer(r'\b([A-Za-z])\b', response))
+    kept = []
+    for m in matches:
+        letter = m.group(1).upper()
+        if allowed is not None and letter not in allowed:
+            continue
+        after = response[m.end():]
+        if letter == "I" and (after.startswith("'") or re.match(r'\s+[a-z]', after)):
+            continue
+        kept.append(letter)
+    return kept
+
+
 def score_mcq(response: str, answer: str, valid_letters: str | None = None,
               single_answer: bool = True) -> Tuple[bool, str]:
     """Strict single-answer MCQ scorer.
@@ -95,14 +118,15 @@ def score_mcq(response: str, answer: str, valid_letters: str | None = None,
     """
     if not response or not response.strip():
         return False, "Empty response"
-    extracted = re.findall(r'\b([A-Z])\b', response.upper())
     if valid_letters:
         allowed = _expand_valid_letters(valid_letters)
-        extracted = [c for c in extracted if c in allowed]
+        extracted = _mcq_letters(response, allowed)
         if not extracted:
             return False, f"No valid letter in {valid_letters} found, expected {answer}"
         if single_answer and len(set(extracted)) > 1:
             return False, f"Multiple distinct options given ({', '.join(sorted(set(extracted)))}) — hedging not allowed"
+    else:
+        extracted = _mcq_letters(response)
     if not extracted:
         return False, f"No letter answer found, expected {answer}"
     chosen = extracted[-1]
@@ -198,10 +222,15 @@ def score_exact(response: str, answer: str, match: str = "strict") -> Tuple[bool
             if cand is not None and _numbers_equal(cand, expected):
                 return True, ""
         return False, f"Expected numeric value '{answer.strip()}', not found in response"
-    escaped = re.escape(answer.strip())
+    ans = answer.strip()
+    escaped = re.escape(ans)
     if not escaped:
         return False, "No ground-truth answer configured"
-    if re.search(r'(?<!\w)' + escaped + r'(?!\w)', response, re.IGNORECASE):
+    # Word boundaries alone let "2" match the "2" of "2.5" ('.' is not \w).
+    # When the answer is numeric, also reject a decimal continuation/prefix.
+    prefix = r'(?<!\w)' + (r'(?<!\d\.)' if ans[:1].isdigit() else '')
+    suffix = r'(?!\w)' + (r'(?!\.\d)' if ans[-1:].isdigit() else '')
+    if re.search(prefix + escaped + suffix, response, re.IGNORECASE):
         return True, ""
     return False, f"Expected '{answer}', not found in response"
 

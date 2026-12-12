@@ -9,6 +9,8 @@ import asyncio
 import json
 from unittest.mock import AsyncMock, MagicMock
 
+from backend.sandbox.safe_executor import SandboxUnavailableError
+
 
 
 def _mock_gen(response=""):
@@ -200,11 +202,14 @@ class TestCRUXEvalMidRunDockerDeath:
         import backend.benchmarks.cruxeval as crux
 
         def _boom(*args, **kwargs):
-            raise RuntimeError("daemon went away")
+            raise SandboxUnavailableError("daemon went away")
 
-        monkeypatch.setitem(__import__("sys").modules,
-                            "backend.sandbox.safe_executor",
-                            MagicMock(check_correctness_cruxeval=_boom))
+        monkeypatch.setitem(
+            __import__("sys").modules,
+            "backend.sandbox.safe_executor",
+            MagicMock(check_correctness_cruxeval=_boom,
+                      SandboxUnavailableError=SandboxUnavailableError),
+        )
         client = MagicMock()
         client.generate_completion = AsyncMock(return_value=_mock_gen("[ANSWER]f(3)[/ANSWER]"))
         bench = crux.CRUXEvalBenchmark(MagicMock(), client, quick_test=False)

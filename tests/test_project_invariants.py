@@ -50,8 +50,8 @@ def test_benchmark_count_and_sample_total():
     from backend.config import BENCHMARK_META
 
     cfg = _config()
-    assert len(cfg["BENCHMARKS"]) == 35
-    assert sum(v["samples"] for v in BENCHMARK_META.values()) == 42572
+    assert len(cfg["BENCHMARKS"]) == 36
+    assert sum(v["samples"] for v in BENCHMARK_META.values()) == 42737
 
 
 def test_every_mapped_class_is_in_config():
@@ -238,6 +238,23 @@ def test_no_statement_position_print_in_backend():
             if re.match(r"\s*print\(", line):
                 offenders.append(f"{p}:{n}: {line.strip()[:100]}")
     assert not offenders, "print() used in backend (use logging):\n" + "\n".join(offenders)
+
+
+def test_fetch_scripts_never_install_packages_at_runtime():
+    """Fetch scripts must fail with a clear error, never mutate the venv.
+
+    A runtime ``pip install`` can upgrade or unpin packages the app depends
+    on and fails silently offline. The fixed pattern is fetch_gaia.py's
+    SystemExit message, which points at the venv command instead.
+    """
+    offenders = []
+    for p in (ROOT / "scripts").glob("fetch_*.py"):
+        for n, line in enumerate(
+                p.read_text(encoding="utf-8", errors="ignore").splitlines(), 1):
+            if "pip" in line and "install" in line and ".venv" not in line:
+                offenders.append(f"{p.name}:{n}: {line.strip()[:100]}")
+    assert not offenders, (
+        "runtime pip install in fetch script:\n" + "\n".join(offenders))
 
 
 def test_lan_auth_open_prefixes_do_not_widen():

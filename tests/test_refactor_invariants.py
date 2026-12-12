@@ -48,7 +48,7 @@ class TestModelQueueInvariants:
                      "_cleanup_queue", "_run_model_queue_worker"):
             assert callable(getattr(modelqueue, name))
 
-    def test_start_model_queue_still_passes_twelve_positional_args(self):
+    def test_start_model_queue_passes_config_to_worker(self):
         with patch.object(modelqueue, "benchmark_exists", return_value=True), \
              patch.object(modelqueue._state, "model_queue_is_live", return_value=False), \
              patch.object(modelqueue.threading, "Thread") as fake_thread:
@@ -56,8 +56,12 @@ class TestModelQueueInvariants:
                 [("m", ["MMLU-Pro"])], "url", quick_test=True)
         assert qid
         kwargs = fake_thread.call_args.kwargs
-        assert kwargs["target"] is modelqueue._run_model_queue_in_thread
-        assert len(kwargs["args"]) == 12
+        # The worker now takes one config snapshot (persisted before start).
+        assert kwargs["target"] is modelqueue._run_model_queue_worker
+        cfg = kwargs["args"][0]
+        assert isinstance(cfg, modelqueue._QueueConfig)
+        assert cfg.queue_id == qid and cfg.quick_test is True
+        assert cfg.model_benchmarks == [("m", ["MMLU-Pro"])]
 
 
 class _FakeMT(MultiTurnBenchmark):

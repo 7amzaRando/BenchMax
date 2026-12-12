@@ -359,6 +359,24 @@ def multi_turn_simplified_checker(
             if arg_err:
                 return arg_err
 
+        # Count-based duplicate check: every model call must correspond to a
+        # gold call (a repeated call with the right name used to pass).
+        gt_counts: Dict[str, int] = {}
+        for name in gt_names:
+            gt_counts[name] = gt_counts.get(name, 0) + 1
+        model_counts: Dict[str, int] = {}
+        for name in model_names:
+            model_counts[name] = model_counts.get(name, 0) + 1
+        for name, count in model_counts.items():
+            if name in this_turn_missed:
+                continue
+            if count > gt_counts.get(name, 0):
+                return {
+                    "valid": False,
+                    "error_message": f"Turn {turn_idx}: Extra duplicate call to '{name}'",
+                    "failed_turn": turn_idx,
+                }
+
     return {"valid": True, "error_message": ""}
 
 

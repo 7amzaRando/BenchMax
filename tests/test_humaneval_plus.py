@@ -12,6 +12,7 @@ import pytest
 from backend.benchmarks.humaneval import HumanEvalBenchmark
 from backend.benchmarks.humaneval_plus import HumanEvalPlusBenchmark
 from backend.benchmarks.scoring import NO_ANSWER_ERROR
+from backend.sandbox.safe_executor import SandboxUnavailableError
 
 
 def _run_async(coro):
@@ -167,7 +168,7 @@ class TestHumanEvalPlusGrading:
     def test_docker_unavailable_marks_sample_skipped_not_wrong(self):
         bench = _make_bench("```python\ndef double(x):\n    return x * 2\n```")
         with patch("backend.benchmarks.humaneval_plus.grade",
-                   side_effect=RuntimeError("boom")):
+                   side_effect=SandboxUnavailableError("boom")):
             result = _run_async(bench.evaluate_sample(_sample(), {}, "test-model"))
         assert result["correct"] is False
         assert result["error_message"] == "Skipped: boom"

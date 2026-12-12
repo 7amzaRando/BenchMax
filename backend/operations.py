@@ -98,6 +98,8 @@ from backend.ops.modelqueue import (  # noqa: E402,F401
     get_model_queue_state,
     halt_model_queue,
     skip_current_model,
+    resume_model_queue,
+    restore_interrupted_model_queues,
 )
 from backend.ops.reads import (  # noqa: E402,F401
     load_history,
@@ -179,6 +181,7 @@ __all__ = [
     "poll", "trigger_run", "start_batch", "pause_run", "resume_run", "halt_run",
     "list_queued_resumes", "cancel_queued_resume", "move_queued_resume",
     "start_model_queue", "get_model_queue_state", "halt_model_queue", "skip_current_model",
+    "resume_model_queue", "restore_interrupted_model_queues",
     "connect_lm_studio", "check_benchmark_readiness",
     "load_history", "load_run_details", "load_batch_summary", "load_leaderboard",
     "load_cross_comparison", "generate_diff", "build_trusted_card",

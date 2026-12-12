@@ -60,7 +60,7 @@ def test_writing_speed_test_evaluate_sample():
     mock_client = MagicMock()
     mock_client.generate_completion = AsyncMock(return_value={
         "raw_response": "test creative writing response",
-        "answer_content": "",
+        "answer_content": "test creative writing response",
         "thinking_tokens": 10,
         "response_tokens": 280,
         "elapsed_time": 3.5,
@@ -90,8 +90,9 @@ def test_writing_speed_test_evaluate_sample():
     assert "thinking_tokens" in result
     assert "response_tokens" in result
 
-    # Speed test always passes (correct=True)
+    # Correctness comes from the answer text, not from the benchmark name.
     assert result["correct"] is True
+    assert result["error_message"] is None
     assert result["extracted_code"] == ""  # No code extraction for writing
 
 
@@ -103,7 +104,7 @@ def test_coding_speed_test_evaluate_sample():
     mock_client = MagicMock()
     mock_client.generate_completion = AsyncMock(return_value={
         "raw_response": "def fibonacci(n):\n    a, b = 0, 1\n    for _ in range(n):",
-        "answer_content": "",
+        "answer_content": "def fibonacci(n):\n    a, b = 0, 1\n    for _ in range(n):",
         "thinking_tokens": 5,
         "response_tokens": 290,
         "elapsed_time": 4.1,
@@ -132,8 +133,98 @@ def test_coding_speed_test_evaluate_sample():
     assert "thinking_tokens" in result
     assert "response_tokens" in result
 
-    # Speed test always passes (correct=True)
     assert result["correct"] is True
+
+
+def test_thinking_only_response_scores_no_answer():
+    """A reasoning model that spends the whole cap thinking is NOT correct."""
+    from backend.benchmarks.scoring import NO_ANSWER_ERROR
+    from backend.benchmarks.speed_test import WritingSpeedTestBenchmark
+
+    mock_client = MagicMock()
+    mock_client.generate_completion = AsyncMock(return_value={
+        "raw_response": "<think>\nlong reasoning that never concludes\n</think>",
+        "thinking_content": "long reasoning that never concludes",
+        "answer_content": "",
+        "thinking_tokens": 280,
+        "response_tokens": 0,
+        "elapsed_time": 3.0,
+        "tps": 80.0,
+        "ttft": 1.0,
+    })
+
+    bench = WritingSpeedTestBenchmark(MagicMock(), mock_client)
+    sample = bench.load_dataset()[0]
+
+    import asyncio
+    result = asyncio.run(bench.evaluate_sample(sample, {}, "test-model"))
+
+    assert result["correct"] is False
+    assert result["error_message"] == NO_ANSWER_ERROR
+
+
+def _capture_generation_kwargs(bench, params):
+    """Run one sample and return the kwargs _generate() handed to the client."""
+    captured = {}
+
+    async def _fake_generate(**kwargs):
+        captured.update(kwargs)
+        return {
+            "raw_response": "answer", "answer_content": "answer",
+            "thinking_tokens": 0, "response_tokens": 1,
+            "elapsed_time": 1.0, "tps": 1.0, "ttft": 0.1,
+        }
+
+    bench.client.generate_completion = _fake_generate
+    sample = bench.load_dataset()[0]
+
+    import asyncio
+    asyncio.run(bench.evaluate_sample(sample, params, "test-model"))
+    return captured
+
+
+def test_speed_test_budget_adds_thinking_headroom():
+    """The answer target survives on top of the run's thinking budget."""
+    from backend.benchmarks.speed_test import (
+        DEFAULT_THINKING_HEADROOM,
+        WritingSpeedTestBenchmark,
+        CodingSpeedTestBenchmark,
+    )
+
+    for cls in (WritingSpeedTestBenchmark, CodingSpeedTestBenchmark):
+        bench = cls(MagicMock(), MagicMock())
+        target = bench.load_dataset()[0].get("target_tokens", 300)
+
+        kwargs = _capture_generation_kwargs(bench, {"max_completion_tokens": 8192})
+        assert kwargs["max_completion_tokens"] == target + 8192
+
+        # No configured run budget -> the documented default headroom.
+        kwargs = _capture_generation_kwargs(bench, {})
+        assert kwargs["max_completion_tokens"] == target + DEFAULT_THINKING_HEADROOM
+
+
+def test_sample_config_records_effective_per_sample_params():
+    """sample_meta records what was really sent, not the run-level defaults."""
+    import json
+    from backend.benchmarks.base import BaseBenchmark
+    from backend.benchmarks.speed_test import WritingSpeedTestBenchmark
+
+    bench = WritingSpeedTestBenchmark(MagicMock(), MagicMock())
+    gen = {
+        "raw_response": "answer", "answer_content": "answer",
+        "elapsed_time": 1.0, "tps": 1.0, "ttft": 0.1,
+        "request_params": {"temperature": 0.7, "max_completion_tokens": 8492},
+    }
+    result = bench._result("p", gen, correct=True)
+    record = BaseBenchmark._result_to_record(
+        1, {"task_id": "t/0"}, 0, result,
+        {"temperature": 0.0, "max_completion_tokens": 8192, "quick_test": False},
+    )
+
+    cfg = json.loads(record.sample_meta_json)["sample_config"]
+    assert cfg["temperature"] == 0.7            # effective, not the run default
+    assert cfg["max_completion_tokens"] == 8492  # effective, not 8192
+    assert cfg["quick_test"] is False           # run-level keys still filled
 
 
 def test_quick_test_uses_mini_dataset():
@@ -179,6 +270,7 @@ def test_scoring_details_included():
     assert isinstance(details, dict)
     assert "category" in details
     assert "target_tokens" in details
+    assert "max_completion_tokens" in details
     assert "generated_tokens" in details
 
 
@@ -195,6 +287,9 @@ if __name__ == "__main__":
         ("test_coding_speed_test_evaluate_sample", test_coding_speed_test_evaluate_sample),
         ("test_quick_test_uses_mini_dataset", test_quick_test_uses_mini_dataset),
         ("test_scoring_details_included", test_scoring_details_included),
+        ("test_thinking_only_response_scores_no_answer", test_thinking_only_response_scores_no_answer),
+        ("test_speed_test_budget_adds_thinking_headroom", test_speed_test_budget_adds_thinking_headroom),
+        ("test_sample_config_records_effective_per_sample_params", test_sample_config_records_effective_per_sample_params),
     ]
 
     passed = 0

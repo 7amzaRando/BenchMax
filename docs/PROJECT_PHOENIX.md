@@ -383,7 +383,7 @@ The dominant cost is not editing — it is waiting on `pytest` (1,251 tests) and
 - [ ] 1,251 backend tests, 212 frontend tests, `ruff` clean, both audits clean (counts refreshed on release).
 - [ ] `v3.0.0` release exists with `BenchMax.exe` + `NOTICE.md` + `licenses/Apache-2.0.txt` + `THIRD_PARTY_LICENSES.json`.
 - [ ] The `.exe` launches, serves on :8000, reports `3.0.0`, and completes one Quick Test.
-- [ ] Site shows 35 benchmarks / 42,572 samples / 10 categories and the new docs.
+- [ ] Site shows 36 benchmarks / 42,797 samples / 10 categories and the new docs.
 - [ ] README matches the shipped tree (counts, Docker split, test counts, links).
 - [ ] Journal + changelog record the session.
 

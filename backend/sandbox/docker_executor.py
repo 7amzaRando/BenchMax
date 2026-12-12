@@ -121,6 +121,54 @@ def is_sandbox_usable() -> bool:
         return False
 
 
+# --- Cached probes for run-level decisions -----------------------------------
+# `docker info` can take up to 40s on a wedged host. Run preflight, batch
+# chaining and mid-run abort checks must never pay that per sample or per poll
+# tick, so their answers are cached for a short TTL. User-facing one-shot
+# probes (/api/docker/status) stay uncached for freshness.
+_PROBE_TTL = 30.0
+_probe_cache: Dict[str, Dict[str, Any]] = {
+    "daemon": {"at": float("-inf"), "ok": False},
+    "image": {"at": float("-inf"), "ok": False},
+}
+_probe_lock = threading.Lock()
+
+
+def _cached_probe(kind: str, probe, ttl: float = _PROBE_TTL) -> bool:
+    now = time.monotonic()
+    with _probe_lock:
+        entry = _probe_cache[kind]
+        if now - entry["at"] < ttl:
+            return bool(entry["ok"])
+    ok = bool(probe())
+    with _probe_lock:
+        _probe_cache[kind] = {"at": time.monotonic(), "ok": ok}
+    return ok
+
+
+def is_docker_available_cached(ttl: float = _PROBE_TTL) -> bool:
+    """Short-TTL cached version of :func:`is_docker_available`."""
+    return _cached_probe("daemon", _docker_available, ttl)
+
+
+def is_sandbox_usable_cached(ttl: float = _PROBE_TTL) -> bool:
+    """Short-TTL cached version of :func:`is_sandbox_usable`.
+
+    Checks the daemon first (cached); the image probe only runs when the
+    daemon is up, and is cached separately.
+    """
+    if not is_docker_available_cached(ttl):
+        return False
+    return _cached_probe("image", _image_exists, ttl)
+
+
+def invalidate_docker_probe_cache() -> None:
+    """Drop cached probe answers (e.g. after the user restarts Docker)."""
+    with _probe_lock:
+        for entry in _probe_cache.values():
+            entry["at"] = float("-inf")
+
+
 # --- Engine-wedge detection --------------------------------------------------
 # `docker info` / `docker ps` can succeed while container *start* hangs
 # forever (wedged Docker Desktop backend — observed 2026-09-19: every
@@ -247,6 +295,7 @@ def _build_docker_cmd(
     container_name: str = "",
     pids_limit: str = "256",
     extra_hosts: List[str] | None = None,
+    extra_env: Dict[str, str] | None = None,
 ) -> List[str]:
     """Build a docker run command with standard security hardening."""
     cmd = [
@@ -265,6 +314,8 @@ def _build_docker_cmd(
     ]
     for host in (extra_hosts or []):
         cmd.extend(["--add-host", host])
+    for key, value in (extra_env or {}).items():
+        cmd.extend(["-e", f"{key}={value}"])
     if container_name:
         cmd.extend(["--name", container_name])
     cmd.extend([
@@ -313,7 +364,11 @@ def run_in_container(
 
     name = _container_name_for_tmpdir(tmpdir)
     memory = "1g" if not block_network else "512m"
-    cmd = _build_docker_cmd(tmpdir, block_network, memory, name)
+    # BigCodeBench mirrors the official writable test environment; HOME=/tmp
+    # lets libraries that lazily write to ~ (e.g. nltk data) succeed on the
+    # read-only root filesystem.
+    extra_env = {"HOME": "/tmp"} if config.get("func") == "bigcodebench" else None
+    cmd = _build_docker_cmd(tmpdir, block_network, memory, name, extra_env=extra_env)
 
     t0 = time.monotonic()
     meta: Dict[str, Any] = meta_out if meta_out is not None else {}
@@ -461,8 +516,12 @@ def run_aider_in_container(
     name = _container_name_for_tmpdir(tmpdir)
     # No egress, no exceptions: every graded sample uses --network none, even
     # the 3 with external crate manifests (the benchmark skips those cleanly).
+    # 2 GB, not the 512 MB default: the C++ Catch2 single-header compile (and
+    # some Rust/Java builds) needs well over 512 MB and was OOM-killed, which
+    # failed correct solutions. Verified: a correct C++ sample is killed at
+    # 512m and passes at 2g.
     cmd = _build_docker_cmd(
-        tmpdir, block_network=True, memory="512m", container_name=name,
+        tmpdir, block_network=True, memory="2g", container_name=name,
     )
 
     t0 = time.monotonic()

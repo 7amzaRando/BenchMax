@@ -1,6 +1,6 @@
 # BenchMax REST API
 
-75 route handlers under `/api/` - 73 in `backend/api.py` plus `GET /api/health` and `POST /api/shutdown` in `backend/main.py` (65 unique paths; several serve two methods). Interactive docs (Swagger UI) at **http://localhost:8000/docs** when the server is running. MCP lives at `POST /mcp` (Streamable HTTP, outside the `/api` router).
+77 route handlers under `/api/` - 75 in `backend/api.py` plus `GET /api/health` and `POST /api/shutdown` in `backend/main.py` (67 unique paths; several serve two methods). Interactive docs (Swagger UI) at **http://localhost:8000/docs** when the server is running. MCP lives at `POST /mcp` (Streamable HTTP, outside the `/api` router).
 
 **Versioning:** `/api/*` is frozen for back-compat. The same router is also served under `/api/v1/*` (same paths, e.g. `GET /api/v1/poll`) so new clients can pin a versioned base path; future breaking changes go under `/api/v2`.
 
@@ -16,7 +16,7 @@
 | `POST` | `/api/model-queue/halt` | Halt the active model queue | — | `{status}` |
 | `POST` | `/api/model-queue/skip` | Skip current model in queue | — | `{status}` |
 | `GET` | `/api/run/{id}/status` | Live run status | — | `{run_id, status, accuracy, avg_tps, ...}` |
-| `GET` | `/api/poll` | Combined telemetry + progress | `?active_run_id=N` | `{telemetry, run_progress, batch_progress, live_turn, active_runs, resume_queue}` |
+| `GET` | `/api/poll` | Combined telemetry + progress | `?active_run_id=N` | `{telemetry, run_progress, batch_progress, live_turn, active_runs, resume_queue, docker_notice}` |
 | `GET` | `/api/poll/stream` | Same as `/poll` as SSE stream (3s heartbeat) | `?active_run_id=N` | `text/event-stream` |
 | `POST` | `/api/run/{id}/pause` | Pause a run | — | `{status}` |
 | `POST` | `/api/run/{id}/resume` | Resume a run — starts immediately only when idle, otherwise queued FIFO and started when the active run finishes | `ResumeRequest` | `{status}` |
@@ -24,7 +24,9 @@
 | `POST` | `/api/run/{id}/cancel-resume` | Cancel a queued run (never auto-starts; restores a visible, resumable status — PAUSED if it never started) | — | `{status}` (404 missing, 409 not queued) |
 | `POST` | `/api/resume-queue/{id}/move` | Move a queued run up/down in the FIFO queue | `{direction: "up" \| "down"}` | `{status}` (409 not queued / at edge) |
 | `POST` | `/api/run/{id}/halt` | Halt a run (resumable later via resume) | — | `{status}` |
-| `POST` | `/api/run/{id}/retry-failed` | Re-run only the failed samples of the run itself, in place (HTTP 201; 409 wrong state / no failures / unknown failure type / runtime-generated benchmark) | Optional `{api_url, api_key, only_skipped?, failure_types?}` (see below) | `{run_id, parent_run_id (null), retried, message}` |
+| `POST` | `/api/run/{id}/retry-failed` | Re-run only the failed samples of the run itself, in place (HTTP 201; 409 wrong state / no failures / unknown failure type / runtime-generated benchmark) | Optional `{api_url, api_key, only_skipped?, failure_types?, max_completion_tokens?}` (see below) | `{run_id, parent_run_id (null), retried, message}` |
+| `GET` | `/api/run/{id}/rescore-preview` | Can this finished run be re-graded with current scorers? (no model calls) | — | `{benchmark, mode, reason, eligible, result_count, empty_count}` |
+| `POST` | `/api/run/{id}/rescore` | Re-grade the run's stored responses with current scorers, without calling the model (404 missing; 409 active/unsupported; sandbox benchmarks need Docker) | Optional `{dry_run?, max_samples?, include_skipped?}` | `{run_id, benchmark, mode, dry_run, include_skipped, status, reason, scored, changed, skipped_*, before_correct, after_correct, errors, diffs, scorer_rev}` |
 | `GET` | `/api/provider` | Saved default provider endpoint | — | `{url, set}` |
 | `POST` | `/api/provider` | Validate + probe + save default endpoint | `{url, api_key?}` (key probe-only) | `{url, reachable, latency_ms, models_loaded}` |
 | `GET` | `/api/provider/health` | Backend reachable? (`?api_url=` overrides default) | — | `{reachable, latency_ms, models_loaded, models}` |
@@ -73,10 +75,23 @@ Omit `api_url` to use the saved default provider (`POST /api/provider`); omit `a
 |-------|---------|
 | `failure_types` | Optional list of bucket names; omitted/`[]` retries **all** failures. Unknown names → HTTP 409 with the valid list. |
 | `only_skipped` | Legacy shortcut equivalent to `failure_types: ["skipped"]` (Docker-unavailable samples). |
+| `max_completion_tokens` | Optional one-shot generation budget for this retry pass (e.g. give truncated `no_answer` samples more room). The run's original budget is restored when the pass finalizes; values below 1 → HTTP 400. |
 
 Valid buckets (also the keys of `failure_breakdown` below): `repetition`, `skipped`, `no_answer`, `extraction`, `execution`, `wrong_answer`, `other`. A row maps to exactly one bucket; precedence is fixed (repetition → skipped → no_answer → extraction → execution → wrong_answer → other). `skipped` also matches historical rows whose error message names the Docker daemon/image.
 
-Equivalents: CLI `--failure-type TYPE` (repeatable) or `--failure-types "TYPE,TYPE"`; MCP `retry_failed_samples(run_id, failure_types=[...])`.
+Equivalents: CLI `--failure-type TYPE` (repeatable), `--failure-types "TYPE,TYPE"` or `--max-completion-tokens N`; MCP `retry_failed_samples(run_id, failure_types=[...], max_completion_tokens=N)`.
+
+### Rescore stored responses (no model calls)
+
+`POST /api/run/{id}/rescore` replays each stored response through the benchmark's current grading path. It is a different verb from a retry: a retry re-generates answers, a rescore only re-applies today's scoring rules (or Docker tests for stored code).
+
+| Field | Meaning |
+|-------|---------|
+| `dry_run` | Report the before/after diff without writing anything. |
+| `max_samples` | Grade only the first N stored rows. |
+| `include_skipped` | Also re-grade rows that were skipped because Docker was unavailable (their stored answer was never graded). Other skips, repetition and halted rows stay excluded. |
+
+Sandbox-mode benchmarks (HumanEval(+), BigCodeBench(×2), LiveCodeBench, LiveBench, CRUXEval, Aider Polyglot) need a usable `benchmax-sandbox` image; without Docker the endpoint returns `status: "skipped"` with a clear reason instead of failing. CLI: `py cli.py rescore-preview --run-id N` and `py cli.py rescore --run-id N [--dry-run] [--max-samples N] [--include-skipped]`.
 
 ## Data & Export
 
@@ -85,7 +100,7 @@ Equivalents: CLI `--failure-type TYPE` (repeatable) or `--failure-types "TYPE,TY
 | `GET` | `/api/runs` | List all runs (`?offset=N&limit=N`, limit capped at 500, `limit=0` = all) |
 | `GET` | `/api/runs/{id}` | Full run details + per-sample results (samples paginated via `?sample_offset=N&sample_limit=N`, `sample_limit=0` = all); includes `failure_breakdown` (counts per valid bucket above) and `failure_total` (sum) for the retry-by-type control |
 | `DELETE` | `/api/runs?run_ids=1,2` | Delete multiple runs (canonical path; empty/invalid IDs → HTTP 400) |
-| `GET` | `/api/runs/{id}/card` | Copy-paste Trusted Card block for a run |
+| `GET` | `/api/runs/{id}/card` | Copy-paste Trusted Card block for a run; the `Config:` line shows the quantization captured at run start (falls back to live LM Studio metadata, then `?`) |
 | `GET` | `/api/runs/{id}/telemetry` | Per-run hardware telemetry: sampled CPU/RAM/GPU/VRAM (5s), peak/raw stats + derived metrics (`tokens_per_gb_vram`, `avg_tps_per_gb_vram` — derived, not official). `max_points` 0=raw (cap 20,000), 50-2000, default 600. Old runs → `enabled:true` + empty series, HTTP 200 |
 | `GET` | `/api/runs/{id}/diff/{task_id}` | Side-by-side diff for a task |
 | `GET` | `/api/runs/{id}/depth-results` | Per-depth results for NIAHS runs |
@@ -105,10 +120,17 @@ Equivalents: CLI `--failure-type TYPE` (repeatable) or `--failure-types "TYPE,TY
 
 `GET /api/runs` rows and `GET /api/runs/{id}` include these observability columns alongside the usual stats:
 
-- **Run:** `Detection Off` (explicit loop-detection flag — filter detection-off runs for clean training data), `Queued At`, `Started At`, `Ended At`, `Termination Reason`, `Failed At Index`, `Error Class`, `Dataset SHA256`, `App Version`. Run details additionally expose `detection_off`, `termination_reason`, `started_at`, `ended_at`, `error_class`, `failed_at_index` and `run_meta` (app/Python/OS versions, scorer revision, dataset file/hash/count, effective config, model instance/quantization/context, network deltas, hardware peaks).
-- **Sample:** each `samples[]` row includes `Finish Reason`, `Error Category`, `Attempt`, `ITL p95 (ms)`, `Transport KB`, plus any `scoring_details` keys. The full `sample_meta` (raw API usage, response id/model/created, inter-token latency percentiles, token split, HTTP/SSE/byte counters, raw SSE SHA-256, sanitized request messages, tool-call summaries, answer shape, anti-loop trigger, sandbox details, per-sample config) is included in exports and available in the stored `results.sample_meta_json` column.
+- **Run:** `Detection Off` (explicit loop-detection flag — filter detection-off runs for clean training data), `Queued At`, `Started At`, `Ended At`, `Termination Reason`, `Failed At Index`, `Error Class`, `Dataset SHA256`, `App Version`. Run details additionally expose `detection_off`, `termination_reason`, `started_at`, `ended_at`, `error_class`, `failed_at_index` and `run_meta` (app/Python/OS versions, scorer revision, dataset file/hash/count, effective config, model instance/quantization/context, network deltas, hardware peaks). `run_meta.model_quantization` is the quant captured at run start; `context_length_actual` is the model maximum and `context_length_loaded` is the context actually in use (both may differ, e.g. 262144 max vs 65536 loaded). `POST /api/connect` returns the provider's full model metadata keyed by model ID, including `quantization` (string or `{name, bits_per_weight}`) and `loaded_context_length` where available.
+
+- **Sample:** each `samples[]` row includes `Finish Reason`, `Error Category`, `Attempt`, `ITL p95 (ms)`, `Transport KB`, plus any `scoring_details` keys. The full `sample_meta` (raw API usage, response id/model/created, inter-token latency percentiles, token split, HTTP/SSE/byte counters, raw SSE SHA-256, sanitized request messages, tool-call summaries, answer shape, anti-loop trigger, sandbox details, per-sample config) is available in the stored `results.sample_meta_json` column (and the Sample Inspector); file exports include it except the duplicated request messages.
 
 Rows created before these fields existed have `Detection Off` backfilled from stored parameters; other observability fields are `null`/empty for historical runs.
+
+### Storage locations
+
+`GET /api/storage/locations` resolves the dataset, benchmark, custom-benchmark, records and database paths for the current install. `mode` is `source` (repo checkout) or `exe` (PyInstaller onefile, where bundled datasets live in the per-launch `_MEIPASS` folder and built-in benchmarks are compiled into the executable). Each entry in `locations` has `{key, label, path, exists, kind, note, file_count}`; `dataset_dirs` lists every folder the loader/installer searches. The Settings → Data → **Show storage locations** button renders this payload.
+
+`POST /api/storage/open` accepts a location `key` (never a path) and opens it in the OS file manager. Loopback only, and only for existing directories, so a LAN visitor cannot open folders on the server.
 
 ## Leaderboard
 
@@ -143,6 +165,8 @@ Rows created before these fields existed have `Detection Off` backfilled from st
 | `POST` | `/api/shutdown` | Shut down server (localhost only; the empty token is never accepted from LAN or from cross-origin browser pages — LAN clients must pass the admin token) |
 | `GET` | `/api/mcp/info` | MCP access info (mounted, endpoint, tool list, stdio/remote commands — for the Settings tab) |
 | `POST` | `/api/mcp/install` | Write/remove the `benchmax` entry in MCP client configs (loopback only) | `{clients?: ["all"|"claude"|"opencode"|"cursor"|"vscode"], url?, remote?, uninstall?}` | `{status, action, configs}` |
+| `GET` | `/api/storage/locations` | Resolved dataset/benchmark/records/database paths (source checkout or standalone .exe) |
+| `POST` | `/api/storage/open` | Open one of those folders in the OS file manager (loopback only; `{key}` body, never an arbitrary path) |
 | `GET` | `/api/auth/status` | LAN gate state (open — backing for the login screen) |
 | `POST` | `/api/auth/setup` | Set the LAN password (localhost only) |
 | `POST` | `/api/auth/login` | Verify LAN password, issue Bearer token |
@@ -193,7 +217,7 @@ py cli.py results --run-id 1 --json                        # Results as JSON
 | `shutdown` | Stop the server |
 | `version` | Show CLI version |
 | `connect --url URL` | Connect to LM Studio / API |
-| `benchmarks` | List all 35 benchmarks |
+| `benchmarks` | List all 36 benchmarks |
 | `datasets` | Show dataset install status |
 | `install-dataset NAME` | Install a benchmark dataset |
 | `install-all` | Install all missing datasets |
@@ -216,7 +240,9 @@ py cli.py results --run-id 1 --json                        # Results as JSON
 | `cancel-resume --run-id N` | Cancel a queued run (the run never auto-starts) |
 | `queue-move --run-id N --direction up\|down` | Move a queued run in the queue |
 | `halt --run-id N` | Halt a run |
-| `retry-failed --run-id N` | Re-run only the failed samples of a finished run in place — the same run is re-opened for just the failures and re-scored, no child run is created (`--api-url`/`--api-key` for cloud-backed parents; `--only-skipped` retries solely the Docker-unavailable skipped samples; `--failure-type TYPE` repeatable or `--failure-types "TYPE,TYPE"` select failure buckets: repetition, skipped, no_answer, extraction, execution, wrong_answer, other; `--wait` to block) |
+| `retry-failed --run-id N` | Re-run only the failed samples of a finished run in place — the same run is re-opened for just the failures and re-scored, no child run is created (`--api-url`/`--api-key` for cloud-backed parents; `--only-skipped` retries solely the Docker-unavailable skipped samples; `--failure-type TYPE` repeatable or `--failure-types "TYPE,TYPE"` select failure buckets: repetition, skipped, no_answer, extraction, execution, wrong_answer, other; `--max-completion-tokens N` overrides the generation budget for this pass; `--wait` to block) |
+| `rescore-preview --run-id N` | Check whether a finished run can be re-graded with current scorers |
+| `rescore --run-id N [--dry-run] [--max-samples N] [--include-skipped]` | Re-grade stored responses without calling the model; `--include-skipped` also grades Docker-unavailable skips |
 | `export --run-id N --format CSV` | Export results |
 | `export-selected --run-ids 1,2 --format CSV` | Export selected runs |
 | `export-batch --batch-id UUID` | Export batch results |

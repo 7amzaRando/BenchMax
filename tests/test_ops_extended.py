@@ -268,6 +268,37 @@ class TestExportBranches:
             if path and os.path.exists(path):
                 os.remove(path)
 
+    def test_export_dataframe_xlsx_streams_without_second_frame(self, monkeypatch):
+        """XLSX export converts row by row (write-only) and normalizes cells."""
+        import os
+        import pandas as pd
+        from openpyxl import load_workbook
+        from backend.ops.exports import _export_dataframe
+
+        df = pd.DataFrame([
+            {"a": 1, "b": "x", "c": float("nan"),
+             "d": pd.Timestamp("2026-01-02 03:04:05")},
+            {"a": 2, "b": "y", "c": 1.5, "d": pd.NaT},
+        ])
+
+        def _boom(self, *args, **kwargs):
+            raise AssertionError("XLSX export must not materialize a second DataFrame")
+
+        monkeypatch.setattr(pd.DataFrame, "map", _boom)
+        path, msg = _export_dataframe(df, "probe", "XLSX")
+        try:
+            assert path is not None and path.endswith(".xlsx")
+            rows = list(load_workbook(path).active.values)
+            assert rows[0] == ("a", "b", "c", "d")
+            assert rows[1][0] == 1 and rows[1][1] == "x"
+            assert rows[1][2] is None  # NaN -> empty cell
+            assert rows[1][3].year == 2026  # Timestamp -> datetime
+            assert rows[2][2] == 1.5
+            assert rows[2][3] is None  # NaT -> empty cell
+        finally:
+            if path and os.path.exists(path):
+                os.remove(path)
+
     def test_export_file_or_404_empty_raises_404(self):
         from fastapi import HTTPException
         from backend.api import _export_file_or_404

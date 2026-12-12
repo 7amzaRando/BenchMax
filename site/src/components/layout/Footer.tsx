@@ -3,7 +3,7 @@ import { Zap, Github, ExternalLink } from 'lucide-react'
 
 const FOOTER_LINKS: Record<string, { href: string; label: string; external?: boolean }[]> = {
   Product: [
-    { href: '/benchmarks/', label: '35 benchmarks' },
+    { href: '/benchmarks/', label: '36 benchmarks' },
     { href: '/features/', label: 'Features' },
     { href: '/results/', label: 'Results' },
   ],

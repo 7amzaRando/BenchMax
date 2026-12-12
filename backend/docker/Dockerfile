@@ -112,7 +112,19 @@ RUN pip install --no-cache-dir \
     xmltodict==1.0.4 xyzservices==2026.3.0 \
     && rm -rf /tmp/*
 
+# ─── NLTK data (BigCodeBench exercises use nltk corpora) ────────────────
+# Grading is network-isolated, so bake the resources instead of downloading
+# them at test time. This is the set the dataset references (stopwords) plus
+# the tokenizer/tagger data common nltk helpers need -- deliberately not
+# nltk 'all', which is multiple GB.
+RUN python -c "import nltk; [nltk.download(p, download_dir='/usr/local/share/nltk_data', quiet=True) for p in ['stopwords','punkt','punkt_tab','wordnet','omw-1.4','averaged_perceptron_tagger','averaged_perceptron_tagger_eng','words']]"
+
 ENV MPLBACKEND=Agg
+# Grading containers are read-only outside /workspace and /tmp. Point the
+# caches at the writable tmpfs so libraries that lazily download/write (NLTK
+# corpora, matplotlib config) behave like the official writable environment.
+ENV NLTK_DATA=/tmp/nltk_data
+ENV MPLCONFIGDIR=/tmp/matplotlib
 
 # ─── Catch2 single header (Aider Polyglot C++) — pinned to the v2.13.10 commit,
 #     SHA256-verified ─────────────────────────────────────────────────────

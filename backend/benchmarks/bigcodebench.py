@@ -1,11 +1,15 @@
 import logging
+import os
 import re
 import textwrap
 from typing import Dict, Any, List
 from backend.benchmarks.base import BaseBenchmark
 from backend.benchmarks.scoring import answer_text, NO_ANSWER_ERROR
 from backend.benchmarks.humaneval import extract_python_code
-from backend.sandbox.safe_executor import check_correctness_bigcodebench
+from backend.sandbox.safe_executor import (
+    SandboxUnavailableError,
+    check_correctness_bigcodebench,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -121,11 +125,18 @@ class BigCodeBenchBenchmark(BaseBenchmark):
 
         logger.info(f"Running {label} code execution for {task_id}")
         try:
-            timeout = min(10.0, max(5.0, 3.0 + len(extracted_code) / 500))
+            # Official untrusted_check: timeout = max(BIGCODEBENCH_TIMEOUT_PER_TASK
+            # or TIMEOUT_LIMIT(240), ground-truth time) + 1. We don't precompute
+            # per-task ground-truth times, so use the official 240s floor + 1.
+            # The old 5-10s cap failed correct solutions that take longer.
+            timeout = float(os.environ.get("BIGCODEBENCH_TIMEOUT_PER_TASK") or 241.0)
             result = check_correctness_bigcodebench(
                 code=extracted_code,
                 test_code=test_suite,
                 timeout=timeout,
+                # Official evaluation runs with network access. Accuracy is the
+                # priority here (user decision); the container is still the
+                # isolation boundary.
                 block_network=False,
             )
             correct = result["passed"]
@@ -134,7 +145,7 @@ class BigCodeBenchBenchmark(BaseBenchmark):
                 error_msg = "; ".join(d[:500] for d in result["details"][:3])[:1500]
             elif error_msg:
                 error_msg = error_msg[:1500]
-        except RuntimeError as e:
+        except SandboxUnavailableError as e:
             return self._result(prompt, generation, extracted_code=extracted_code,
                                 error_message=f"Skipped: {e}",
                                 scoring_details={**scoring, "skipped": True,

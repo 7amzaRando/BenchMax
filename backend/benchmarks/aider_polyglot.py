@@ -8,7 +8,7 @@ from typing import Dict, Any, List
 
 from backend.benchmarks.base import BaseBenchmark, resolve_data_file
 from backend.benchmarks.scoring import answer_text, NO_ANSWER_ERROR
-from backend.sandbox.safe_executor import check_correctness_aider
+from backend.sandbox.safe_executor import SandboxUnavailableError, check_correctness_aider
 from backend.sandbox.docker_executor import aider_sample_needs_network
 
 logger = logging.getLogger(__name__)
@@ -134,14 +134,23 @@ class AiderPolyglotBenchmark(BaseBenchmark):
             re.compile(r"```(.*?)```", re.DOTALL),
         ]
 
-        for pat in patterns:
+        tagged = patterns[0]
+        matches = [m for m in tagged.finditer(raw_text)
+                   if (m.group(tagged.groups) or "").strip()]
+        if matches:
+            # Last fenced block wins: models that iterate (partial fix, then
+            # the final complete file) must be graded on the final answer,
+            # matching zebralogic's last-block rule.
+            return matches[-1].group(tagged.groups).strip()
+
+        # Untagged fences are ambiguous: models often close with a plain
+        # fenced summary after the code. Prefer the LONGEST block (almost
+        # always the code) rather than the last one, which could be prose.
+        for pat in patterns[1:]:
             matches = [m for m in pat.finditer(raw_text)
                        if (m.group(pat.groups) or "").strip()]
             if matches:
-                # Last fenced block wins: models that iterate (partial fix,
-                # then the final complete file) must be graded on the final
-                # answer, matching zebralogic's last-block rule.
-                return matches[-1].group(pat.groups).strip()
+                return max(matches, key=lambda m: len(m.group(pat.groups))).group(pat.groups).strip()
 
         lines = raw_text.strip().split("\n")
         code_lines = []
@@ -183,6 +192,26 @@ class AiderPolyglotBenchmark(BaseBenchmark):
             "Output ONLY the edited file content (the complete file).",
         ]
         return "\n".join(parts)
+
+    @staticmethod
+    def _build_retry_prompt(sample: Dict[str, Any], edited_code: str,
+                            test_output: str) -> str:
+        """Second-attempt prompt.
+
+        Shows the model the code IT produced on attempt 1 (not the original
+        stub) plus the failure output, mirroring aider's in-conversation retry.
+        Re-deriving the fix from the untouched source lost the model's own
+        context and depressed pass_rate_2.
+        """
+        return (
+            f"The tests failed for `{sample.get('source_path', '')}`.\n"
+            f"Fix the code to pass all tests. Do not modify the tests.\n\n"
+            f"Instructions:\n{sample.get('instruction', '')}\n\n"
+            f"Your previous attempt (the current file content):\n"
+            f"```{sample.get('language', '')}\n{edited_code}\n```\n\n"
+            f"Test output:\n```\n{test_output}\n```\n\n"
+            f"Output ONLY the complete edited file content."
+        )
 
     async def evaluate_sample(self, sample: Dict[str, Any],
                               params: Dict[str, Any],
@@ -248,7 +277,7 @@ class AiderPolyglotBenchmark(BaseBenchmark):
                 sample, edited_code,
                 timeout=300,
             )
-        except RuntimeError as e:
+        except SandboxUnavailableError as e:
             # Docker unreachable: never graded — skip, don't fail.
             logger.warning("Aider %s: Docker unavailable mid-run (%s) — skipping",
                            sample.get("source_path", ""), e)
@@ -281,15 +310,7 @@ class AiderPolyglotBenchmark(BaseBenchmark):
 
         test_output = (tr.get("stdout", "") + "\n" + tr.get("stderr", ""))[:3000]
 
-        retry_prompt = (
-            f"The tests failed for `{sample.get('source_path', '')}`.\n"
-            f"Fix the code to pass all tests.\n\n"
-            f"Instructions:\n{sample.get('instruction', '')}\n\n"
-            f"Source code:\n"
-            f"```{sample.get('language', '')}\n{sample.get('source_code', '')}\n```\n\n"
-            f"Test output:\n```\n{test_output}\n```\n\n"
-            f"Output ONLY the edited file content."
-        )
+        retry_prompt = self._build_retry_prompt(sample, edited_code, test_output)
 
         gen2 = await self.client.generate_completion(
             prompt=retry_prompt,
@@ -318,7 +339,7 @@ class AiderPolyglotBenchmark(BaseBenchmark):
                 sample, edited_code2,
                 timeout=300,
             )
-        except RuntimeError as e:
+        except SandboxUnavailableError as e:
             logger.warning("Aider %s (retry): Docker unavailable (%s) — skipping",
                            sample.get("source_path", ""), e)
             return {

@@ -44,7 +44,7 @@ export default function GettingStartedPage() {
           {[
             { k: 'Python 3.11+', v: 'Backend runtime' },
             { k: 'Node.js 18+', v: 'Frontend build' },
-            { k: 'Docker Desktop', v: 'For 6 code benchmarks (benchmax-sandbox)' },
+            { k: 'Docker Desktop', v: 'For 6 code benchmarks (benchmax-sandbox) + native Aider harness' },
             { k: 'API endpoint', v: 'LM Studio / Ollama / OpenAI / any OpenAI-compatible' },
           ].map(r => (
             <div key={r.k} className="rounded-xl bg-card border border-border p-4">
@@ -53,7 +53,7 @@ export default function GettingStartedPage() {
             </div>
           ))}
         </div>
-        <p className="text-xs text-muted-fg mt-3">Without Docker, 29 benchmarks run fully. The 6 code benchmarks (HumanEval, HumanEval+, BigCodeBench ×2, LiveCodeBench, Aider Polyglot) return a clear error with build instructions. LiveBench and CRUXEval need the sandbox only for part of the run.</p>
+        <p className="text-xs text-muted-fg mt-3">Without Docker, 29 benchmarks run fully. The 6 code benchmarks (HumanEval, HumanEval+, BigCodeBench ×2, LiveCodeBench, Aider Polyglot) return a clear error with build instructions. BigCodeBench grades with network access to match the official harness. LiveBench and CRUXEval need the sandbox only for part of the run.</p>
       </div>
 
       <div className="space-y-8 mb-10">

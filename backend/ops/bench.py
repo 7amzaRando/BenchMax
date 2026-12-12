@@ -11,6 +11,50 @@ from backend.lm_studio.client import _clamp_stream_opts
 
 logger = logging.getLogger(__name__)
 
+# HumanEval and HumanEval+ ask the model the same 164 questions. Selecting
+# either starts one generation pass and grades the same completions with both
+# suites (see backend.benchmarks.humaneval_shared). Keep this map as the single
+# source of truth for which names form a pair.
+HUMANEVAL_PAIR = {"HumanEval": "HumanEval+", "HumanEval+": "HumanEval"}
+
+
+def expand_paired_benchmarks(names: list[str]) -> list[str]:
+    """Expand a user selection so a HumanEval pair appears exactly once.
+
+    The first selected member stays first (it is the run the user asked for);
+    its companion follows immediately so batch/queue chaining can reuse the
+    generations from that first pass. Repeating either member does not create
+    a third or fourth run.
+    """
+    expanded: list[str] = []
+    seen_pairs: set[frozenset[str]] = set()
+    seen_others: set[str] = set()
+    for name in names:
+        if name in HUMANEVAL_PAIR:
+            pair = frozenset((name, HUMANEVAL_PAIR[name]))
+            if pair in seen_pairs:
+                continue
+            seen_pairs.add(pair)
+            expanded.append(name)
+            expanded.append(HUMANEVAL_PAIR[name])
+        elif name not in seen_others:
+            seen_others.add(name)
+            expanded.append(name)
+    return expanded
+
+
+def paired_role_map(names: list[str]) -> dict[str, str]:
+    """Map each HumanEval pair member in ``names`` to ``primary``/``secondary``."""
+    roles: dict[str, str] = {}
+    for name in names:
+        pair = HUMANEVAL_PAIR.get(name)
+        # First member seen wins, so the user's choice stays the primary run.
+        if pair and name not in roles and pair not in roles:
+            roles[name] = "primary"
+            roles[pair] = "secondary"
+    return roles
+
+
 BENCHMARK_CLASSES = {
     "HumanEval": ("backend.benchmarks.humaneval", "HumanEvalBenchmark"),
     "HumanEval+": ("backend.benchmarks.humaneval_plus", "HumanEvalPlusBenchmark"),
@@ -22,6 +66,7 @@ BENCHMARK_CLASSES = {
     "BFCL": ("backend.benchmarks.bfcl", "BFCLBenchmark"),
     "UncensorBench": ("backend.benchmarks.uncensor", "UncensorBenchBenchmark"),
     "Aider Polyglot": ("backend.benchmarks.aider_polyglot", "AiderPolyglotBenchmark"),
+    "Aider Polyglot (Native)": ("backend.benchmarks.aider_native", "AiderNativeBenchmark"),
     "MMMU-Pro": ("backend.benchmarks.mmmu_pro", "MMMUProBenchmark"),
     "LiveBench": ("backend.benchmarks.livebench", "LiveBenchBenchmark"),
     "LiveCodeBench": ("backend.benchmarks.livecodebench", "LiveCodeBenchBenchmark"),

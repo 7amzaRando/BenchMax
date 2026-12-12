@@ -635,6 +635,45 @@ class TestRetryInPlaceFinalize:
             assert all(r.correct for r in rows)     # old failures replaced
 
 
+    def test_max_token_override_is_one_shot(self):
+        from backend.ops.lifecycle import retry_failed_samples
+        from backend.benchmarks.base import BaseBenchmark
+
+        rid = _seed_parent(["t/1"], ok_ids=["t/0"],
+                           params={"max_completion_tokens": 2048})
+
+        class FakeBench(BaseBenchmark):
+            def load_dataset(self):
+                return list(TestRetryInPlaceFinalize._dataset(2))
+
+            async def evaluate_sample(self, sample, params, model_name):
+                return {"prompt": "q", "raw_response": "r", "extracted_code": "",
+                        "correct": True, "error_message": "",
+                        "elapsed_time": 0.1, "tps": 1.0, "ttft": 0.1,
+                        "thinking_tokens": 0, "response_tokens": 1}
+
+        with patch("backend.ops.lifecycle._start_benchmark_thread", return_value=None):
+            retry_failed_samples(rid, max_completion_tokens=16384)
+
+        with get_db() as db:
+            params = db.query(Run).filter(Run.id == rid).first().get_parameters()
+            assert params["max_completion_tokens"] == 16384
+            assert params["retry_original_max_completion_tokens"] == 2048
+
+        import backend.database as dbmod
+        sess = dbmod.SessionLocal()
+        try:
+            bench = FakeBench(sess, MagicMock())
+            asyncio.run(bench.run_evaluation(rid, params))
+        finally:
+            sess.close()
+
+        with get_db() as db:
+            params = db.query(Run).filter(Run.id == rid).first().get_parameters()
+            assert params["max_completion_tokens"] == 2048   # restored
+            assert "retry_original_max_completion_tokens" not in params
+
+
 class TestEffectiveStats:
     def test_parent_plus_child_merges(self):
         # Legacy child runs (created before the in-place redesign) still merge.
@@ -767,6 +806,22 @@ class TestRetryAPI:
         assert niahs and niahs[0]["runtime_generated"] is True
         human = [b for b in resp.json()["benchmarks"] if b["name"] == "HumanEval"]
         assert human and human[0]["runtime_generated"] is False
+
+    async def test_201_max_completion_tokens_override(self, client, monkeypatch):
+        parent = _seed_parent(["t/f"])
+        monkeypatch.setattr("backend.ops.lifecycle._start_benchmark_thread", MagicMock())
+        resp = await client.post(f"/api/run/{parent}/retry-failed",
+                                 json={"max_completion_tokens": 16384})
+        assert resp.status_code == 201
+        with get_db() as db:
+            params = db.query(Run).filter(Run.id == parent).first().get_parameters()
+        assert params["max_completion_tokens"] == 16384
+
+    async def test_400_bad_max_completion_tokens(self, client):
+        parent = _seed_parent(["t/f"])
+        resp = await client.post(f"/api/run/{parent}/retry-failed",
+                                 json={"max_completion_tokens": 0})
+        assert resp.status_code == 400
 
     async def test_201_failure_types_repetition(self, client, monkeypatch):
         rid = _make_run(status="COMPLETED", current_index=4, total_samples=4)

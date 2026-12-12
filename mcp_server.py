@@ -91,7 +91,8 @@ def control_run(run_id: int, action: str) -> dict:
 @mcp.tool()
 def retry_failed_samples(run_id: int, api_url: str = "", api_key: str = "",
                          only_skipped: bool = False,
-                         failure_types: list[str] | None = None) -> dict:
+                         failure_types: list[str] | None = None,
+                         max_completion_tokens: int | None = None) -> dict:
     """Re-run only the failed samples of a finished run, in place.
     The same run is re-opened for just the failed samples and re-scored — no
     child run is created; history/leaderboard/stats reflect the retry
@@ -100,10 +101,14 @@ def retry_failed_samples(run_id: int, api_url: str = "", api_key: str = "",
     only_skipped=True retries solely the Docker-unavailable skipped samples,
     not genuine failures. failure_types narrows the retry to one or more
     classes: repetition, skipped, no_answer, extraction, execution,
-    wrong_answer, other (omit for all failed)."""
+    wrong_answer, other (omit for all failed). max_completion_tokens overrides
+    the generation budget for this pass only (e.g. retry truncated no-answer
+    samples with more room)."""
     body = {"api_url": api_url, "api_key": api_key, "only_skipped": only_skipped}
     if failure_types:
         body["failure_types"] = failure_types
+    if max_completion_tokens is not None:
+        body["max_completion_tokens"] = max_completion_tokens
     return _api("POST", f"/api/run/{run_id}/retry-failed", body=body)
 
 
@@ -199,22 +204,114 @@ def check_endpoint_health(api_url: str = "") -> dict:
 
 
 @mcp.tool()
-def register_webhook(url: str) -> dict:
-    """POST this URL (JSON) whenever a run hits COMPLETED/FAILED/HALTED,
-    so you don't have to poll get_status. Returns an id."""
-    return _api("POST", "/api/webhooks", {"url": url})
+def register_webhook(url: str, events: str = "") -> dict:
+    """POST this URL (JSON) when runs finish. Pass a comma-separated list of
+    events to also receive run.progress / run.started / run.paused etc.; the
+    default is completion only (legacy behavior). Returns an id."""
+    body: dict = {"url": url}
+    if events:
+        body["events"] = [e.strip() for e in events.split(",") if e.strip()]
+    return _api("POST", "/api/webhooks", body)
 
 
 @mcp.tool()
 def list_webhooks() -> dict:
-    """List registered run-completion webhooks."""
+    """List registered webhooks (URLs masked) with their event subscriptions."""
     return _api("GET", "/api/webhooks")
 
 
 @mcp.tool()
+def list_webhook_events() -> dict:
+    """Catalog of event ids a webhook can subscribe to."""
+    return _api("GET", "/api/webhooks/events")
+
+
+@mcp.tool()
+def set_webhook_events(hook_id: str, events: str) -> dict:
+    """Replace a webhook's subscriptions with a comma-separated event list."""
+    return _api("PATCH", f"/api/webhooks/{hook_id}",
+                body={"events": [e.strip() for e in events.split(",") if e.strip()]})
+
+
+@mcp.tool()
 def delete_webhook(hook_id: str) -> dict:
-    """Remove a run-completion webhook by id."""
+    """Remove a webhook by id."""
     return _api("DELETE", f"/api/webhooks/{hook_id}")
+
+
+# — Rescore / sample inspector —
+
+@mcp.tool()
+def rescore_preview(run_id: int) -> dict:
+    """Check whether a finished run can be re-graded with current scorers."""
+    return _api("GET", f"/api/run/{run_id}/rescore-preview")
+
+
+@mcp.tool()
+def rescore_run(run_id: int, dry_run: bool = False, include_skipped: bool = False) -> dict:
+    """Re-grade a finished run's stored responses WITHOUT calling the model.
+    dry_run=True reports the diff without writing. include_skipped also
+    re-grades Docker-unavailable skips (stored answers that were never graded).
+    Best after a scorer fix."""
+    return _api("POST", f"/api/run/{run_id}/rescore",
+                body={"dry_run": dry_run, "include_skipped": include_skipped})
+
+
+@mcp.tool()
+def sample_meta(run_id: int, sample_id: int) -> dict:
+    """Full stored metadata for one sample: usage, ITL, token split, tool calls,
+    anti-loop trigger, request messages, scoring details."""
+    return _api("GET", f"/api/runs/{run_id}/samples/{sample_id}/meta")
+
+
+# — Data maintenance —
+
+@mcp.tool()
+def maintenance_overview() -> dict:
+    """Read-only local storage footprint: DB, backups, exports, HF cache,
+    Loop Lab traces. Safe to call at any time."""
+    return _api("GET", "/api/maintenance/overview")
+
+
+@mcp.tool()
+def run_maintenance(action: str, dry_run: bool = True, confirm: bool = False,
+                    keep: int = 50) -> dict:
+    """Preview or run one maintenance action: vacuum, prune_exports,
+    prune_backups, hf_prune, looplab_cleanup. Destructive actions need
+    confirm=True; previews are the default."""
+    return _api("POST", f"/api/maintenance/{action}",
+                body={"dry_run": dry_run, "confirm": confirm, "keep": keep})
+
+
+# — Scheduled runs —
+
+@mcp.tool()
+def list_schedules() -> dict:
+    """List cron-scheduled benchmark runs."""
+    return _api("GET", "/api/schedules")
+
+
+@mcp.tool()
+def create_schedule(model: str, benchmark: str, cron: str,
+                    name: str = "", tz: str = "UTC") -> dict:
+    """Create a recurring run. cron is a 5-field expression, e.g. '0 9 * * 1-5'.
+    API keys are never stored — scheduled runs use the local/default provider."""
+    return _api("POST", "/api/schedules", body={
+        "name": name or None, "model": model, "benchmark": benchmark,
+        "cron": cron, "tz": tz,
+    })
+
+
+@mcp.tool()
+def delete_schedule(schedule_id: int) -> dict:
+    """Delete a scheduled run by id."""
+    return _api("DELETE", f"/api/schedules/{schedule_id}")
+
+
+@mcp.tool()
+def run_schedule_now(schedule_id: int) -> dict:
+    """Trigger a scheduled run immediately without changing its cron timing."""
+    return _api("POST", f"/api/schedules/{schedule_id}/run-now")
 
 
 if __name__ == "__main__":

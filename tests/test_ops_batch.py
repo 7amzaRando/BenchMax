@@ -84,7 +84,7 @@ class TestModelQueue:
                 [("m", ["MMLU-Pro"])], "http://127.0.0.1:1234/v1", quick_test=True)
         assert len(qid) == 36 and "1 model(s), 1 benchmark(s)" in msg
         assert captured.get("started") is True
-        assert captured["args"][0] == qid
+        assert captured["args"][0].queue_id == qid
 
     def test_halt_idle(self):
         from backend.operations import halt_model_queue
@@ -303,3 +303,68 @@ class TestTrustedCard:
         assert "[quick-test]" in card["text"]
         assert "(2/2," in card["text"]
         assert "Test GPU" in card["hardware"]
+
+    def test_live_v1_object_quantization(self):
+        """New native API returns quantization as {name, bits_per_weight}."""
+        from backend.operations import build_trusted_card
+        rid = _seed_run(model="ornith-1.5-9b", results=2)
+        fake_metrics = {"gpu_name": "Test GPU", "vram_total_mb": 8192,
+                        "ram_total_gb": 32.0}
+        live = (
+            {"quantization": "Q4_K_M", "publisher": "p", "arch": "qwen35"},
+            {"display_name": "Ornith 1.5 9B", "architecture": "qwen35",
+             "quantization": {"name": "Q5_K_M", "bits_per_weight": 5},
+             "max_context_length": 262144,
+             "loaded_instances": [{"config": {"context_length": 65536}}]},
+        )
+
+        def _live(coro):
+            coro.close()
+            return live
+
+        with patch("backend.ops.exports._run_async", side_effect=_live), \
+             patch("backend.ops.exports.get_system_metrics", return_value=fake_metrics):
+            card = build_trusted_card(rid)
+        assert card["quant"] == "Q5_K_M"
+        assert "| Q5_K_M |" in card["text"]
+        assert "262k max / 66k loaded" in card["text"]
+
+    def test_stored_quantization_survives_offline(self):
+        """Historical run keeps its quant/loaded context after the model unloads."""
+        from backend.database import Run, get_db
+        from backend.operations import build_trusted_card
+        rid = _seed_run(model="m", results=2)
+        with get_db() as db:
+            run = db.query(Run).filter(Run.id == rid).one()
+            run.set_meta({"model_quantization": "Q6_K", "context_length_loaded": 65536})
+            db.commit()
+
+        def _offline(coro):
+            coro.close()
+            raise RuntimeError("offline")
+
+        with patch("backend.ops.exports._run_async", side_effect=_offline), \
+             patch("backend.ops.exports.get_system_metrics", return_value={"gpu_name": "Test GPU"}):
+            card = build_trusted_card(rid)
+        assert card["quant"] == "Q6_K"
+        assert "| Q6_K |" in card["text"]
+        assert card["loaded_context"] == 65536
+
+    def test_stored_quantization_wins_over_live(self):
+        from backend.database import Run, get_db
+        from backend.operations import build_trusted_card
+        rid = _seed_run(results=2)
+        with get_db() as db:
+            run = db.query(Run).filter(Run.id == rid).one()
+            run.set_meta({"model_quantization": "Q8_0"})
+            db.commit()
+        live = ({"quantization": "Q4_K_M"}, {"quantization": {"name": "Q5_K_M"}})
+
+        def _live(coro):
+            coro.close()
+            return live
+
+        with patch("backend.ops.exports._run_async", side_effect=_live), \
+             patch("backend.ops.exports.get_system_metrics", return_value={"gpu_name": "Test GPU"}):
+            card = build_trusted_card(rid)
+        assert card["quant"] == "Q8_0"

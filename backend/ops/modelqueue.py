@@ -29,6 +29,9 @@ from backend.ops.bench import (
     _make_client,
     _run_async,
     benchmark_exists,
+    expand_paired_benchmarks,
+    paired_role_map,
+    HUMANEVAL_PAIR,
 )
 from backend.ops.stats import (
     _build_token_stats_str,
@@ -106,16 +109,216 @@ class _QueueConfig:
     context_length: Optional[int] = None
     stream_timeout: Optional[float] = None
     stream_retries: Optional[int] = None
+    # Restart resume: skip earlier models/benchmarks and reuse staged run rows.
+    resume: bool = False
+    start_model_index: int = 0
+    start_benchmark_index: int = 0
+
+
+# Statuses that mean "unfinished": a persisted row left in one of these at
+# startup is an interrupted queue that can be resumed.
+_QUEUE_TERMINAL_STATUSES = frozenset({"completed", "halted", "failed"})
+_QUEUE_MAX_ROWS = 20  # bounded history; older terminal rows are pruned
+
+
+def _queue_definition(cfg: _QueueConfig) -> dict:
+    """Persistable definition of a queue. Never contains the api_key."""
+    return {
+        "model_benchmarks": [[m, list(b)] for m, b in cfg.model_benchmarks],
+        "config": {
+            "api_url": cfg.api_url,
+            "temp": cfg.temp,
+            "max_tokens": cfg.max_tokens,
+            "sys_prompt": cfg.sys_prompt,
+            "quick_test": cfg.quick_test,
+            "disable_rep_detection": cfg.disable_rep_detection,
+            "context_length": cfg.context_length,
+            "stream_timeout": cfg.stream_timeout,
+            "stream_retries": cfg.stream_retries,
+        },
+    }
+
+
+def _persist_queue(cfg: _QueueConfig, *, model_index: Optional[int] = None,
+                   benchmark_index: Optional[int] = None,
+                   status: Optional[str] = None) -> None:
+    """Create/update the durable checkpoint row for ``cfg.queue_id``.
+
+    Best effort: a checkpoint failure is logged but never kills a running
+    queue (the in-memory state remains authoritative for this process).
+    """
+    from backend.database import ModelQueue
+
+    try:
+        with get_db() as db:
+            row = db.query(ModelQueue).filter(ModelQueue.queue_id == cfg.queue_id).first()
+            if row is None:
+                row = ModelQueue(queue_id=cfg.queue_id,
+                                 definition_json=json.dumps(_queue_definition(cfg)))
+                db.add(row)
+            if model_index is not None:
+                row.current_model_index = int(model_index)
+            if benchmark_index is not None:
+                row.current_benchmark_index = int(benchmark_index)
+            if status is not None:
+                row.status = status
+            db.commit()
+    except Exception:
+        logger.warning("Model queue checkpoint failed (queue %s)", cfg.queue_id, exc_info=True)
+
+
+def _persist_queue_terminal(queue_id: str, status: str) -> None:
+    """Record the terminal status and keep the checkpoint table bounded."""
+    from backend.database import ModelQueue
+
+    try:
+        with get_db() as db:
+            row = db.query(ModelQueue).filter(ModelQueue.queue_id == queue_id).first()
+            if row is not None:
+                row.status = status
+            stale = (db.query(ModelQueue)
+                     .order_by(ModelQueue.updated_at.desc())
+                     .offset(_QUEUE_MAX_ROWS).all())
+            for old in stale:
+                db.delete(old)
+            db.commit()
+    except Exception:
+        logger.warning("Model queue terminal checkpoint failed (queue %s)", queue_id, exc_info=True)
+
+
+def restore_interrupted_model_queues() -> bool:
+    """Rehydrate the newest unfinished queue after a restart.
+
+    Called from the app lifespan BEFORE the stale-run sweep so the queue's
+    interrupted RUNNING rows are marked PAUSED (resumable) instead of FAILED.
+    Returns True when a queue was restored and can be resumed.
+    """
+    from backend.database import ModelQueue, Run
+
+    try:
+        with get_db() as db:
+            row = (db.query(ModelQueue)
+                   .filter(ModelQueue.status.notin_(list(_QUEUE_TERMINAL_STATUSES)))
+                   .order_by(ModelQueue.updated_at.desc()).first())
+            if row is None:
+                return False
+            try:
+                definition = json.loads(row.definition_json)
+                model_benchmarks = [(str(m), list(b))
+                                    for m, b in definition["model_benchmarks"]]
+            except (TypeError, ValueError, KeyError) as exc:
+                logger.warning(
+                    "Model queue %s: unreadable definition (%s) — discarding.",
+                    row.queue_id, exc)
+                row.status = "failed"
+                db.commit()
+                return False
+            # Keep the queue's rows resumable: the sweep below marks RUNNING
+            # rows FAILED (server_restart), which would lose the queue's pass.
+            for rec in db.query(Run).filter(Run.batch_id == row.queue_id).all():
+                if rec.status == "RUNNING":
+                    rec.status = "PAUSED"
+                    rec.termination_reason = "server_restart"
+            row.status = "interrupted"
+            db.commit()
+            queue_id = row.queue_id
+            start_mi = int(row.current_model_index or 0)
+            start_bi = int(row.current_benchmark_index or 0)
+    except Exception:
+        logger.warning("Model queue restore failed (non-fatal)", exc_info=True)
+        return False
+
+    with _model_queue_lock:
+        _model_queue_state.clear()
+        _model_queue_state.update(_fresh_model_queue_state(queue_id, model_benchmarks))
+        _model_queue_state.update({
+            "current_model_index": start_mi,
+            # "interrupted" is deliberately NOT a live status: the queue is
+            # not running, so resume_model_queue() (and halt) can act on it.
+            "status": "interrupted",
+            "message": "Interrupted queue restored — waiting to resume…",
+        })
+    logger.warning("Restored interrupted model queue %s at model %d/%d (resume to continue).",
+                   queue_id, start_mi + 1, len(model_benchmarks))
+    return True
+
+
+def resume_model_queue(api_key: str = "") -> tuple[str, str]:
+    """Resume the interrupted queue from its persisted checkpoint.
+
+    Provider API keys are never persisted, so a resumed queue relies on the
+    locally connected provider unless ``api_key`` is supplied here (it stays
+    in memory only).
+    """
+    from backend.database import ModelQueue
+
+    if _state.model_queue_is_live():
+        return "", "A model queue is already running. Halt it first."
+    try:
+        with get_db() as db:
+            row = (db.query(ModelQueue)
+                   .filter(ModelQueue.status == "interrupted")
+                   .order_by(ModelQueue.updated_at.desc()).first())
+            if row is None:
+                return "", "No interrupted model queue to resume."
+            definition = json.loads(row.definition_json)
+            queue_id = row.queue_id
+            start_mi = int(row.current_model_index or 0)
+            start_bi = int(row.current_benchmark_index or 0)
+    except (TypeError, ValueError) as exc:
+        return "", f"Interrupted queue definition is unreadable: {exc}"
+
+    cfg = _QueueConfig(
+        queue_id=queue_id,
+        model_benchmarks=[(str(m), list(b)) for m, b in definition["model_benchmarks"]],
+        api_url=str((definition.get("config") or {}).get("api_url") or ""),
+        api_key=api_key or "",
+        temp=(definition.get("config") or {}).get("temp", 0.0),
+        max_tokens=(definition.get("config") or {}).get("max_tokens", 2048),
+        sys_prompt=(definition.get("config") or {}).get("sys_prompt", ""),
+        quick_test=bool((definition.get("config") or {}).get("quick_test", False)),
+        disable_rep_detection=bool(
+            (definition.get("config") or {}).get("disable_rep_detection", False)),
+        context_length=(definition.get("config") or {}).get("context_length"),
+        stream_timeout=(definition.get("config") or {}).get("stream_timeout"),
+        stream_retries=(definition.get("config") or {}).get("stream_retries"),
+        resume=True,
+        start_model_index=start_mi,
+        start_benchmark_index=start_bi,
+    )
+    with _model_queue_lock:
+        _model_queue_state.clear()
+        fresh = _fresh_model_queue_state(queue_id, cfg.model_benchmarks)
+        fresh["current_model_index"] = start_mi
+        fresh["status"] = "pending"
+        fresh["message"] = "Resuming interrupted queue…"
+        _model_queue_state.update(fresh)
+
+    thread = threading.Thread(
+        target=_run_model_queue_worker, args=(cfg,), daemon=True)
+    thread.start()
+    note = "" if api_key else " (provider key not persisted; using local connection)"
+    return queue_id, (
+        f"Model queue resumed from model {start_mi + 1}/{len(cfg.model_benchmarks)}"
+        f", benchmark {start_bi + 1}.{note}")
 
 
 def _queue_wait_for_idle() -> None:
-    """Wait until no benchmark thread is active; halting works while waiting."""
+    """Wait until no benchmark thread is active; halting works while waiting.
+
+    The idle check runs under ``_resume_drain_lock``, the same lock a finishing
+    benchmark thread holds across its self-pop + batch chain + resume drain.
+    Without it, this loop could see the empty window between a finishing
+    thread's pop and the chained thread's registration and start loading the
+    next model while a chained benchmark is about to run.
+    """
     with _model_queue_lock:
         _model_queue_state["status"] = "pending"
         _model_queue_state["message"] = "Waiting for the active run to finish…"
     while True:
-        with _state._active_threads_lock:
-            idle = not _state._active_threads
+        with _state._resume_drain_lock:
+            with _state._active_threads_lock:
+                idle = not _state._active_threads
         if idle or _queue_halted():
             break
         time.sleep(1)
@@ -147,10 +350,27 @@ def _queue_load_model(client, model_id: str) -> bool:
 
 
 def _stage_model_runs(cfg: _QueueConfig, model_id: str, benches: list[str]) -> list[int]:
-    """Create one PENDING Run row per benchmark on this model (batch_id = queue id)."""
+    """Create (or reuse) one Run row per benchmark on this model.
+
+    Idempotent per (queue_id, model, benchmark): a resumed queue finds the
+    rows the interrupted pass already staged and reuses their ids instead of
+    duplicating the work.
+    """
+    roles = paired_role_map(benches)
+    pair_token = f"{cfg.queue_id}:{model_id}" if roles else None
+    primary_ids: dict[str, int] = {}
     with get_db() as db:
         run_ids_for_model = []
         for bn in benches:
+            existing = (db.query(Run)
+                        .filter(Run.batch_id == cfg.queue_id,
+                                Run.model_name == model_id,
+                                Run.benchmark_name == bn)
+                        .order_by(Run.id).first())
+            if existing is not None:
+                primary_ids.setdefault(bn, existing.id)
+                run_ids_for_model.append(existing.id)
+                continue
             mparams = _build_run_params(
                 cfg.api_url, cfg.max_tokens, cfg.sys_prompt, cfg.temp, cfg.quick_test,
                 cfg.disable_rep_detection, cfg.context_length, cfg.stream_timeout, cfg.stream_retries,
@@ -159,6 +379,11 @@ def _stage_model_runs(cfg: _QueueConfig, model_id: str, benches: list[str]) -> l
             # resume loads/unloads the right model (the queue itself
             # is gone by then and cannot do it).
             mparams["model_queue"] = True
+            if roles and bn in roles:
+                mparams["_he_pair_token"] = pair_token
+                mparams["_he_pair_role"] = roles[bn]
+                if roles[bn] == "secondary":
+                    mparams["_he_pair_primary_id"] = primary_ids.get(HUMANEVAL_PAIR[bn])
             run = Run(
                 model_name=model_id,
                 benchmark_name=bn,
@@ -169,6 +394,7 @@ def _stage_model_runs(cfg: _QueueConfig, model_id: str, benches: list[str]) -> l
             db.add(run)
             db.commit()
             db.refresh(run)
+            primary_ids.setdefault(bn, run.id)
             run_ids_for_model.append(run.id)
     return run_ids_for_model
 
@@ -281,6 +507,14 @@ def _cleanup_queue(cfg: _QueueConfig, client) -> None:
     # (the worker may mutate it concurrently while we decide what to do).
     with _model_queue_lock:
         _final_state = dict(_model_queue_state)
+    # Record the terminal outcome durably before any state reset below.
+    _persist_queue_terminal(
+        queue_id,
+        "halted" if _queue_halted()
+        else _final_state.get("status")
+        if _final_state.get("status") in _QUEUE_TERMINAL_STATUSES
+        else "failed",
+    )
     # Halt cleanup: unload current model, reset global state
     if _queue_halted():
         model_to_unload = None
@@ -378,13 +612,41 @@ def _run_model_queue_in_thread(
     ))
 
 
+def _prepare_queued_run(run_id: int) -> bool:
+    """Make a leftover queue run runnable again; False when nothing to run.
+
+    After a restart the queue's runs can be PAUSED (interrupted), FAILED
+    (older sweep) or PENDING. ``_open_run()`` refuses anything but PENDING, so
+    a resumed queue resets them. COMPLETED and HALTED rows are left alone: a
+    halt means the user stopped the queue.
+    """
+    with get_db() as db:
+        rec = db.query(Run).filter(Run.id == run_id).first()
+        if rec is None or rec.status in ("COMPLETED", "HALTED"):
+            return False
+        if rec.status != "PENDING":
+            rec.status = "PENDING"
+            rec.termination_reason = None
+            db.commit()
+        return True
+
+
 def _run_model_queue_worker(cfg: _QueueConfig) -> None:
     """Load → run benchmarks → unload for every model, sequentially."""
     client = _make_client(cfg.api_url, cfg.api_key)
 
     with _model_queue_lock:
         _model_queue_state.clear()
-        _model_queue_state.update(_fresh_model_queue_state(cfg.queue_id, cfg.model_benchmarks))
+        fresh = _fresh_model_queue_state(cfg.queue_id, cfg.model_benchmarks)
+        if cfg.resume:
+            fresh.update({
+                "current_model_index": cfg.start_model_index,
+                "status": "pending",
+                "message": "Resuming interrupted queue…",
+            })
+        _model_queue_state.update(fresh)
+    _persist_queue(cfg, model_index=cfg.start_model_index,
+                   benchmark_index=cfg.start_benchmark_index, status="running")
 
     # Never overlap with a running benchmark: wait for idle before touching
     # the GPU. The model queue loads/unloads models on demand, and a fresh
@@ -393,6 +655,8 @@ def _run_model_queue_worker(cfg: _QueueConfig) -> None:
     _queue_wait_for_idle()
     try:
         for mi, (model_id, benches) in enumerate(cfg.model_benchmarks):
+            if mi < cfg.start_model_index:
+                continue  # already finished before the restart
             if _queue_halted():
                 break
             # A skip requested while the previous model was unloading should
@@ -406,6 +670,7 @@ def _run_model_queue_worker(cfg: _QueueConfig) -> None:
             with _model_queue_lock:
                 _model_queue_state["current_model_index"] = mi
                 _model_queue_state["current_benchmark"] = f"Loading {model_id}..."
+            _persist_queue(cfg, model_index=mi, benchmark_index=0)
 
             if not _queue_load_model(client, model_id):
                 return
@@ -424,6 +689,8 @@ def _run_model_queue_worker(cfg: _QueueConfig) -> None:
                 _model_queue_state["benchmarks_per_model"][model_id] = benches
 
             for bi, bn in enumerate(benches):
+                if mi == cfg.start_model_index and bi < cfg.start_benchmark_index:
+                    continue  # already finished before the restart
                 if _queue_halted():
                     break
                 # Pause can arrive in the gap between benchmarks (no thread
@@ -436,9 +703,16 @@ def _run_model_queue_worker(cfg: _QueueConfig) -> None:
                 # completion window and silently drops the skip. The flag is
                 # only consumed below (and after the model unloads).
 
+                if not _prepare_queued_run(run_ids_for_model[bi]):
+                    logger.info(
+                        "Model queue: run %s already completed — skipping %s.",
+                        run_ids_for_model[bi], bn)
+                    continue
+
                 with _model_queue_lock:
                     _model_queue_state["current_benchmark"] = f"{model_id} — {bn} ({bi+1}/{len(benches)})"
                     _model_queue_state["run_id"] = run_ids_for_model[bi]
+                _persist_queue(cfg, model_index=mi, benchmark_index=bi)
 
                 _execute_queued_benchmark(cfg, client, model_id, bn, run_ids_for_model[bi])
 
@@ -481,6 +755,25 @@ def _run_model_queue_worker(cfg: _QueueConfig) -> None:
         _cleanup_queue(cfg, client)
 
 
+def _supersede_interrupted_queues(queue_id: str) -> None:
+    """A brand-new queue wins: old restored checkpoints are no longer resumable."""
+    from backend.database import ModelQueue
+
+    try:
+        with get_db() as db:
+            rows = (db.query(ModelQueue)
+                    .filter(ModelQueue.queue_id != queue_id,
+                            ModelQueue.status.notin_(list(_QUEUE_TERMINAL_STATUSES)))
+                    .all())
+            for row in rows:
+                row.status = "halted"
+            if rows:
+                db.commit()
+                logger.info("Superseded %d interrupted model queue(s).", len(rows))
+    except Exception:
+        logger.warning("Model queue supersede failed (non-fatal)", exc_info=True)
+
+
 def start_model_queue(
     model_benchmarks: list[tuple[str, list[str]]],
     api_url: str,
@@ -516,6 +809,8 @@ def start_model_queue(
     """
     if not model_benchmarks:
         return "", "No models selected."
+    # One generation pass per model when HumanEval / HumanEval+ are selected.
+    model_benchmarks = [(m, expand_paired_benchmarks(b)) for m, b in model_benchmarks]
     unknown = sorted({bn for _m, benches in model_benchmarks for bn in benches if not benchmark_exists(bn)})
     if unknown:
         return "", f"Unknown benchmark(s): {', '.join(unknown)}"
@@ -538,14 +833,26 @@ def start_model_queue(
         _model_queue_state.clear()
         _model_queue_state.update(_fresh_model_queue_state(queue_id, model_benchmarks))
 
+    cfg = _QueueConfig(
+        queue_id, model_benchmarks, api_url, api_key, temp, max_tokens, sys_prompt,
+        quick_test, disable_rep_detection, context_length, stream_timeout, stream_retries,
+    )
+    # Durable definition + checkpoint before the thread starts: a crash right
+    # after this call can still rehydrate the queue at the next startup.
+    _supersede_interrupted_queues(queue_id)
+    _persist_queue(cfg, model_index=0, benchmark_index=0, status="running")
+
     thread = threading.Thread(
-        target=_run_model_queue_in_thread,
-        args=(queue_id, model_benchmarks, api_url, api_key, temp, max_tokens, sys_prompt, quick_test, disable_rep_detection, context_length, stream_timeout, stream_retries),
+        target=_run_model_queue_worker,
+        args=(cfg,),
         daemon=True,
     )
     thread.start()
 
-    return queue_id, f"Model queue started — {total_models} model(s), {total_benches} benchmark(s)."
+    paired = any("HumanEval" in b or "HumanEval+" in b for _m, b in model_benchmarks)
+    note = " HumanEval/+ share one generation pass per model." if paired else ""
+    return queue_id, (f"Model queue started — {total_models} model(s), "
+                      f"{total_benches} benchmark(s).{note}")
 
 
 def get_model_queue_state() -> dict:

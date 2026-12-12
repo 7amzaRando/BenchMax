@@ -178,6 +178,26 @@ def test_response_tokens_exclusive_of_thinking():
     assert out["thinking_tokens"] + out["response_tokens"] == 400
     assert out["response_tokens"] < 400, "response_tokens re-absorbed the thinking share"
 
+    # Exact API split: completion_tokens_details.reasoning_tokens wins over
+    # the character ratio (reasoning_tokens is a subset of completion_tokens).
+    out = LMStudioClient._assemble_result(
+        "m", "answer", "t" * 400, 8, 400, 0.5, True, 2.0, lambda t: ("", t),
+        reasoning_tokens=150)
+    assert (out["thinking_tokens"], out["response_tokens"]) == (150, 250)
+
+    # Broken backend: reasoning_tokens > completion_tokens is clamped.
+    out = LMStudioClient._assemble_result(
+        "m", "answer", "t" * 400, 8, 100, 0.5, True, 2.0, lambda t: ("", t),
+        reasoning_tokens=180)
+    assert (out["thinking_tokens"], out["response_tokens"]) == (100, 0)
+
+    # Contradiction guard: reasoning_tokens=0 with streamed reasoning text
+    # falls back to the length split instead of reporting 0 thinking tokens.
+    out = LMStudioClient._assemble_result(
+        "m", "answer", "t" * 400, 8, 400, 0.5, True, 2.0, lambda t: ("", t),
+        reasoning_tokens=0)
+    assert out["thinking_tokens"] >= 1 and out["response_tokens"] >= 1
+
     # Usage + no reasoning: everything is answer.
     out = LMStudioClient._assemble_result(
         "m", "hello", "", 8, 4, 0.5, True, 1.0, lambda t: ("", t))
@@ -198,6 +218,25 @@ def test_response_tokens_exclusive_of_thinking():
         lambda t: (t.split("</think>")[0].replace("<think>", ""),
                    t.split("</think>")[1].strip()))
     assert out["thinking_tokens"] >= 1 and out["response_tokens"] >= 1
+
+
+def test_accuracy_display_keeps_two_decimals():
+    """A benchmark score like 67.69% must never round to 67.7% (or 67.6%)."""
+    from backend.ops.stats import _accuracy_pct
+    from backend.ops.state import live_stats_to_display
+
+    assert _accuracy_pct(88, 130) == 67.69  # 67.6923...
+    assert f"{_accuracy_pct(88, 130)}%" == "67.69%"
+    assert _accuracy_pct(0, 0) == 0.0
+
+    live = live_stats_to_display({
+        "total": 130, "correct": 88,
+        "tps_sum": 0.0, "tps_n": 0,
+        "ttft_sum": 0.0, "ttft_n": 0,
+        "prompt_tps_sum": 0.0, "prompt_tps_n": 0,
+        "total_tk": 0, "think_tk": 0, "resp_tk": 0, "tk_list": [],
+    })
+    assert f"{live['accuracy']}%" == "67.69%"
 
 
 def test_source_canaries_have_behavioural_twins():

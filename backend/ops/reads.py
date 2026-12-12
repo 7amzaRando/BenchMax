@@ -15,11 +15,19 @@ from backend.ops.state import (  # noqa: E402
     _halt_events_lock,
     _active_threads,
     _active_threads_lock,
+    _pause_events,
+    _pause_events_lock,
+    _resume_queue,
+    _resume_queue_lock,
     clear_active_batch,
+    clear_all_live_progress,
+    clear_all_live_stats,
+    clear_live_progress,
+    clear_live_stats,
 )
 
 from backend.ops.stats import (
-    _add_scoring_columns, _backfill_category_map, _build_aggregated_token_chart,
+    _accuracy_pct, _add_scoring_columns, _backfill_category_map, _build_aggregated_token_chart,
     _build_batch_latency_chart, _build_per_category_chart, _build_tps_histogram,
     _build_ttft_histogram, _compute_batch_stats_sql, _compute_result_stats,
     _result_views,
@@ -160,7 +168,7 @@ def load_history(offset: int = 0, limit: int = 0) -> tuple[pd.DataFrame, int]:
             needle_raw = ""
             if r.id in needle_stats:
                 nc, nt = needle_stats[r.id]
-                pct = round(nc / nt * 100, 1) if nt else 0
+                pct = _accuracy_pct(nc, nt)
                 needle_disp = f"{nc}/{nt} ({pct}%)"
                 needle_raw = f"{nc}/{nt}"
 
@@ -172,7 +180,7 @@ def load_history(offset: int = 0, limit: int = 0) -> tuple[pd.DataFrame, int]:
                 "Progress": f"{r.current_index}/{r.total_samples}",
                 "Correct": ok,
                 "Total": n,
-                "Accuracy": f"{round(ok/n*100, 1)}%" if n else "0%",
+                "Accuracy": f"{_accuracy_pct(ok, n)}%" if n else "0%",
                 "Needles": needle_disp,
                 "Needles Raw": needle_raw,
                 "Avg TPS": stats["avg_tps"],
@@ -290,8 +298,8 @@ def load_run_details(
                             if v["correct"]:
                                 correct_needles += 1
                 if total_needles:
-                    per_needle_pct = round(correct_needles / total_needles * 100, 1)
-                    needle_line = f"Needle Accuracy: {correct_needles}/{total_needles} ({per_needle_pct}%) — strict {ok}/{n} samples ({round(ok/n*100, 1) if n else 0}%)  \n"
+                    per_needle_pct = _accuracy_pct(correct_needles, total_needles)
+                    needle_line = f"Needle Accuracy: {correct_needles}/{total_needles} ({per_needle_pct}%) — strict {ok}/{n} samples ({_accuracy_pct(ok, n)}%)  \n"
                     # Also enrich history stats: if user misses 1 of 5 in 1 of 3 samples,
                     # strict = 2/3 (66.7%), needle = 14/15 (93.3%). Both shown.
 
@@ -301,7 +309,7 @@ def load_run_details(
                 f"Run {run.id} — {run.benchmark_name}  \n"
                 f"Model: {run.model_name}  \n"
                 f"Status: {run.status}  |  "
-                f"Accuracy: {ok}/{n} ({round(ok/n*100, 1) if n else 0}%)  \n"
+                f"Accuracy: {ok}/{n} ({_accuracy_pct(ok, n)}%)  \n"
                 f"{ctx_line}"
                 f"{needle_line}"
                 f"Avg TPS: {round(sum(tps_vals)/len(tps_vals), 1) if tps_vals else 0}  |  "
@@ -489,7 +497,7 @@ def load_leaderboard() -> pd.DataFrame:
             needle_disp = "—"
             if r.id in needle_stats:
                 nc, nt = needle_stats[r.id]
-                pct = round(nc / nt * 100, 1) if nt else 0
+                pct = _accuracy_pct(nc, nt)
                 needle_disp = f"{nc}/{nt} ({pct}%)"
             rows.append({
                 "Run ID": r.id,
@@ -563,13 +571,44 @@ def delete_runs(run_ids_csv: str) -> tuple[pd.DataFrame, str]:
             ev = _halt_events.get(rid)
             if ev is not None:
                 ev.set()
+    # Drop queued intent first: the queue entry may own the rest of a batch
+    # (remaining_ids), and those siblings must be parked, not stranded.
+    from backend.ops.lifecycle import drop_queued_entry
+    for rid in ids:
+        try:
+            drop_queued_entry(rid)
+        except Exception:
+            logger.debug("drop_queued_entry failed for run %s", rid, exc_info=True)
     with get_db() as db:
         try:
             runs = db.query(Run).filter(Run.id.in_(ids)).all()
             found = sorted(r.id for r in runs)
-            for r in runs:
-                db.delete(r)
+            if found:
+                from backend.database import RunTelemetry
+                # Bulk child deletes: ORM db.delete(r) loads every Result and
+                # telemetry row into memory just to delete it one by one.
+                # run_queue rows go with the runs via ON DELETE CASCADE.
+                db.query(RunTelemetry).filter(
+                    RunTelemetry.run_id.in_(found)).delete(synchronize_session=False)
+                db.query(Result).filter(
+                    Result.run_id.in_(found)).delete(synchronize_session=False)
+                db.query(Run).filter(
+                    Run.id.in_(found)).delete(synchronize_session=False)
             db.commit()
+            # In-memory state for deleted runs would otherwise leak into a
+            # future run that reuses the rowid.
+            with _halt_events_lock:
+                for rid in ids:
+                    _halt_events.pop(rid, None)
+            with _pause_events_lock:
+                for rid in ids:
+                    _pause_events.pop(rid, None)
+            with _active_threads_lock:
+                for rid in ids:
+                    _active_threads.pop(rid, None)
+            for rid in ids:
+                clear_live_progress(rid)
+                clear_live_stats(rid)
             missing = [i for i in ids if i not in set(found)]
             msg = f"Deleted {len(found)} run(s): {found}."
             if missing:
@@ -610,8 +649,14 @@ def clear_all_history(confirm_text: str) -> tuple[pd.DataFrame, pd.DataFrame, st
             # phantom active batch.
             with _halt_events_lock:
                 _halt_events.clear()
+            with _pause_events_lock:
+                _pause_events.clear()
             with _active_threads_lock:
                 _active_threads.clear()
+            with _resume_queue_lock:
+                _resume_queue.clear()
+            clear_all_live_progress()
+            clear_all_live_stats()
             clear_active_batch()
             h = pd.DataFrame()
             lb = pd.DataFrame()

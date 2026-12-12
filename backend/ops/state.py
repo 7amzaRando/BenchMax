@@ -122,7 +122,8 @@ def get_live_progress(run_id: int) -> int | None:
 
 
 def clear_live_progress(run_id: int) -> None:
-    _live_progress.pop(run_id, None)
+    with _live_progress_lock:
+        _live_progress.pop(run_id, None)
 
 
 def clear_all_live_progress() -> None:
@@ -211,7 +212,8 @@ def get_live_stats(run_id: int) -> Dict[str, Any] | None:
 
 
 def clear_live_stats(run_id: int) -> None:
-    _live_stats.pop(run_id, None)
+    with _live_stats_lock:
+        _live_stats.pop(run_id, None)
 
 
 def clear_all_live_stats() -> None:
@@ -231,7 +233,8 @@ def live_stats_to_display(s: Dict[str, Any]) -> Dict[str, Any]:
         "avg_tps": avg_tps,
         "avg_ttft": avg_ttft,
         "avg_prompt_tps": avg_prompt_tps,
-        "accuracy": round(correct / total * 100, 1) if total else 0.0,
+        # 2 decimals: a score of 67.69 must not display as 67.7.
+        "accuracy": round(correct / total * 100, 2) if total else 0.0,
         "correct": correct,
         "total": total,
         "total_tk": int(s["total_tk"]),

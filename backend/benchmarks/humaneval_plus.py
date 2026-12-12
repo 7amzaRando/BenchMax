@@ -18,6 +18,7 @@ from typing import Any, Dict
 from sqlalchemy.orm import Session
 
 from backend.benchmarks.humaneval import HumanEvalBenchmark
+from backend.sandbox.safe_executor import SandboxUnavailableError
 from backend.benchmarks.humaneval_plus_grader import (
     DATASET_VERSION,
     VERIFIER_ID,
@@ -64,9 +65,7 @@ class HumanEvalPlusBenchmark(HumanEvalBenchmark):
 
         # Same stop sequence as classic HumanEval: do not grade anything the
         # model emits after a new top-level definition marker.
-        generation = await self._generate(
-            prompt, params, model_name, stop_tokens=["\nif __name__"]
-        )
+        generation = await self._paired_generation(sample, params, model_name, prompt)
 
         # Never score the reasoning stream — an empty think-stripped answer
         # must fail (and is flagged as non-comparable when retry-failed).
@@ -89,7 +88,7 @@ class HumanEvalPlusBenchmark(HumanEvalBenchmark):
                 sample, answer, use_docker=True,
                 fast_check=True, quick_test=self.quick_test,
             )
-        except RuntimeError as e:
+        except SandboxUnavailableError as e:
             logger.warning("%s %s: Docker unavailable mid-run (%s) — skipping",
                            self.CATEGORY, task_id, e)
             return self._result(

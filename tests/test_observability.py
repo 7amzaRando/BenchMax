@@ -7,8 +7,8 @@ import json
 from backend.benchmarks.base import BaseBenchmark
 from backend.database import Result, Run
 from backend.ops.observability import (answer_shape, classify_error,
-                                       dataset_meta, itl_stats, net_delta,
-                                       sanitize_messages)
+                                       dataset_meta, itl_stats, model_meta,
+                                       net_delta, sanitize_messages)
 from backend.ops.reads import _meta_itl_p95, _meta_kb
 
 
@@ -33,6 +33,25 @@ def test_schema_has_observability_columns():
             "run_meta_json"} <= run_cols
     assert {"finish_reason", "error_category", "attempt_index",
             "retried_task_ids", "sample_meta_json"} <= result_cols
+
+
+def test_model_meta_captures_quantization_and_both_contexts():
+    client = _Client()
+    client._loaded_instance_id = "inst-1"
+    meta = {
+        "m": {
+            "quantization": "Q5_K_M",
+            "max_context_length": 262144,
+            "loaded_context_length": 65536,
+            "loaded_instances": [{"id": "inst-1", "config": {"context_length": 65536}}],
+        }
+    }
+    out = model_meta(client, "m", metadata=meta)
+    assert out["model_instance_id"] == "inst-1"
+    assert out["model_quantization"] == "Q5_K_M"
+    assert out["context_length_actual"] == 262144
+    assert out["context_length_loaded"] == 65536
+    assert model_meta(client, "m")["model_quantization"] is None
 
 
 def test_run_and_result_meta_round_trip():

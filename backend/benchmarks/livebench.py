@@ -479,13 +479,15 @@ class LiveBenchBenchmark(BaseBenchmark):
         # The AIME extractor is unsigned (AIME answers are 0-999), so the
         # fallback cannot arbitrate a sign — only apply it when neither side
         # carries a negative number, otherwise "-5" would grade as "5".
+        # It is also single-number only: for an ordered multi-part answer the
+        # last element alone must not satisfy the whole answer.
         sign_safe = all(n >= 0 for n in expected_nums) and \
             (actual_nums is None or all(n >= 0 for n in actual_nums))
-        val = extract_aime_answer(answer_content) if sign_safe else None
-        expected_single = expected_nums[-1] if expected_nums else None
-        if expected_single is not None and val == expected_single:
-            return True, None, answer_content
-        return False, f"Expected {expected_raw}, got {actual_nums if actual_nums is not None else val}", answer_content
+        if len(expected_nums) == 1 and sign_safe:
+            val = extract_aime_answer(answer_content)
+            if val == expected_nums[0]:
+                return True, None, answer_content
+        return False, f"Expected {expected_raw}, got {actual_nums if actual_nums is not None else 'no ordered match'}", answer_content
 
     def _grade_coding(self, sample: Dict[str, Any], question_text: str,
                       answer_content: str, gen: Dict[str, Any]):
@@ -502,7 +504,10 @@ class LiveBenchBenchmark(BaseBenchmark):
                 "No test suite bundled for this LiveBench coding sample "
                 "(upstream hidden tests are not vendored)"
             ), code
-        from backend.sandbox.safe_executor import check_correctness_humaneval
+        from backend.sandbox.safe_executor import (
+            SandboxUnavailableError,
+            check_correctness_humaneval,
+        )
         try:
             result = check_correctness_humaneval(
                 entry_point=entry_point or "solution",
@@ -514,7 +519,7 @@ class LiveBenchBenchmark(BaseBenchmark):
             if result["passed"]:
                 return True, None, code
             return False, result["result"][:_ERROR_TRUNCATE_CHARS], code
-        except RuntimeError as e:
+        except SandboxUnavailableError as e:
             # Docker died mid-run — the sample was never graded: skip, don't fail.
             raise _SkipSample(str(e))
         except Exception as e:

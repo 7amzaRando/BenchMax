@@ -1,4 +1,5 @@
 import { useState, useEffect, useMemo, useRef, Fragment, useCallback } from 'react'
+import * as DialogPrimitive from '@radix-ui/react-dialog'
 import { useToast } from '@/components/ui/toast-provider'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -7,6 +8,7 @@ import { Badge } from '@/components/ui/badge'
 import { CopyButton } from '@/components/ui/copy-button'
 import { Hint } from '@/components/ui/hint'
 import { ConfirmDialog } from '@/components/ui/confirm-dialog'
+import { SampleInspectorDrawer } from '@/components/SampleInspectorDrawer'
 import { TurnCharts, ConversationViewer } from '@/components/TurnCharts'
 import { RunTelemetryCharts } from '@/components/RunTelemetryCharts'
 import * as api from '@/lib/api'
@@ -66,6 +68,18 @@ export default function HistoryResultsTab({ onRerun }: { onRerun?: (model: strin
   const [diffHtml, setDiffHtml] = useState('')
   const [diffAttempted, setDiffAttempted] = useState(false)
   const [selectedTask, setSelectedTask] = useState('')
+  // Sample inspector drawer (opened from a Task cell). Meta is fetched on
+  // click — never at mount, so partial API mocks don't start unexpected I/O.
+  const [inspected, setInspected] = useState<{ sample: api.RunSample; meta: api.SampleMetaResponse | null } | null>(null)
+  const [inspectLoading, setInspectLoading] = useState(false)
+  const [inspectError, setInspectError] = useState('')
+  const inspectSeqRef = useRef(0)
+  // Rescore-failed control: preview on click, confirm with an explicit dry-run
+  // choice, then reload the run + bump history like handleRetryFailed does.
+  const [rescoreOpen, setRescoreOpen] = useState(false)
+  const [rescoreBusy, setRescoreBusy] = useState(false)
+  const [rescorePreview, setRescorePreview] = useState<api.RescorePreview | null>(null)
+  const [rescoreDryRun, setRescoreDryRun] = useState(false)
   const [loadError, setLoadError] = useState<string | null>(null)
   const [sortColumn, setSortColumn] = useState<string>('Run ID')
   const [sortDir, setSortDir] = useState<'asc' | 'desc'>('desc')
@@ -82,6 +96,7 @@ export default function HistoryResultsTab({ onRerun }: { onRerun?: (model: strin
   const [deleteTargets, setDeleteTargets] = useState<number[] | null>(null)
   const [resumeQueue, setResumeQueue] = useState<api.ResumeQueueEntry[]>([])
   const [retryMenuOpen, setRetryMenuOpen] = useState(false)
+  const [retryMaxTokens, setRetryMaxTokens] = useState('')
   const retryMenuRef = useRef<HTMLDivElement>(null)
   const retryTriggerRef = useRef<HTMLButtonElement>(null)
   const [hiddenIds, setHiddenIds] = useState<Set<number>>(new Set())
@@ -342,6 +357,7 @@ export default function HistoryResultsTab({ onRerun }: { onRerun?: (model: strin
 
   // Roving focus: arrows/Home/End move between enabled items of the open menu.
   function handleRetryMenuKeys(e: React.KeyboardEvent<HTMLDivElement>) {
+    if ((e.target as HTMLElement).tagName === 'INPUT') return
     if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(e.key)) return
     const menu = retryMenuRef.current
     if (!menu) return
@@ -359,7 +375,11 @@ export default function HistoryResultsTab({ onRerun }: { onRerun?: (model: strin
   async function handleRetryFailed(runId: number, failedCount: number, failureType?: api.FailureType) {
     setRetryMenuOpen(false)
     try {
-      const res = await api.retryFailedSamples(runId, failureType ? { failure_types: [failureType] } : {})
+      const opts: api.RetryFailedOptions = {}
+      if (failureType) opts.failure_types = [failureType]
+      const budget = Number(retryMaxTokens)
+      if (Number.isFinite(budget) && budget > 0) opts.max_completion_tokens = Math.floor(budget)
+      const res = await api.retryFailedSamples(runId, opts)
       const count = res.retried ?? failedCount
       toast({
         title: `Retrying ${count}${failureType ? ` ${failureType}` : ''} samples in run #${res.run_id}`,
@@ -480,6 +500,77 @@ export default function HistoryResultsTab({ onRerun }: { onRerun?: (model: strin
       if (mountedRef.current) setDiffHtml(data.html || '')
     } catch { setLoadError('Failed to generate diff') }
   }
+
+  // Open the inspector for one row and fetch its sample_meta. The request is
+  // keyed by a sequence number so a slow earlier response can't overwrite a
+  // newer click; the fetch is strictly click-driven (never mount-time).
+  async function handleInspect(s: api.RunSample) {
+    const seq = ++inspectSeqRef.current
+    setInspected({ sample: s, meta: null })
+    setInspectError('')
+    setInspectLoading(true)
+    const rawId = s.ID ?? (s as Record<string, unknown>).id
+    const sampleId = typeof rawId === 'number' ? rawId : Number(rawId)
+    if (selectedRunId === null || !Number.isFinite(sampleId)) {
+      if (seq === inspectSeqRef.current) {
+        setInspectError('Cannot inspect this sample — no run or numeric sample ID is available.')
+        setInspectLoading(false)
+      }
+      return
+    }
+    try {
+      const meta = await api.getRunSampleMeta(selectedRunId, sampleId)
+      if (seq === inspectSeqRef.current && mountedRef.current) setInspected({ sample: s, meta })
+    } catch (e: unknown) {
+      if (seq === inspectSeqRef.current && mountedRef.current) {
+        setInspectError(`Failed to load sample metadata: ${errMsg(e)}`)
+      }
+    } finally {
+      if (seq === inspectSeqRef.current && mountedRef.current) setInspectLoading(false)
+    }
+  }
+
+  async function handleRescoreClick() {
+    if (selectedRunId === null || rescoreBusy) return
+    setRescoreBusy(true)
+    setRescorePreview(null)
+    try {
+      const preview = await api.getRescorePreview(selectedRunId)
+      if (!mountedRef.current) return
+      if (!preview.eligible) {
+        toast({ title: 'Rescore unavailable', description: preview.reason || 'This run cannot be re-scored.', variant: 'warning' })
+        setRescoreOpen(false)
+        return
+      }
+      setRescorePreview(preview)
+      setRescoreOpen(true)
+    } catch (e: unknown) {
+      toast({ title: 'Rescore preview failed', description: errMsg(e), variant: 'error' })
+    } finally {
+      if (mountedRef.current) setRescoreBusy(false)
+    }
+  }
+
+  async function confirmRescore() {
+    if (selectedRunId === null) return
+    setRescoreBusy(true)
+    setRescoreOpen(false)
+    try {
+      const res = await api.rescoreRun(selectedRunId, { dry_run: rescoreDryRun })
+      toast({
+        title: rescoreDryRun ? 'Rescore dry run complete' : 'Rescore complete',
+        description: `${res.changed} changed / ${res.scored} scored${res.dry_run ? ' (dry run — nothing saved)' : ''}.`,
+        variant: 'success',
+      })
+      await loadDetails(selectedRunId)
+      dispatch({ type: 'INCREMENT_HISTORY_REFRESH' })
+    } catch (e: unknown) {
+      toast({ title: 'Rescore failed', description: errMsg(e), variant: 'error' })
+    } finally {
+      setRescoreBusy(false)
+    }
+  }
+
   useEffect(()=>{ setShowConversation(false)}, [selectedTask])
   async function loadBatch(id?: string){ const bid=(id || batchId).trim(); if(!bid) return; if(id) setBatchId(bid); setLoadError(null); try{ const d=await api.loadBatchSummary(bid); if(mountedRef.current){ setBatchSummary(d); setTimeout(()=>{ document.querySelector('#batch-summary')?.scrollIntoView({ behavior:'smooth', block:'center'})},100)} }catch{ setLoadError('Failed to load batch') } }
   async function handleCompare(){ if(!compareIds.trim()) return; setLoadError(null); try{ const d=await api.loadComparison(compareIds); if(mountedRef.current) setComparison(d)}catch{ setLoadError('Failed to compare') } }
@@ -505,7 +596,7 @@ export default function HistoryResultsTab({ onRerun }: { onRerun?: (model: strin
     }
     const groups = [...map.entries()].map(([name, rows]) => {
       const correct = rows.filter(s => s.Correct === '✅').length
-      return { name, rows, correct, total: rows.length, pct: rows.length ? Math.round(correct / rows.length * 100) : 0 }
+      return { name, rows, correct, total: rows.length, pct: rows.length ? Number((correct / rows.length * 100).toFixed(2)) : 0 }
     })
     groups.sort((a, b) => a.name.localeCompare(b.name))
     return groups
@@ -548,7 +639,7 @@ export default function HistoryResultsTab({ onRerun }: { onRerun?: (model: strin
     return buckets.map(d => {
       const samples = depthResults.filter(r => Math.round(r.depth * 100) === d)
       const correct = samples.filter(r => r.correct).length
-      return { Depth: `${d}%`, Accuracy: samples.length ? Math.round(correct / samples.length * 100) : 0, Total: samples.length }
+      return { Depth: `${d}%`, Accuracy: samples.length ? Number((correct / samples.length * 100).toFixed(2)) : 0, Total: samples.length }
     }).filter(d => d.Total > 0)
   }, [depthResults])
 
@@ -590,6 +681,10 @@ export default function HistoryResultsTab({ onRerun }: { onRerun?: (model: strin
   const retryBenchName = runDetails?.benchmark_name || selectedRun?.Benchmark || ''
   const retryRuntimeGenerated = !!retryBenchName && !!benchMetaMap[retryBenchName]?.runtime_generated
   const canRetry = failedCount > 0 && !!selectedRun && RETRY_TERMINAL.includes(selectedRun.Status)
+  // Rescore only makes sense once a run has stopped changing. A run still
+  // RUNNING/PENDING/PAUSED would be re-graded against a moving result set.
+  const RESCORE_TERMINAL = ['COMPLETED', 'FAILED', 'HALTED']
+  const canRescore = !!selectedRun && RESCORE_TERMINAL.includes(selectedRun.Status)
 
   return (
     <div className="space-y-5 max-w-[1680px] w-full">
@@ -804,6 +899,7 @@ export default function HistoryResultsTab({ onRerun }: { onRerun?: (model: strin
                 <Badge variant="outline" className="font-mono text-xs" title="Whether repetition/loop detection was disabled for this run. Use detection-off runs as clean dataset input.">Detection {runDetails.detection_off ? 'OFF' : 'ON'}</Badge>
                 {!!runDetails.termination_reason && <Badge variant="outline" className="text-xs" title={runDetails.error_class ? `Error class: ${runDetails.error_class}` : undefined}>End: {runDetails.termination_reason}{runDetails.failed_at_index ? ` @${runDetails.failed_at_index}` : ''}</Badge>}
                 {!!runDetails.run_meta?.dataset_sha256 && <Badge variant="outline" className="font-mono text-xs" title={`Dataset: ${runDetails.run_meta?.dataset_file || 'unknown'} (${runDetails.run_meta?.dataset_samples ?? '?'} samples)`}>data {String(runDetails.run_meta.dataset_sha256).slice(0, 8)}</Badge>}
+                {api.normalizeQuantization(runDetails.run_meta?.model_quantization) && <Badge variant="outline" className="font-mono text-xs" title="Quantization captured when the run started">{api.normalizeQuantization(runDetails.run_meta?.model_quantization)}</Badge>}
                 {!!runDetails.retry_of && <Badge variant="outline" className="text-xs" title={`This run re-ran only the failed samples of run ${runDetails.retry_of}`}>↻ Retry of run {runDetails.retry_of}</Badge>}
                 {(runDetails.retry_count ?? 0) > 0 && <Badge variant="soft" className="font-mono text-xs" title="Accuracy after re-scoring this run's failed samples (in place or via a retry chain) — latest result per question wins">↻ {runDetails.retry_count} {runDetails.retry_count===1?'retry':'retries'} · effective accuracy {runDetails.effective_correct}/{runDetails.effective_total} ({runDetails.effective_accuracy}%)</Badge>}
                 {(runDetails.anti_loop?.rejected ?? 0) > 0 && <Badge variant="soft" className="font-mono text-xs" title="Anti-loop rejected samples. Tokens/time saved are upper bounds (assumes the model would have run to max_tokens).">↻ {runDetails.anti_loop?.rejected} · {((runDetails.anti_loop?.tokens_saved ?? 0) >= 1000 ? `${Math.round((runDetails.anti_loop?.tokens_saved ?? 0) / 1000)}K` : (runDetails.anti_loop?.tokens_saved ?? 0))} tok · {((runDetails.anti_loop?.time_saved_s ?? 0) >= 3600 ? `${((runDetails.anti_loop?.time_saved_s ?? 0) / 3600).toFixed(1)}h` : (runDetails.anti_loop?.time_saved_s ?? 0) >= 60 ? `${Math.round((runDetails.anti_loop?.time_saved_s ?? 0) / 60)}m` : `${runDetails.anti_loop?.time_saved_s ?? 0}s`)} saved</Badge>}
@@ -859,11 +955,33 @@ export default function HistoryResultsTab({ onRerun }: { onRerun?: (model: strin
                             </button>
                           )
                         })}
+                        <div className="mt-1 border-t border-border pt-1">
+                          <label className="flex items-center justify-between gap-2 px-2 py-1.5 text-muted-foreground">
+                            <span title="Applies to the next retry from this menu — useful to give truncated no-answer samples more room">Max tokens</span>
+                            <input
+                              type="number" min={1} inputMode="numeric" placeholder="default"
+                              aria-label="Max completion tokens for this retry"
+                              value={retryMaxTokens}
+                              onChange={e => setRetryMaxTokens(e.target.value)}
+                              onKeyDown={e => e.stopPropagation()}
+                              className="w-24 rounded-md border border-border bg-background px-2 py-1 text-right font-mono text-xs text-foreground focus:outline-none focus:ring-1 focus:ring-primary"
+                            />
+                          </label>
+                        </div>
                       </div>
                     )}
                   </span>
                 )}
-                <Button variant="outline" size="xs" className="ml-auto" onClick={() => selectedRunId !== null && copyCard(selectedRunId)}>Copy trusted card</Button>
+                <Button
+                  variant="outline" size="xs" className="ml-auto"
+                  aria-label="Rescore run"
+                  disabled={!canRescore || rescoreBusy}
+                  title={canRescore ? 'Re-grade stored responses with current scorers — no model calls' : 'Rescore is available only for completed, failed or halted runs'}
+                  onClick={handleRescoreClick}
+                >
+                  {rescoreBusy ? 'Rescoring…' : 'Rescore'}
+                </Button>
+                <Button variant="outline" size="xs" onClick={() => selectedRunId !== null && copyCard(selectedRunId)}>Copy trusted card</Button>
               </CardTitle>
             </CardHeader>
             <CardContent className="space-y-4">
@@ -914,7 +1032,17 @@ export default function HistoryResultsTab({ onRerun }: { onRerun?: (model: strin
                         </tr>
                         {g.rows.map((s,i)=>(
                           <tr key={`${g.name}-${i}`} className="hover:bg-muted/40">
-                            <td className="p-2 font-mono text-xs">{api.sampleTask(s) || '—'}</td>
+                            <td className="p-2 font-mono text-xs">
+                              <button
+                                type="button"
+                                aria-label={`Inspect sample ${api.sampleTask(s) || '—'}`}
+                                title="Inspect stored sample metadata and scoring"
+                                className="text-left hover:text-primary hover:underline focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--ring)]"
+                                onClick={() => handleInspect(s)}
+                              >
+                                {api.sampleTask(s) || '—'}
+                              </button>
+                            </td>
                             <td className="p-2">{s.Correct==='✅' ? '✅':'❌'}</td>
                             <td className="p-2 font-mono text-xs">{api.sampleTtft(s)}</td>
                             <td className="p-2 font-mono text-xs">{api.sampleTps(s)}</td>
@@ -1041,7 +1169,7 @@ export default function HistoryResultsTab({ onRerun }: { onRerun?: (model: strin
                           <td className="p-2 max-w-[150px] truncate" title={r.Model}>{r.Model}</td>
                           <td className="p-2 max-w-[150px] truncate" title={r.Benchmark}>{r.Benchmark}</td>
                           <td className="p-2">{r.Status ?? '—'}</td>
-                          <td className="p-2 font-semibold">{fmtMetric(r.Accuracy)}%</td>
+                          <td className="p-2 font-semibold">{fmtMetric(r.Accuracy, 2)}%</td>
                           <td className="p-2 font-mono">{r.Correct ?? '—'} / {r.Total ?? '—'}</td>
                           <td className="p-2 font-mono">{fmtMetric(r['Avg TPS'])}</td>
                           <td className="p-2 font-mono">{fmtMetric(r['Avg TTFT (s)'], 3)}</td>
@@ -1080,6 +1208,59 @@ export default function HistoryResultsTab({ onRerun }: { onRerun?: (model: strin
 
       <ConfirmDialog open={deleteTarget!==null} onOpenChange={o=>{ if(!o) setDeleteTarget(null)}} onConfirm={()=>{ if(deleteTarget!==null) handleDeleteRun(deleteTarget)}} title="Delete run" description={`Delete run #${deleteTarget}? It will be removed after an 8-second grace period — you can undo from the banner.`} confirmText="Delete" />
       <ConfirmDialog open={deleteTargets!==null} onOpenChange={o=>{ if(!o) setDeleteTargets(null)}} onConfirm={()=>{ if(deleteTargets!==null) handleDeleteRuns(deleteTargets)}} title={`Delete ${deleteTargets?.length || 0} runs`} description={`Delete runs ${deleteTargets?.join(', ')}? They will be removed after an 8-second grace period — you can undo from the banner.`} confirmText="Delete" />
+
+      {/* Confirmation dialog with an inline dry-run choice. ConfirmDialog's
+          description is string-only, so this uses the same Radix primitives
+          and styling to keep the checkbox inside the (focus-trapped) dialog
+          instead of aria-hidden behind it. */}
+      <DialogPrimitive.Root open={rescoreOpen} onOpenChange={o => { if (!o) setRescoreOpen(false) }}>
+        <DialogPrimitive.Portal>
+          <DialogPrimitive.Overlay className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm" />
+          <DialogPrimitive.Content className="fixed inset-0 z-50 flex items-center justify-center">
+            <div className="w-full max-w-md mx-4 rounded-xl border border-primary/20 bg-card/95 p-6 shadow-2xl backdrop-blur-md animate-fadeInUp">
+              <DialogPrimitive.Title className="text-lg font-bold text-foreground">Rescore stored responses</DialogPrimitive.Title>
+              <DialogPrimitive.Description className="mt-2 text-sm text-muted-foreground">
+                Re-grade stored responses with current scorers, no model calls.{' '}
+                {rescorePreview?.result_count ?? 0} stored responses · mode {rescorePreview?.mode ?? '—'}.{' '}
+                {rescoreDryRun
+                  ? 'Dry run: nothing will be saved — review the counts before running for real.'
+                  : 'This updates correctness and scoring details in place.'}
+              </DialogPrimitive.Description>
+              <label className="mt-4 flex items-center gap-2 text-xs text-foreground">
+                <input
+                  type="checkbox"
+                  aria-label="Dry run first"
+                  checked={rescoreDryRun}
+                  onChange={e => setRescoreDryRun(e.target.checked)}
+                />
+                Dry run first
+              </label>
+              <div className="mt-6 flex justify-end gap-3">
+                <DialogPrimitive.Close asChild><Button variant="outline" size="sm">Cancel</Button></DialogPrimitive.Close>
+                <Button variant="destructive" size="sm" onClick={confirmRescore}>
+                  {rescoreDryRun ? 'Dry run' : 'Rescore'}
+                </Button>
+              </div>
+            </div>
+          </DialogPrimitive.Content>
+        </DialogPrimitive.Portal>
+      </DialogPrimitive.Root>
+
+      <SampleInspectorDrawer
+        open={inspected !== null}
+        onOpenChange={o => {
+          if (!o) {
+            inspectSeqRef.current++
+            setInspected(null)
+            setInspectError('')
+            setInspectLoading(false)
+          }
+        }}
+        sample={inspected?.sample}
+        meta={inspected?.meta ?? null}
+        loading={inspectLoading}
+        error={inspectError || undefined}
+      />
 
       {pendingDelete && (
         <div role="alert" aria-live="assertive" className="fixed bottom-4 left-4 z-50 w-[320px] rounded-xl border border-amber-400/60 dark:border-amber-700 bg-card shadow-xl text-xs p-3 flex flex-col gap-2">

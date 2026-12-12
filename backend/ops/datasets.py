@@ -39,8 +39,8 @@ logger = logging.getLogger(__name__)
 # invariant test can pin it against BENCHMARK_META["docker"] — a new Docker benchmark
 # must be added here too, or readiness silently reports "ready" and the whole run skips.
 _DOCKER_BENCHMARKS = {
-    "Aider Polyglot", "HumanEval", "HumanEval+", "BigCodeBench",
-    "BigCodeBench-Hard", "LiveCodeBench",
+    "Aider Polyglot", "Aider Polyglot (Native)", "HumanEval", "HumanEval+",
+    "BigCodeBench", "BigCodeBench-Hard", "LiveCodeBench",
 }
 # Partial-Docker benchmarks: only one slice needs the sandbox (LiveBench coding,
 # CRUXEval input generation). These WARN but never block.
@@ -288,6 +288,39 @@ def _dataset_files(rel_path) -> list:
     return [rel_path]
 
 
+def _path_size(path: Path) -> int:
+    """Total bytes for a file, or for every file under a directory."""
+    try:
+        if path.is_file():
+            return path.stat().st_size
+        if path.is_dir():
+            total = 0
+            for root, _dirs, fnames in os.walk(path):
+                for fn in fnames:
+                    try:
+                        total += os.path.getsize(os.path.join(root, fn))
+                    except OSError:
+                        pass
+            return total
+    except OSError:
+        pass
+    return 0
+
+
+def format_dataset_size(num_bytes: int) -> str:
+    """Human-readable dataset size: '~1 MB' below a megabyte, then MB/GB."""
+    if not num_bytes or num_bytes <= 0:
+        return "—"
+    mb = num_bytes / (1024 * 1024)
+    if mb < 1:
+        return "~1 MB"
+    if mb < 10:
+        return f"{mb:.1f} MB"
+    if mb < 1024:
+        return f"{mb:.0f} MB"
+    return f"{mb / 1024:.2f} GB"
+
+
 def _docker_runtime_issues(benchmark_name: str, blocking: bool) -> List[dict]:
     """Probe Docker daemon + benchmax-sandbox image, return readiness issues.
 
@@ -302,10 +335,16 @@ def _docker_runtime_issues(benchmark_name: str, blocking: bool) -> List[dict]:
     from backend.config import SANDBOX_USE_DOCKER
     if not SANDBOX_USE_DOCKER:
         return []
-    from backend.sandbox.docker_executor import _image_exists
+    native = benchmark_name == "Aider Polyglot (Native)"
+    if native:
+        from backend.sandbox.aider_native_runner import image_available
+        probe = image_available
+    else:
+        from backend.sandbox.docker_executor import _image_exists
+        probe = _image_exists
     daemon_running = _docker_daemon_running()
     try:
-        image_built = _image_exists()
+        image_built = probe()
     except Exception:
         image_built = False
     if daemon_running and image_built:
@@ -314,6 +353,9 @@ def _docker_runtime_issues(benchmark_name: str, blocking: bool) -> List[dict]:
     if blocking:
         if not daemon_running:
             message = f"{benchmark_name} needs Docker running (start Docker Desktop first)."
+        elif native:
+            message = (f"{benchmark_name} needs the benchmax-aider-bench image "
+                       "(run: python scripts/aider_native.py build).")
         else:
             message = f"{benchmark_name} needs Docker image (click Build Docker Image)."
     else:
@@ -390,15 +432,17 @@ def _scan_datasets() -> pd.DataFrame:
     for name, (rel_path, _) in DATASETS.items():
         files = _dataset_files(rel_path)
         sample_count = "—"
+        total_bytes = 0
         found = True
         for f in files:
             candidates = [ROOT / f, Path.cwd() / f]
             if EXE_DIR:
                 candidates.extend([EXE_DIR / f, EXE_DIR.parent / f])
-            file_found = any(p.exists() for p in candidates)
-            if not file_found:
+            existing = next((p for p in candidates if p.exists()), None)
+            if existing is None:
                 found = False
                 break
+            total_bytes += _path_size(existing)
             # Use static count from BENCHMARK_META when available (avoids reading 500 MB files).
             if sample_count == "—" and name in BENCHMARK_META:
                 sample_count = f"{BENCHMARK_META[name]['samples']:,}"
@@ -423,6 +467,7 @@ def _scan_datasets() -> pd.DataFrame:
             "Benchmark": name,
             "Installed": "✅" if found else "❌",
             "Samples": sample_count if found else "—",
+            "Size": format_dataset_size(total_bytes) if found else "—",
             "Category": meta.get("category", "—"),
             "Docker": "🐳" if meta.get("docker") else ("◐" if meta.get("docker_partial") else ""),
             "Vision": "👁" if meta.get("vision") else "",
@@ -693,6 +738,81 @@ async def list_provider_models(api_url: str = "") -> dict:
     return {"url": url, "models": ids}
 
 
+_DEFAULT_FETCH_TIMEOUT = 3600  # seconds
+# Above this size a JSON dataset is only structurally checked (truncation)
+# instead of parsed fully: loading a 500 MB file just to validate it would
+# spike memory during an active benchmark run.
+_JSON_FULL_CHECK_MAX_BYTES = 64 * 1024 * 1024
+
+
+def _fetch_timeout() -> int:
+    """Download timeout for fetch scripts, overridable per deployment.
+
+    The old hard 120 s killed LiveCodeBench (~587 MB), MMMU-Pro images, the
+    19 BFCL files and GAIA mid-download. BENCHMAX_DATASET_FETCH_TIMEOUT is in
+    seconds; invalid/non-positive values fall back to the generous default.
+    """
+    raw = os.environ.get("BENCHMAX_DATASET_FETCH_TIMEOUT", "")
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        return _DEFAULT_FETCH_TIMEOUT
+    return value if value > 0 else _DEFAULT_FETCH_TIMEOUT
+
+
+def _resolve_dataset_file(rel_file: str) -> Path | None:
+    """Locate one dataset file exactly like the scan/readiness logic does."""
+    candidates = [ROOT / rel_file, Path.cwd() / rel_file]
+    if EXE_DIR:
+        candidates.extend([EXE_DIR / rel_file, EXE_DIR.parent / rel_file])
+    return next((p for p in candidates if p.exists()), None)
+
+
+def _check_json_structure(path: Path) -> None:
+    """Cheap truncation check for a huge JSON file (no full parse).
+
+    Verifies it is non-empty, starts with an array/object and ends with the
+    matching closer. A partial write almost always breaks one of these.
+    """
+    size = path.stat().st_size
+    if size == 0:
+        raise ValueError("empty file")
+    with open(path, "rb") as f:
+        head = f.read(4096).lstrip()
+        f.seek(max(0, size - 4096))
+        tail = f.read().rstrip()
+    closers = {b"[": b"]", b"{": b"}"}
+    first = head[:1]
+    if first not in closers:
+        raise ValueError("does not start with a JSON array/object")
+    if not tail.endswith(closers[first]):
+        raise ValueError("truncated (missing closing bracket)")
+
+
+def _validate_installed_dataset(rel_path) -> str | None:
+    """Light post-install check; return an error message or None when OK.
+
+    Every expected file must exist (same path resolution as the scan) and each
+    JSON file must parse. Non-JSON entries are only required to exist, so this
+    stays generic across the different dataset shapes.
+    """
+    for rel_file in _dataset_files(rel_path):
+        path = _resolve_dataset_file(rel_file)
+        if path is None:
+            return f"expected file was not written: {rel_file}"
+        if path.suffix.lower() != ".json":
+            continue
+        try:
+            if path.stat().st_size > _JSON_FULL_CHECK_MAX_BYTES:
+                _check_json_structure(path)
+            else:
+                with open(path, encoding="utf-8") as f:
+                    json.load(f)
+        except Exception as e:
+            return f"{rel_file} is not valid JSON ({type(e).__name__}: {e})"
+    return None
+
+
 async def install_dataset(bench_name: str, hf_token: str = "") -> str:
     """Install a single benchmark dataset by running its fetch script.
 
@@ -721,21 +841,32 @@ async def install_dataset(bench_name: str, hf_token: str = "") -> str:
         if saved_token:
             env["HF_TOKEN"] = saved_token
 
+    timeout = _fetch_timeout()
     try:
         result = await asyncio.to_thread(
             subprocess.run,
             [sys.executable, str(script)],
-            capture_output=True, text=True, timeout=120, env=env,
+            capture_output=True, text=True, timeout=timeout, env=env,
         )
         output = (result.stdout + "\n" + result.stderr).strip()
         if result.returncode == 0:
+            problem = _validate_installed_dataset(entry[0])
+            if problem:
+                return (
+                    f"{bench_name} install reported success but the dataset looks "
+                    f"invalid: {problem}"
+                )
             global _dataset_scan_cache, _dataset_scan_cache_time
             _dataset_scan_cache = None
             return f"{bench_name} installed successfully."
         else:
             return f"Installation failed:\n{output[:500]}"
     except subprocess.TimeoutExpired:
-        return f"Installation timed out for {bench_name}."
+        return (
+            f"Installation timed out for {bench_name} after {timeout}s. The download "
+            "was interrupted and a partial file may have been written. Re-run the "
+            "install to finish it (set BENCHMAX_DATASET_FETCH_TIMEOUT to raise the limit)."
+        )
     except Exception as e:
         return f"Error: {e}"
 
@@ -820,7 +951,10 @@ async def get_docker_status() -> dict:
 def _load_hf_token() -> str:
     if HF_TOKEN_FILE.exists():
         try:
-            return _read_secret(HF_TOKEN_FILE.read_text(encoding="utf-8").strip())
+            stored = HF_TOKEN_FILE.read_text(encoding="utf-8").strip()
+            # Legacy plaintext gets re-protected on first read, not just next save.
+            _migrate_legacy_secret(HF_TOKEN_FILE, stored)
+            return _read_secret(stored)
         except Exception:
             logger.warning(f"Failed to read HF token file {HF_TOKEN_FILE}", exc_info=True)
     return ""
@@ -854,10 +988,18 @@ def _harden_secret_file(path, *, protected: bool = True) -> None:
             user = os.environ.get("USERDOMAIN", "") + "\\" + os.environ.get("USERNAME", "")
             if not user.strip("\\"):
                 user = getpass.getuser()
-            subprocess.run(
-                ["icacls", str(path), "/inheritance:r", "/grant:r", f'"{user}":(R,W)'],
+            # One argv element, no embedded quotes: icacls parses
+            # `DOMAIN\user:(R,W)` itself; `"user":(R,W)` becomes a literal
+            # quoted principal that icacls rejects.
+            proc = subprocess.run(
+                ["icacls", str(path), "/inheritance:r", "/grant:r", f"{user}:(R,W)"],
                 capture_output=True, timeout=10, check=False,
             )
+            if proc.returncode != 0:
+                logger.warning(
+                    "icacls could not restrict ACL on %s (exit %s); secure the "
+                    "records/ directory manually", path, proc.returncode,
+                )
         except Exception:
             logger.warning(
                 "Could not restrict Windows ACL on %s; secure the records/ "
@@ -869,6 +1011,27 @@ def _harden_secret_file(path, *, protected: bool = True) -> None:
             "and chmod is ineffective on NTFS — best-effort ACL only; do not "
             "share this directory)", path,
         )
+
+
+def _migrate_legacy_secret(path, stored: str) -> None:
+    """Re-protect a legacy plaintext secret in place on first read.
+
+    Older builds wrote these files unwrapped; wrapping only on the next save
+    leaves the plaintext on disk indefinitely. Best effort only: if DPAPI is
+    unavailable (or the rewrite fails) we keep the readable plaintext and
+    never raise into the caller.
+    """
+    if not stored or stored.startswith(_DPAPI_PREFIX):
+        return
+    try:
+        wrapped = _dpapi_protect(stored)
+        if wrapped is None:
+            return
+        path.write_text(wrapped, encoding="utf-8")
+        _harden_secret_file(path, protected=True)
+    except Exception:
+        logger.warning("Could not migrate legacy plaintext secret at %s", path,
+                       exc_info=True)
 
 
 def _save_hf_token(token: str) -> str:
@@ -913,9 +1076,10 @@ def load_lb_settings() -> str:
     if not _state._LB_SUPABASE_KEY:
         if LB_SETTINGS_FILE.exists():
             try:
-                _state._LB_SUPABASE_KEY = _read_secret(
-                    LB_SETTINGS_FILE.read_text(encoding="utf-8").strip()
-                )
+                stored = LB_SETTINGS_FILE.read_text(encoding="utf-8").strip()
+                # Legacy plaintext gets re-protected on first read, not just next save.
+                _migrate_legacy_secret(LB_SETTINGS_FILE, stored)
+                _state._LB_SUPABASE_KEY = _read_secret(stored)
             except Exception:
                 logger.warning(f"Failed to read leaderboard settings {LB_SETTINGS_FILE}", exc_info=True)
     return _state._LB_SUPABASE_KEY

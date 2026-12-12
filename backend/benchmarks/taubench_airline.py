@@ -11,17 +11,26 @@ Upstream design reimplemented (not imported — upstream requires Python
 - Half-duplex loop: fixed agent greeting -> alternate agent/user turns ->
   tool calls executed synchronously in-process (plain dict ops).
 - Termination: agent ``###STOP###``, user ``###STOP###`` / ``###TRANSFER###``
-  / ``###OUT-OF-SCOPE###``, 30 agent-turn cap, abort at 10 consecutive
+  / ``###OUT-OF-SCOPE###``, 50 agent-turn cap, abort at 10 consecutive
   tool errors (upstream ``max_steps=100`` per routing hop / ``max_errors=10``),
   or a conversation stall (the last two messages from the same side are
   identical — at temperature 0 the user sim re-emits its previous line
   verbatim whenever the agent repeats its question, so nothing can
   progress and the loop would burn the whole cap).
-- A sample that ends without a proper resolution (agent/user stop, transfer)
-  having made ZERO tool calls is scored incorrect even though the end-state
-  DB hash may equal gold (read-only or empty reference actions leave the
-  hash equal to the base DB). End-state grading cannot distinguish "refused
-  the task" from "never engaged"; the zero-tool-call rule is the guard.
+- Termination gate (upstream ``evaluate_simulation``): a simulation that
+  did not end with AGENT_STOP or USER_STOP is reward 0 regardless of the
+  end state. Upstream ends a human transfer as AGENT_STOP, so
+  agent_stop/user_stop/transfer are the proper ends here. Everything else
+  (empty response, stall, turn cap, errors) is scored incorrect.
+- A sample that ends having made ZERO tool calls is scored incorrect even
+  though the end-state DB hash may equal gold (read-only or empty reference
+  actions leave the hash equal to the base DB). End-state grading cannot
+  distinguish "refused the task" from "never engaged"; the zero-tool-call
+  rule is the guard. On tasks whose grading is vacuous (gold DB == base DB
+  and no communicate_info) but which DO have reference actions, a zero-tool
+  conversation is also rejected: doing nothing cannot demonstrate the
+  lookup/answer the task asked for. Tasks with no reference actions (e.g.
+  a refusal task) keep the upstream behaviour.
   Agents that properly terminate (or at least call tools) are graded on
   DB x COMMUNICATE as upstream does.
 - Grading (upstream ``reward_basis=[DB, COMMUNICATE]`` for all 50 tasks):
@@ -67,9 +76,13 @@ GREETING = "Hi! How can I help you today?"
 AGENT_STOP = "###STOP###"
 USER_STOP_TOKENS = ("###STOP###", "###TRANSFER###", "###OUT-OF-SCOPE###")
 MAX_CONSECUTIVE_TOOL_ERRORS = 10
+# Upstream ends a transfer as AGENT_STOP; the other two are its proper ends.
+PROPER_TERMINATIONS = frozenset({"agent_stop", "user_stop", "transfer"})
 # Stored-trajectory truncation limits (display/DB size, not grading).
 _TURN_CONTENT_MAX_CHARS = 4000
 _TOOL_CONTENT_MAX_CHARS = 2000
+_TOOL_BLOCK_RE = re.compile(r"```tool\s*\n.*?\n\s*```", re.DOTALL)
+
 
 AGENT_INSTRUCTION = (
     "You are a customer service agent that helps the user according to the "
@@ -88,6 +101,18 @@ TOOL_PROTOCOL = (
     "You may make multiple tool calls in one turn by emitting multiple blocks.\n"
     "After receiving tool results, continue helping the user. When the user's "
     "request is fully resolved, end your message with ###STOP### on its own line."
+)
+
+# Appended to the upstream user-simulator guidelines. The simulator only
+# knows what the scenario told it; without this it invents system data
+# (reservation IDs, fake tool results) and misleads the agent.
+USER_OUTPUT_GUARD = (
+    "\n\n<output_rules>\n"
+    "Speak only as the customer, in natural language.\n"
+    "Never output JSON, tool calls, or tool results.\n"
+    "Never invent reservation IDs, flight numbers, prices, or system data "
+    "you were not told; if you do not know something, ask the agent.\n"
+    "</output_rules>"
 )
 
 # ── Tool schemas (hand-written from upstream tools.py) ─────────────────
@@ -154,6 +179,44 @@ TOOL_SCHEMAS = [
         "properties": {"flight_number": {"type": "string"}, "date": {"type": "string"}},
         "required": ["flight_number", "date"]}},
 ]
+
+# Integer-typed tool parameters (upstream pydantic coerces "3" -> 3; the
+# plain-dict port would otherwise store the string in the DB and mismatch
+# the gold hash for an otherwise-correct trajectory).
+_TOOL_INT_FIELDS = {
+    tool["name"]: {
+        p for p, info in (tool.get("parameters") or {}).get("properties", {}).items()
+        if info.get("type") == "integer"
+    }
+    for tool in TOOL_SCHEMAS
+}
+
+
+def _coerce_int_args(name: str, args: Dict[str, Any]) -> Dict[str, Any]:
+    """Coerce integer-typed tool arguments the way upstream pydantic does."""
+    fields = _TOOL_INT_FIELDS.get(name)
+    if not fields or not isinstance(args, dict):
+        return args
+    coerced = dict(args)
+    for field in fields:
+        value = coerced.get(field)
+        if isinstance(value, str):
+            try:
+                coerced[field] = int(value)
+            except ValueError:
+                continue
+    if name == "book_reservation" and isinstance(coerced.get("payment_methods"), list):
+        payments = []
+        for payment in coerced["payment_methods"]:
+            if isinstance(payment, dict) and isinstance(payment.get("amount"), str):
+                try:
+                    payment = {**payment, "amount": float(payment["amount"])}
+                except ValueError:
+                    pass
+            payments.append(payment)
+        coerced["payment_methods"] = payments
+    return coerced
+
 
 _AIRPORTS = [
     ("SFO", "San Francisco"), ("JFK", "New York"), ("LAX", "Los Angeles"),
@@ -503,6 +566,7 @@ class _AirlineEnv:
 
     def call(self, name: str, args: Dict[str, Any]) -> Any:
         """Dispatch a tool call by name. Raises ValueError on unknown tools."""
+        args = _coerce_int_args(name, args)
         if name == "book_reservation":
             return self.book_reservation(args)
         if name == "calculate":
@@ -625,6 +689,7 @@ class Tau3AirlineBenchmark(MultiTurnBenchmark):
     """tau3-bench airline domain: multi-turn customer-service tool use."""
 
     _base_db: Optional[Dict[str, Any]] = None
+    _base_hash: Optional[str] = None
     _policy: Optional[str] = None
     _guidelines: Optional[str] = None
     _data_lock = threading.Lock()
@@ -651,6 +716,7 @@ class Tau3AirlineBenchmark(MultiTurnBenchmark):
                     )
                 with open(p, encoding="utf-8") as f:
                     cls._base_db = json.load(f)
+                cls._base_hash = _db_hash(cls._base_db)
                 logger.info("Loaded Tau3-Airline base DB: %d reservations",
                             len(cls._base_db.get("reservations", {})))
             for attr, fname in (("_policy", "taubench_airline_policy.md"),
@@ -761,6 +827,7 @@ class Tau3AirlineBenchmark(MultiTurnBenchmark):
         return (
             self._guidelines.strip()
             + "\n\n<scenario>\n" + scenario + "\n</scenario>"
+            + USER_OUTPUT_GUARD
         )
 
     # -- tool-call parsing (GAIA text protocol) --
@@ -795,7 +862,11 @@ class Tau3AirlineBenchmark(MultiTurnBenchmark):
 
     # -- gold computation + grading --
     def _gold_hash(self, sample: Dict[str, Any]) -> str:
-        """Fresh base DB + replay of reference actions (upstream gold env)."""
+        """Fresh base DB + replay of reference actions (upstream gold env).
+
+        A reference action that fails would leave a partially-replayed gold
+        DB and silently make the task unpassable, so it is a hard error.
+        """
         self._load_shared()
         assert self._base_db is not None
         db = copy.deepcopy(self._base_db)
@@ -804,9 +875,26 @@ class Tau3AirlineBenchmark(MultiTurnBenchmark):
             try:
                 env.call(action.get("name", ""), action.get("arguments") or {})
             except Exception as e:
-                logger.warning("Gold replay: %s(%s) failed: %s",
-                               action.get("name"), action.get("arguments"), e)
+                raise RuntimeError(
+                    f"Gold replay failed for {sample.get('task_id')}: "
+                    f"{action.get('name')}({action.get('arguments')}): {e}"
+                ) from e
         return _db_hash(db)
+
+    @classmethod
+    def _base_db_hash(cls) -> str:
+        cls._load_shared()
+        assert cls._base_db is not None
+        if cls._base_hash is None:
+            cls._base_hash = _db_hash(cls._base_db)
+        return cls._base_hash
+
+    def _grading_is_vacuous(self, sample: Dict[str, Any]) -> bool:
+        """True when DB+COMMUNICATE cannot tell any end state from doing nothing."""
+        return (
+            not (sample.get("communicate_info") or [])
+            and self._gold_hash(sample) == self._base_db_hash()
+        )
 
     def replay_reference(self, sample: Dict[str, Any]) -> Dict[str, Any]:
         """Replay reference actions on a fresh DB (gold-replay self-check helper).
@@ -830,12 +918,18 @@ class Tau3AirlineBenchmark(MultiTurnBenchmark):
     def _communicate_match(sample: Dict[str, Any],
                            conversation: List[Dict[str, str]]) -> Dict[str, Any]:
         """Upstream CommunicateEvaluator semantics: case-insensitive substring,
-        commas stripped from the message side only. Empty -> auto-pass."""
+        commas stripped from the message side only. Empty -> auto-pass.
+
+        Tool-call blocks are removed first: upstream matches only an
+        AssistantMessage's text content, never its tool calls, while this
+        text protocol embeds tool JSON in the same message.
+        """
         needed = sample.get("communicate_info") or []
         if not needed:
             return {"match": True, "missing": [], "needed": []}
         agent_texts = [
-            m.get("content", "") for m in conversation if m.get("role") == "assistant"
+            _TOOL_BLOCK_RE.sub(" ", m.get("content") or "")
+            for m in conversation if m.get("role") == "assistant"
         ]
         missing = [
             info for info in needed
@@ -966,7 +1060,7 @@ class Tau3AirlineBenchmark(MultiTurnBenchmark):
         self._load_shared()
         assert self._base_db is not None
         task_id = sample.get("task_id", "")
-        max_turns = sample.get("max_turns", 30)
+        max_turns = sample.get("max_turns", 50)
         max_wall_clock = sample.get("max_wall_clock_sec", 1200)
 
         working_db = copy.deepcopy(self._base_db)
@@ -1157,31 +1251,44 @@ class Tau3AirlineBenchmark(MultiTurnBenchmark):
             score_result = {"correct": False, "score": 0.0,
                             "details": {"error": f"Scoring failed: {e}"}}
         else:
-            # End-state grading alone cannot tell "refused the task" from
-            # "never engaged": read-only/empty reference actions leave the
-            # end-state hash equal to the base DB, so an untouched, going-
-            # nowhere conversation would score DB x COMMUNICATE = 1.0. A run
-            # that made zero tool calls and did not end on a proper signal
-            # (agent/user stop, transfer) is incorrect by construction.
-            proper_end = termination in ("agent_stop", "user_stop", "transfer")
-            # Zero tool calls can only be legitimate when the agent genuinely
-            # engaged and stopped cleanly; an empty/abnormal/empty-response run
-            # never attempted the task and must not score correct (even for
-            # tasks with empty reference actions / communicate_info).
-            if tool_calls_made == 0 and (
-                not proper_end
-                or termination == "empty_response"
-                or not final_response.strip()
+            details = dict(score_result.get("details") or {})
+            # Upstream evaluate_simulation(): a simulation that did not end
+            # with AGENT_STOP or USER_STOP is reward 0 regardless of the end
+            # state (a transfer ends as AGENT_STOP upstream). End-state
+            # match alone must not turn a cut-off conversation into a pass.
+            if termination not in PROPER_TERMINATIONS:
+                details["termination_gate"] = True
+                if score_result.get("correct"):
+                    details["error"] = (
+                        "Conversation ended prematurely "
+                        f"(termination={termination}) before the task was "
+                        "completed")
+                score_result = {"correct": False, "score": 0.0,
+                                "details": details}
+            elif tool_calls_made == 0 and (
+                not final_response.strip()
+                or (
+                    (sample.get("reference_actions") or [])
+                    and self._grading_is_vacuous(sample)
+                )
             ):
+                # Zero tool calls can only be legitimate when the agent
+                # genuinely engaged and stopped cleanly. On a task whose
+                # grading is vacuous (gold DB == base DB, nothing to
+                # communicate) but which asks for lookups, doing nothing
+                # cannot demonstrate the requested answer.
                 logger.info(
                     "Tau3-Airline %s: no tool calls made (termination=%s) — "
                     "scoring incorrect", task_id, termination)
-                details = dict(score_result.get("details") or {})
                 details["tool_calls_made"] = 0
+                details["engagement_rule"] = True
                 details["error"] = (
-                    f"No tool calls were made and the conversation ended "
-                    f"abnormally (termination={termination}) — task not attempted")
-                score_result = {"correct": False, "score": 0.0, "details": details}
+                    "No tool calls were made on a task whose end state is "
+                    "unverifiable (gold DB equals base DB, nothing to "
+                    "communicate) and the conversation made no attempt "
+                    f"(termination={termination})")
+                score_result = {"correct": False, "score": 0.0,
+                                "details": details}
         finally:
             self._live_db.pop(task_id, None)
         score_result.setdefault("details", {}).setdefault("tool_calls_made", tool_calls_made)

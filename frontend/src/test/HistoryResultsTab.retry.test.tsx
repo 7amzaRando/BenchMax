@@ -94,6 +94,15 @@ describe('HistoryResultsTab retry-by-failure-type', () => {
     await waitFor(() => expect(vi.mocked(retryFailedSamples)).toHaveBeenCalledWith(1, {}))
   })
 
+  it('passes a max-tokens override with the retry', async () => {
+    await openFailedRun()
+    fireEvent.click(screen.getByRole('button', { name: 'Retry failed by failure type' }))
+    fireEvent.change(screen.getByLabelText('Max completion tokens for this retry'), { target: { value: '16384' } })
+    fireEvent.click(screen.getByRole('menuitem', { name: /No answer/ }))
+    await waitFor(() => expect(vi.mocked(retryFailedSamples)).toHaveBeenCalledWith(
+      1, { failure_types: ['no_answer'], max_completion_tokens: 16384 }))
+  })
+
   it('surfaces a 409 refusal as an error toast', async () => {
     vi.mocked(retryFailedSamples).mockRejectedValueOnce(new Error('HTTP 409: Run is already active'))
     await openFailedRun()

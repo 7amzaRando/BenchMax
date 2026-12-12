@@ -111,6 +111,22 @@ class TestExtractionLastBlock:
         raw = "```python\nREAL_CODE_BLOCK_CONTENT\n```\n```\n```\n"
         assert _extract(raw) == "REAL_CODE_BLOCK_CONTENT"
 
+    def test_untagged_code_then_prose_prefers_code(self):
+        # A plain-fenced summary after the code must never be graded as code.
+        raw = "```\nCODE_BLOCK_LONGER_CONTENT\n```\nSummary:\n```\nPROSE\n```\n"
+        assert _extract(raw) == "CODE_BLOCK_LONGER_CONTENT"
+
+
+class TestRetryPrompt:
+    def test_retry_shows_the_models_own_first_attempt(self):
+        p = AiderPolyglotBenchmark._build_retry_prompt(
+            {"source_path": "x.py", "language": "python", "instruction": "do it"},
+            "UNIQUE_ATTEMPT_ONE_CODE",
+            "FAIL: boom",
+        )
+        assert "UNIQUE_ATTEMPT_ONE_CODE" in p
+        assert "FAIL: boom" in p
+
 
 class TestMiniDataset:
     def test_javascript_sample_has_no_pinned_toolchain(self):

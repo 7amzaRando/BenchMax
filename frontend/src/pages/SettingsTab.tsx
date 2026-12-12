@@ -7,6 +7,7 @@ import { useToast } from '@/components/ui/toast-provider'
 import { Hint } from '@/components/ui/hint'
 import { CopyButton } from '@/components/ui/copy-button'
 import { ConfirmDialog } from '@/components/ui/confirm-dialog'
+import DataMaintenancePanel from '@/components/DataMaintenancePanel'
 
 type SettingsPatch = Extract<Action, { type: 'SET_SETTINGS' }>['payload']
 
@@ -100,6 +101,19 @@ function mcpSnippet(mcp: api.McpInfo, client: string, origin: string): string {
   return JSON.stringify({ mcpServers: { benchmax: { command: py, args: [srv], env } } }, null, 2)
 }
 
+// Webhook destinations often carry a secret token in the path — show only
+// the origin so the list stays readable without leaking the full URL.
+function maskWebhookUrl(url: string): string {
+  try {
+    const u = new URL(url)
+    const suffix = u.pathname && u.pathname !== '/' ? '/…' : ''
+    return `${u.protocol}//${u.host}${suffix}`
+  } catch {
+    const clean = url.split('?')[0]
+    return clean.length > 16 ? `${clean.slice(0, 16)}…` : clean
+  }
+}
+
 const SECTIONS: { id: string; label: string }[] = [
   { id: 'run-defaults', label: 'Run defaults' },
   { id: 'resilience', label: 'Connection resilience' },
@@ -108,8 +122,10 @@ const SECTIONS: { id: string; label: string }[] = [
   { id: 'provider', label: 'Provider' },
   { id: 'access', label: 'Access & secrets' },
   { id: 'mcp', label: 'AI access (MCP)' },
+  { id: 'webhooks', label: 'Webhooks' },
   { id: 'updates', label: 'Updates' },
   { id: 'data', label: 'Data' },
+  { id: 'data-maintenance', label: 'Data maintenance' },
   { id: 'custom', label: 'Custom benchmarks' },
   { id: 'about', label: 'About' },
 ]
@@ -134,6 +150,24 @@ export default function SettingsTab() {
   const [mcp, setMcp] = useState<api.McpInfo | null>(null)
   const [mcpClient, setMcpClient] = useState('claude')
   const [mcpInstalled, setMcpInstalled] = useState<string | null>(null)
+  // — Storage locations (resolved by the server for source vs .exe installs) —
+  const [storage, setStorage] = useState<api.StorageLocations | null>(null)
+  const [storageLoading, setStorageLoading] = useState(false)
+  const [storageOpening, setStorageOpening] = useState<string | null>(null)
+  // — Webhooks: event subscription registry. Loaded lazily on panel focus/click —
+  // never on mount (SettingsTab renders inside a fully mocked API in tests).
+  const [webhookEvents, setWebhookEvents] = useState<api.WebhookEventOption[]>([])
+  const [webhooks, setWebhooks] = useState<api.WebhookEntry[]>([])
+  const [webhooksLoaded, setWebhooksLoaded] = useState(false)
+  const [webhooksLoading, setWebhooksLoading] = useState(false)
+  const [webhookError, setWebhookError] = useState<string | null>(null)
+  const [webhookUrl, setWebhookUrl] = useState('')
+  const [newHookEvents, setNewHookEvents] = useState<string[]>(['run.completed'])
+  const [editingHook, setEditingHook] = useState<string | null>(null)
+  const [editEvents, setEditEvents] = useState<string[]>([])
+  const [webhookBusy, setWebhookBusy] = useState(false)
+  const [webhookDelete, setWebhookDelete] = useState<api.WebhookEntry | null>(null)
+  const webhookLoadingRef = useRef(false)
   // — Custom benchmarks —
   const [customs, setCustoms] = useState<api.CustomBenchmarkMeta[]>([])
   const [customDlg, setCustomDlg] = useState<CustomDlg | null>(null)
@@ -159,6 +193,113 @@ export default function SettingsTab() {
 
   const loadCustoms = () =>
     api.listCustomBenchmarks().then(r => setCustoms(r.benchmarks || [])).catch(() => setCustoms([]))
+
+  const showStorage = () => {
+    setStorageLoading(true)
+    api.getStorageLocations()
+      .then(r => setStorage(r))
+      .catch(err => toast({ title: 'Could not load storage locations', description: String(err?.message || err), variant: 'error' }))
+      .finally(() => setStorageLoading(false))
+  }
+
+  const openStorage = (loc: api.StorageLocation) => {
+    setStorageOpening(loc.key)
+    api.openStorageFolder(loc.key)
+      .then(() => toast({ title: 'Folder opened', description: loc.label, variant: 'success' }))
+      .catch(err => toast({
+        title: 'Could not open folder',
+        description: String(err?.message || err).includes('403')
+          ? 'Open folders from the server machine itself.'
+          : String(err?.message || err),
+        variant: 'error',
+      }))
+      .finally(() => setStorageOpening(null))
+  }
+
+  const errText = (e: unknown) => e instanceof Error ? e.message : String(e)
+
+  const loadWebhooks = async (force = false): Promise<void> => {
+    if (webhookLoadingRef.current && !force) return
+    webhookLoadingRef.current = true
+    setWebhooksLoading(true)
+    setWebhookError(null)
+    try {
+      const [options, list] = await Promise.all([api.listWebhookEvents(), api.listWebhooks()])
+      setWebhookEvents(options.events || [])
+      setWebhooks(list.webhooks || [])
+      setWebhooksLoaded(true)
+    } catch (e) {
+      setWebhookError(errText(e))
+    } finally {
+      webhookLoadingRef.current = false
+      setWebhooksLoading(false)
+    }
+  }
+
+  const ensureWebhooks = () => { if (!webhooksLoaded) void loadWebhooks() }
+
+  const toggleEvent = (id: string, current: string[], setter: (next: string[]) => void) => {
+    setter(current.includes(id) ? current.filter(x => x !== id) : [...current, id])
+  }
+
+  const addWebhook = async () => {
+    const url = webhookUrl.trim()
+    if (!url) {
+      toast({ title: 'Enter a webhook URL', description: 'A full http(s) endpoint is required.', variant: 'error' })
+      return
+    }
+    setWebhookBusy(true)
+    try {
+      await api.registerWebhook(url, newHookEvents)
+      setWebhookUrl('')
+      setNewHookEvents(['run.completed'])
+      await loadWebhooks(true)
+      toast({ title: 'Webhook added', description: 'Selected run events will be sent to this endpoint.', variant: 'success' })
+    } catch (e) {
+      toast({ title: 'Could not add webhook', description: errText(e), variant: 'error' })
+    } finally {
+      setWebhookBusy(false)
+    }
+  }
+
+  const saveHookEvents = async (id: string) => {
+    setWebhookBusy(true)
+    try {
+      await api.updateWebhookEvents(id, editEvents)
+      setEditingHook(null)
+      await loadWebhooks(true)
+      toast({ title: 'Webhook events updated', variant: 'success' })
+    } catch (e) {
+      toast({ title: 'Could not update webhook', description: errText(e), variant: 'error' })
+    } finally {
+      setWebhookBusy(false)
+    }
+  }
+
+  const deleteHook = async () => {
+    if (!webhookDelete) return
+    const target = webhookDelete
+    setWebhookBusy(true)
+    try {
+      await api.deleteWebhook(target.id)
+      await loadWebhooks(true)
+      toast({ title: 'Webhook deleted', description: maskWebhookUrl(target.url), variant: 'success' })
+    } catch (e) {
+      toast({ title: 'Could not delete webhook', description: errText(e), variant: 'error' })
+    } finally {
+      setWebhookBusy(false)
+      setWebhookDelete(null)
+    }
+  }
+
+  // Keep events that were registered before their id was added to the catalog.
+  const webhookEventOptions: api.WebhookEventOption[] = (() => {
+    const byId = new Map<string, string>()
+    for (const option of webhookEvents) byId.set(option.id, option.label || option.id)
+    for (const hook of webhooks) for (const id of hook.events || []) if (!byId.has(id)) byId.set(id, id)
+    if (!byId.has('run.completed')) byId.set('run.completed', 'run.completed')
+    return Array.from(byId, ([id, label]) => ({ id, label })).sort((a, b) => a.id.localeCompare(b.id))
+  })()
 
   useEffect(() => {
     api.authStatus().then(r => { setLanSet(r.password_set); setLanEnabled(r.lan_enabled !== false) }).catch(() => { setLanSet(null); setLanEnabled(null) })
@@ -663,6 +804,105 @@ export default function SettingsTab() {
         )}
       </Section>
 
+      <Section id="webhooks" title="Webhooks" desc="Send run lifecycle events to your own HTTP endpoint. BenchMax POSTs JSON with the event id and run details." wide hint="Webhook URLs are masked in the list. Event types load when you open this panel, not on page load.">
+        <div className="space-y-4" onFocusCapture={ensureWebhooks} onClick={ensureWebhooks}>
+          <div>
+            <span className="text-xs font-medium">Add a webhook</span>
+            <div className="mt-1.5 flex flex-wrap gap-2">
+              <input value={webhookUrl} onChange={e => setWebhookUrl(e.target.value)}
+                placeholder="https://example.com/benchmax-hook"
+                className={`${inputCls} max-w-[420px] font-mono`} aria-label="Webhook URL" />
+              <button onClick={() => void addWebhook()} disabled={webhookBusy}
+                className="px-4 py-2 rounded-lg bg-primary text-white text-sm font-medium hover:bg-[var(--primary-dark)] disabled:opacity-50">
+                Add webhook
+              </button>
+            </div>
+          </div>
+          <div>
+            <span className="text-xs font-medium">Subscribe to events <Hint text="Pick one or more events. run.completed is selected by default." /></span>
+            {webhooksLoaded ? (
+              <div className="mt-1.5 flex flex-wrap gap-x-4 gap-y-1.5">
+                {webhookEventOptions.map(option => (
+                  <label key={option.id} className="flex items-center gap-1.5 text-[11px]">
+                    <input type="checkbox" checked={newHookEvents.includes(option.id)}
+                      onChange={() => toggleEvent(option.id, newHookEvents, setNewHookEvents)} />
+                    <span className="font-mono">{option.id}</span>
+                    {option.label !== option.id && <span className="text-muted-foreground">— {option.label}</span>}
+                  </label>
+                ))}
+              </div>
+            ) : (
+              <p className="mt-1.5 text-[11px] text-muted-foreground">
+                {webhooksLoading ? 'Loading event types…' : 'Click anywhere in this panel to load event types.'}
+              </p>
+            )}
+          </div>
+          {webhookError && (
+            <div role="alert" className="flex flex-wrap items-center gap-2 rounded-lg border border-red-200 bg-red-50 p-2 text-[11px] text-red-700 dark:border-red-900 dark:bg-red-950/30 dark:text-red-400">
+              <span>Could not load webhooks: {webhookError}</span>
+              <button onClick={() => void loadWebhooks(true)}
+                className="px-2 py-1 rounded border border-current text-[11px] hover:bg-red-100 dark:hover:bg-red-950/50">Retry</button>
+            </div>
+          )}
+          <div>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="text-xs font-medium">Registered webhooks</span>
+              <button onClick={() => void loadWebhooks(true)} disabled={webhooksLoading}
+                className="px-2 py-1 rounded border border-border text-[11px] hover:bg-muted disabled:opacity-60">
+                {webhooksLoading ? 'Loading…' : 'Refresh'}
+              </button>
+            </div>
+            {!webhooksLoaded && !webhookError && (
+              <p className="mt-2 text-[11px] text-muted-foreground">No webhooks loaded yet. Click this panel or press Refresh.</p>
+            )}
+            {webhooksLoaded && !webhookError && webhooks.length === 0 && (
+              <p className="mt-2 text-[11px] text-muted-foreground">No webhooks registered yet. Add one above to receive run events.</p>
+            )}
+            {webhooks.length > 0 && (
+              <ul className="mt-2 divide-y divide-border rounded-lg border border-border">
+                {webhooks.map(hook => (
+                  <li key={hook.id} className="px-3 py-2">
+                    <div className="flex flex-wrap items-start gap-2">
+                      <div className="min-w-0 flex-1">
+                        <div className="break-all font-mono text-[11px]">{maskWebhookUrl(hook.url)}</div>
+                        <div className="mt-1 flex flex-wrap gap-1">
+                          {hook.events && hook.events.length ? hook.events.map(ev => (
+                            <span key={ev} className="rounded-full border border-border px-1.5 py-0.5 font-mono text-[10px]">{ev}</span>
+                          )) : <span className="text-[10px] text-muted-foreground">No events subscribed</span>}
+                        </div>
+                      </div>
+                      <button onClick={() => { setEditingHook(hook.id); setEditEvents([...(hook.events || [])]) }}
+                        className="px-2 py-1 rounded border border-border text-[11px] hover:bg-muted">Edit events</button>
+                      <button onClick={() => setWebhookDelete(hook)}
+                        className="px-2 py-1 rounded border border-red-200 text-[11px] text-red-600 hover:bg-red-50 dark:border-red-900 dark:text-red-400 dark:hover:bg-red-950/30">Delete</button>
+                    </div>
+                    {editingHook === hook.id && (
+                      <div className="mt-2 rounded-lg border border-border bg-muted/30 p-2">
+                        <div className="flex flex-wrap gap-x-4 gap-y-1.5">
+                          {webhookEventOptions.map(option => (
+                            <label key={option.id} className="flex items-center gap-1.5 text-[11px]">
+                              <input type="checkbox" checked={editEvents.includes(option.id)}
+                                onChange={() => toggleEvent(option.id, editEvents, setEditEvents)} />
+                              <span className="font-mono">{option.id}</span>
+                            </label>
+                          ))}
+                        </div>
+                        <div className="mt-2 flex gap-2">
+                          <button onClick={() => void saveHookEvents(hook.id)} disabled={webhookBusy}
+                            className="px-3 py-1 rounded-lg bg-primary text-white text-[11px] font-medium disabled:opacity-50">Save</button>
+                          <button onClick={() => setEditingHook(null)}
+                            className="px-3 py-1 rounded border border-border text-[11px] hover:bg-muted">Cancel</button>
+                        </div>
+                      </div>
+                    )}
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
+        </div>
+      </Section>
+
       <Section id="updates" title="Updates" desc="BenchMax checks GitHub releases for a newer version. No auto-install — you always choose.">
         <label className="flex items-center gap-2 text-xs">
           <input
@@ -694,7 +934,7 @@ export default function SettingsTab() {
         </div>
       </Section>
 
-      <Section id="data" title="Data" desc="Your runs live in records/benchmax.db on the server machine." hint={<>Back up by stopping the server and copying <code className="font-mono">records/benchmax.db</code>. Deleting runs happens on the History tab, where each row can be reviewed first.</>}>
+      <Section id="data" title="Data" desc="Your runs and settings live under the server's BenchMax data folder." hint="Back up by stopping the server and copying the database file shown below. Deleting runs happens on the History tab, where each row can be reviewed first.">
         <div className="flex flex-wrap items-center gap-2">
           <button
             onClick={() => {
@@ -762,7 +1002,65 @@ export default function SettingsTab() {
           >
             Reset all settings
           </button>
+          <button
+            onClick={showStorage}
+            disabled={storageLoading}
+            className="px-4 py-2 rounded-lg border border-primary/40 text-sm text-primary hover:bg-primary/10 disabled:opacity-60"
+          >
+            {storageLoading ? 'Finding folders…' : 'Show storage locations'}
+          </button>
         </div>
+        {storage && (
+          <div className="mt-4 space-y-3 rounded-lg border border-border bg-muted/30 p-3">
+            <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+              <span className="rounded-full border border-border px-2 py-0.5 font-medium text-foreground">
+                {storage.mode === 'exe' ? 'Standalone .exe' : 'Source checkout'}
+              </span>
+              <span>
+                {storage.mode === 'exe'
+                  ? 'Built-in benchmarks are compiled into the executable and quick-test datasets are unpacked on each launch. Use the folders below for your own files.'
+                  : 'Running from the repository — benchmark definitions and datasets are plain files on disk.'}
+              </span>
+            </div>
+            <ul className="divide-y divide-border">
+              {storage.locations.map(loc => (
+                <li key={loc.key} className="flex flex-wrap items-start gap-x-2 gap-y-1 py-2">
+                  <div className="min-w-0 flex-1">
+                    <div className="text-xs font-medium text-foreground">{loc.label}</div>
+                    <div className="break-all font-mono text-[11px] text-muted-foreground">
+                      {loc.path ?? <span className="italic">Not a loose folder on disk</span>}
+                    </div>
+                    {loc.note && <div className="text-[11px] text-muted-foreground">{loc.note}</div>}
+                    {loc.file_count != null && (
+                      <div className="text-[11px] text-muted-foreground">{loc.file_count} JSON file{loc.file_count === 1 ? '' : 's'}</div>
+                    )}
+                  </div>
+                  {loc.path && <CopyButton value={loc.path} />}
+                  {loc.kind === 'dir' && loc.exists && (
+                    <button
+                      onClick={() => openStorage(loc)}
+                      disabled={storageOpening === loc.key}
+                      aria-label={`Open ${loc.label} folder`}
+                      className="px-2 py-1 rounded border border-border text-[11px] hover:bg-muted disabled:opacity-60"
+                    >
+                      {storageOpening === loc.key ? 'Opening…' : 'Open folder'}
+                    </button>
+                  )}
+                </li>
+              ))}
+            </ul>
+            <details className="text-xs text-muted-foreground">
+              <summary className="cursor-pointer hover:text-foreground">All folders searched for datasets</summary>
+              <ul className="mt-2 space-y-1 font-mono text-[11px]">
+                {storage.dataset_dirs.map((dir, i) => <li key={`${dir}-${i}`}>{dir}</li>)}
+              </ul>
+            </details>
+          </div>
+        )}
+      </Section>
+
+      <Section id="data-maintenance" title="Data maintenance" desc="Review what is stored on disk and run conservative cleanup jobs. Every destructive action shows a preview first." wide hint="Cleanup never touches benchmark datasets, run history or the live database rows. Loading the overview is read-only.">
+        <DataMaintenancePanel />
       </Section>
 
       <Section id="custom" title="Custom benchmarks" desc="Author your own benchmark as JSON — it appears on the Run tab next to the built-ins." wide hint="Custom benchmarks run locally and use the built-in scorers. Allowed question types: mcq, mcq_multi, exact, exact_multi, constraint, free_form.">
@@ -893,6 +1191,15 @@ export default function SettingsTab() {
         title="Delete custom benchmark?"
         description={customDelete ? `${customDelete.name} (${customDelete.samples} questions) will be removed from the Run tab. Past run results stay in your history.` : ''}
         onConfirm={deleteCustom}
+        confirmText="Delete"
+      />
+
+      <ConfirmDialog
+        open={webhookDelete !== null}
+        onOpenChange={open => { if (!open) setWebhookDelete(null) }}
+        title="Delete webhook?"
+        description={webhookDelete ? `${maskWebhookUrl(webhookDelete.url)} will stop receiving run events. This cannot be undone.` : ''}
+        onConfirm={() => void deleteHook()}
         confirmText="Delete"
       />
       </div>

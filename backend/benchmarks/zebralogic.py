@@ -53,29 +53,35 @@ def _last_balanced_json(text: str) -> Optional[str]:
     return spans[-1] if spans else None
 
 
-def _first_parseable_dict(spans: List[str]) -> Optional[str]:
-    for span in reversed(spans):
-        parsed, _ = _parse_json(span)
-        if parsed is not None:
-            return span
-    return None
-
-
 def _extract_json(text: str) -> Tuple[Optional[str], Optional[str]]:
     """Extract the candidate JSON object text from a model response.
 
-    Preference order: the last fenced block that parses, then the last
-    balanced span that parses. Garbage fences and poisoned outer spans no
-    longer hide a valid bare grid. Fail-closed: None + reason otherwise.
+    Fenced blocks and balanced spans are merged in document order and scanned
+    newest-first: a grid-shaped object (header+rows) wins over a later scratch
+    object, and a later real grid wins over an earlier fenced example. Garbage
+    fences and poisoned outer spans no longer hide a valid bare grid.
+    Fail-closed: None + reason otherwise.
     """
-    blocks = _FENCED_JSON_RE.findall(text)
-    candidate = _first_parseable_dict(blocks)
-    if candidate is not None:
-        return candidate, None
-    candidate = _first_parseable_dict(_json_candidates(text))
-    if candidate is not None:
-        return candidate, None
-    if not blocks and not _json_candidates(text):
+    candidates: List[Tuple[int, str]] = []
+    for m in _FENCED_JSON_RE.finditer(text):
+        candidates.append((m.start(1), m.group(1)))
+    for span in _json_candidates(text):
+        pos = text.find(span)
+        candidates.append((pos if pos >= 0 else 0, span))
+    candidates.sort(key=lambda c: c[0])
+
+    def _is_grid(span: str) -> bool:
+        parsed, _ = _parse_json(span)
+        return isinstance(parsed, dict) and "header" in parsed and "rows" in parsed
+
+    for _, span in reversed(candidates):
+        if _is_grid(span):
+            return span, None
+    for _, span in reversed(candidates):
+        parsed, _ = _parse_json(span)
+        if parsed is not None:
+            return span, None
+    if not candidates:
         return None, "No JSON object found in response"
     return None, "Unparseable JSON grid"
 

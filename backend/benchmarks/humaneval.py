@@ -4,10 +4,14 @@ import textwrap
 from typing import Dict, Any, List
 from sqlalchemy.orm import Session
 
+from backend.benchmarks import humaneval_shared
 from backend.benchmarks.base import BaseBenchmark
 from backend.benchmarks.scoring import answer_text, NO_ANSWER_ERROR
 from backend.lm_studio.client import LMStudioClient
-from backend.sandbox.safe_executor import check_correctness_humaneval
+from backend.sandbox.safe_executor import (
+    SandboxUnavailableError,
+    check_correctness_humaneval,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -16,17 +20,18 @@ def extract_python_code(raw_text: str, entry_point: str) -> str:
     if not raw_text or not raw_text.strip():
         return ""
 
-    # Stage 1: ```python fences
+    # Stage 1: ```python fences (last block wins: a model often shows a first
+    # attempt and then the corrected solution)
     matches = re.findall(r"\s*```python\s*(.*?)\s*```", raw_text, re.DOTALL | re.IGNORECASE)
     if matches:
-        code = textwrap.dedent(matches[0]).strip()
+        code = textwrap.dedent(matches[-1]).strip()
         if code:
             return code
 
     # Stage 2: generic fences
     matches = re.findall(r"\s*```\w*\s*(.*?)\s*```", raw_text, re.DOTALL)
     if matches:
-        code = textwrap.dedent(matches[0]).strip()
+        code = textwrap.dedent(matches[-1]).strip()
         if code:
             return code
 
@@ -93,6 +98,51 @@ class HumanEvalBenchmark(BaseBenchmark):
 
     def __init__(self, db: Session, client: LMStudioClient, quick_test: bool = False):
         super().__init__(db, client, quick_test)
+        self._he_pair_token: str | None = None
+        self._he_pair_role: str | None = None
+
+    async def _paired_generation(self, sample: Dict[str, Any], params: Dict[str, Any],
+                                 model_name: str, prompt: str) -> dict:
+        """Generate once per paired task; the companion reuses that generation.
+
+        Only runs whose parameters carry ``_he_pair_token`` participate. The
+        cache key includes the question's entry point and generation config,
+        so a genuinely different question or changed settings never reuses a
+        stale answer. Anti-loop state travels with the generation: a sample the
+        primary aborted must be aborted (and scored identically) in the peer.
+        """
+        token = humaneval_shared.pair_token(params)
+        if token:
+            self._he_pair_token = token
+            self._he_pair_role = params.get("_he_pair_role")
+        key = humaneval_shared.entry_key(
+            sample.get("task_id", ""), sample.get("entry_point", ""),
+            humaneval_shared.config_digest(params))
+        cached = humaneval_shared.get(token, key)
+        if cached is not None:
+            # No generation runs here, so mirror the primary's anti-loop state
+            # explicitly (a stale flag from the previous sample would otherwise
+            # mark this sample as a repetition).
+            self.client._repetition_detected = bool(cached.get("repetition"))
+            self.client._rep_trigger = cached.get("rep_trigger") or {}
+            return cached["generation"]
+
+        generation = await self._generate(
+            prompt, params, model_name, stop_tokens=["\nif __name__"])
+        if token:
+            humaneval_shared.store(token, key, {
+                "generation": generation,
+                "repetition": bool(getattr(self.client, "_repetition_detected", False)),
+                "rep_trigger": getattr(self.client, "_rep_trigger", None),
+            })
+        return generation
+
+    def cleanup(self) -> None:
+        # The companion is the last consumer of a pair's cached generations.
+        # A primary that ran alone (companion halted/deleted) leaves them to
+        # the cache's TTL eviction.
+        if self._he_pair_role == "secondary":
+            humaneval_shared.clear(self._he_pair_token)
 
     def load_dataset(self) -> List[Dict[str, Any]]:
         path = self._resolve_dataset(self.DATASET_FILE, fetch_hint="Run 'scripts/fetch_humaneval.py' to download it.")
@@ -110,7 +160,7 @@ class HumanEvalBenchmark(BaseBenchmark):
         test_suite = sample.get("test", "")
         _task_id = sample.get("task_id", "")
 
-        generation = await self._generate(prompt, params, model_name, stop_tokens=["\nif __name__"])
+        generation = await self._paired_generation(sample, params, model_name, prompt)
 
         # Grade only the think-stripped answer — never the reasoning stream,
         # even as a fallback (an empty answer must fail, not resuscitate
@@ -138,7 +188,7 @@ class HumanEvalBenchmark(BaseBenchmark):
             error_msg = None if result["passed"] else result["result"]
             if error_msg:
                 error_msg = error_msg[:1500]
-        except RuntimeError as e:
+        except SandboxUnavailableError as e:
             # Docker unreachable mid-run (or never up): the sample was never
             # graded — record it as skipped (excluded from correctness/token
             # averages, re-runnable via retry-failed), not as a wrong answer.
