@@ -17,7 +17,7 @@ Works with LM Studio, Ollama, OpenAI, and any OpenAI-compatible endpoint.
 
 ## Project Phoenix
 
-BenchMax has been quiet since v2.0.3. **Project Phoenix** is the comeback release: two months of work landed in one upgrade, without changing the core promise — every question is asked, graded, and stored on your machine.
+BenchMax has been quiet since v2.0.3. **Project Phoenix** is the comeback release: three months of work landed in one upgrade, without changing the core promise — every question is asked, graded, and stored on your machine.
 
 | New in Project Phoenix | What it does |
 |---|---|
