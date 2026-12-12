@@ -60,7 +60,8 @@ def model_meta(client: Any, model_name: str,
     """Best-effort identity of the actually loaded model."""
     out: Dict[str, Any] = {"model_instance_id": None,
                           "model_quantization": None,
-                          "context_length_actual": None}
+                          "context_length_actual": None,
+                          "context_length_loaded": None}
     # ``get_models_metadata`` is async — callers must pass the already-awaited
     # dict. Never call it here: a coroutine would silently become {}.
     if metadata is None:
@@ -76,6 +77,12 @@ def model_meta(client: Any, model_name: str,
         out["model_quantization"] = entry.get("quantization")
         out["context_length_actual"] = (entry.get("max_context_length")
                                         or entry.get("context_length"))
+        # The context actually in use can be smaller than the model maximum
+        # (e.g. 65536 loaded vs 262144 max); keep both for historical cards.
+        loaded_instances = [i for i in instances if isinstance(i, dict)]
+        config = (loaded_instances[0].get("config") or {}) if loaded_instances else {}
+        out["context_length_loaded"] = (entry.get("loaded_context_length")
+                                        or config.get("context_length"))
     except Exception as exc:  # never break a run for telemetry
         logger.debug("model metadata probe failed: %s", exc)
     return out

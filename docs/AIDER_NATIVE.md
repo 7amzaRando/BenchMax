@@ -1,0 +1,123 @@
+# Aider Polyglot (native)
+
+Run **Aider's own** polyglot benchmark harness against a local model, so the
+score is directly comparable to a standalone Aider Polyglot run.
+
+BenchMax also has a first-party Aider Polyglot benchmark. That one is a
+one-shot prompt harness (single file extracted from the answer), which is
+convenient but **not** score-comparable to Aider's leaderboard. This native mode
+exists when comparability matters.
+
+## How it works
+
+1. `scripts/aider_native.py` mounts upstream checkouts into a container:
+   - `aider` (upstream source + `benchmark/benchmark.py`)
+   - `polyglot-benchmark` (the 225 Exercism exercises, with their real
+     `.meta/config.json`, `package.json`, `CMakeLists.txt`, `gradlew`, ...)
+2. It runs `benchmark.py` unmodified with `AIDER_DOCKER=1`, pointed at LM Studio
+   through an OpenAI-compatible endpoint
+   (`OPENAI_API_BASE=http://host.docker.internal:1234/v1`).
+3. Upstream edits solution files with aider, runs each language's own test
+   command, retries with the raw failure output, and writes
+   `.aider.results.json` per exercise.
+4. We parse those files and report `pass_rate_1` / `pass_rate_2` exactly the way
+   upstream summarizes them.
+
+## Requirements
+
+- Docker, with `benchmax-sandbox` already built.
+- An LM Studio model loaded and served at `http://127.0.0.1:1234/v1`.
+- ~7.5 GB disk for the image and a few GB more for run output.
+
+## Setup
+
+```powershell
+# 1. Vendor the upstream checkouts into .aider-bench/ (gitignored)
+.venv\Scripts\python scripts\aider_native.py setup
+
+# 2. Build the image (extends benchmax-sandbox)
+.venv\Scripts\python scripts\aider_native.py build
+```
+
+## Run
+
+```powershell
+# whole 225-exercise suite against the loaded model
+.venv\Scripts\python scripts\aider_native.py run --model <lmstudio-model-id>
+
+# quick subset
+.venv\Scripts\python scripts\aider_native.py run --model <id> --languages python --num-tests 3
+
+# also write the result into BenchMax history/leaderboard
+.venv\Scripts\python scripts\aider_native.py run --model <id> --import-to-db
+```
+
+Useful flags: `--edit-format` (default `whole`, which upstream recommends for
+experimental models), `--threads`, `--tries` (default 2), `--num-ctx`,
+`--max-tokens` (per-response output cap, default 16384; `0` disables),
+`--memory` (default `12g`, matching upstream's `docker.sh`).
+
+Summarize a finished run later:
+
+```powershell
+.venv\Scripts\python scripts\aider_native.py stats --run-dir .aider-bench\benchmarks\2026-...
+```
+
+## In the app (integrated benchmark)
+
+It is registered as **Aider Polyglot (Native)** in the Run tab, so it uses the
+normal BenchMax pipeline (history, leaderboard, exports, pause/halt, retry
+semantics):
+
+1. One-time prerequisites from the CLI (or install the benchmark's dataset
+   from **Connection → Datasets**, which runs `scripts/fetch_aider_native.py`):
+   ```powershell
+   .venv\Scripts\python scripts\aider_native.py setup
+   .venv\Scripts\python scripts\aider_native.py build
+   ```
+2. Pick **Aider Polyglot (Native)** in the Run tab. Each sample is one
+   Exercism exercise, graded by upstream's coder and test harness.
+3. Standard run parameters apply: **max tokens** (`max_completion_tokens`),
+   temperature, context length. Quick test runs one exercise per language (6).
+   Docker is required (bridge networking, see below).
+
+The standalone CLI (`scripts/aider_native.py run`) remains the way to get
+upstream's aggregate `pass_rate_1/2` for the whole 225-exercise suite in one
+invocation.
+
+## What matches standalone Aider, and what still can't
+
+Matches: the exercises, solution-file selection (`.meta/config.json`), test
+commands (`pytest`, `cargo test -- --include-ignored`, `go test ./...`,
+`npm-test.sh`, `cpp-test.sh`, `gradlew test`), the 2-try retry with raw test
+output, and the `pass_rate_N` definition.
+
+Can still differ: sampling/nondeterminism, the model metadata and context
+window aider infers for an unknown local model (`--num-ctx` helps), the chosen
+edit format, and any per-model settings. Aider's own leaderboard entries use
+tuned model settings; a local run does not.
+
+## Security
+
+This mode intentionally uses bridge networking so the harness can reach LM
+Studio, and runs the harness as root inside the container (as upstream's
+`docker.sh` does; the bind-mounted files are root-owned and upstream's file
+copy chmods them). That means the container running untrusted model code
+**can** reach the host/LAN and has root inside the container. It is upstream's
+execution model, and is opt-in here; the regular BenchMax grading path remains
+`--network none` as an unprivileged user.
+
+## Troubleshooting
+
+- **Model unreachable**: confirm LM Studio serves on the host and that the
+  container uses `host.docker.internal` (the runner adds host-gateway).
+- **Java slow/failing**: the first `./gradlew test` downloads the Gradle
+  distribution into `GRADLE_USER_HOME=/opt/gradle`.
+- **C++ killed**: the C++ Catch2 compile is memory hungry; `--memory 12g`
+  matches upstream, raise it if needed.
+- **Unknown model warnings**: pass `--num-ctx` for the model's context window.
+- **Windows line endings**: the vendored checkouts must be LF. `setup` clones
+  with `core.autocrlf=false`; if you cloned them yourself with CRLF endings,
+  the harness fails with `FileNotFoundError` on `cpp-test.sh`, `npm-test.sh`
+  or `./gradlew` (the shebang interpreter becomes `bash\r`). Re-checkout with
+  LF or run `git -C <repo> config core.autocrlf false; git -C <repo> rm --cached -r .; git -C <repo> reset --hard`.

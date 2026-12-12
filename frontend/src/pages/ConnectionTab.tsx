@@ -59,7 +59,7 @@ export default function ConnectionTab() {
     try {
       const result = await api.connectLMStudio(connection.apiUrl, connection.apiKey)
       if (result.status.startsWith('Connection failed')) {
-        dispatch({ type: 'SET_CONNECTION', payload: { connected: false, models: [] } })
+        dispatch({ type: 'SET_CONNECTION', payload: { connected: false, models: [], metadata: {} } })
         throw new Error(result.status)
       }
       dispatch({ type: 'SET_CONNECTION', payload: { connected: true, models: result.choices || [], selectedModel: result.selected || '', metadata: result.metadata || {} } })
@@ -218,10 +218,13 @@ export default function ConnectionTab() {
                   {connection.models.map((m: string, i: number) => {
                     const id = m
                     const active = connection.selectedModel === id
+                    const meta = connection.metadata[id]
+                    const quant = api.modelQuantization(meta)
                     return (
                       <div key={i} className={`flex items-center gap-2 px-3 py-2 text-xs font-mono ${active ? 'bg-primary/10 text-primary' : 'hover:bg-muted/60'}`}>
                         <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${active ? 'bg-primary' : 'bg-muted-foreground/40'}`} />
                         <span className="truncate">{id}</span>
+                        {quant && <Badge variant="outline" className={`font-mono text-[10px] ${active ? '' : 'ml-auto'}`} title={`Quantization: ${quant}`}>{quant}</Badge>}
                         {active && <Badge variant="soft" className="ml-auto text-[10px]">Selected</Badge>}
                       </div>
                     )
@@ -267,7 +270,7 @@ export default function ConnectionTab() {
         <CardHeader>
           <div className="flex flex-wrap items-start justify-between gap-3">
             <div>
-              <CardTitle>Datasets<Hint text="Scan to see install status for all 35 benchmarks. NIAHS and RULER share the corpus file. Filter and install per-benchmark or all at once." /></CardTitle>
+              <CardTitle>Datasets<Hint text="Scan to see install status for all 36 benchmarks. NIAHS and RULER share the corpus file. Filter and install per-benchmark or all at once." /></CardTitle>
               <CardDescription>Scan to see install status, then install per-benchmark or all at once.</CardDescription>
             </div>
             <div className="flex gap-2">
@@ -287,6 +290,7 @@ export default function ConnectionTab() {
                     <th className="text-left px-3 py-2.5 font-semibold hidden sm:table-cell">Category</th>
                     <th className="text-left px-3 py-2.5 font-semibold">Status</th>
                     <th className="text-left px-3 py-2.5 font-semibold hidden md:table-cell">Samples</th>
+                    <th className="text-right px-3 py-2.5 font-semibold">Size</th>
                     <th className="text-center px-3 py-2.5 font-semibold">Docker</th>
                     <th className="text-center px-3 py-2.5 font-semibold">Vision</th>
                     <th className="text-left px-3 py-2.5 font-semibold">Action</th>
@@ -303,6 +307,7 @@ export default function ConnectionTab() {
                         </Badge>
                       </td>
                       <td className="px-3 py-2.5 font-mono text-xs text-muted-foreground hidden md:table-cell">{d.Samples}</td>
+                      <td className="px-3 py-2.5 font-mono text-xs text-muted-foreground text-right whitespace-nowrap">{d.Size || '—'}</td>
                       <td className="px-3 py-2.5 text-center text-xs">{d.Docker ? '🐳' : '—'}</td>
                       <td className="px-3 py-2.5 text-center text-xs" title="Requires a vision-capable model">{d.Vision ? '👁' : '—'}</td>
                       <td className="px-3 py-2.5">
@@ -339,7 +344,7 @@ export default function ConnectionTab() {
           ) : (
             <div className="rounded-lg border border-dashed p-8 text-center">
               <div className="text-sm font-medium">{datasetsLoading ? 'Scanning…' : 'No datasets scanned yet'}</div>
-              <div className="text-xs text-muted-foreground mt-1">Click <span className="font-mono">Scan</span> to check which of the 35 benchmark datasets are present in <span className="font-mono">data/</span>.</div>
+              <div className="text-xs text-muted-foreground mt-1">Click <span className="font-mono">Scan</span> to check which of the 36 benchmark datasets are present on disk.</div>
             </div>
           )}
         </CardContent>

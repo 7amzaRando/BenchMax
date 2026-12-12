@@ -51,6 +51,21 @@ class RunControlError(BenchMaxError):
     """Unexpected control-plane outcome (maps to HTTP 500 via the API decorator)."""
 
 
+class ScheduleNotFoundError(BenchMaxError, ValueError):
+    """Raised when a scheduled-run ID does not exist (maps to HTTP 404)."""
+
+    def __init__(self, schedule_id) -> None:
+        super().__init__(f"Schedule {schedule_id} not found.")
+        self.schedule_id = schedule_id
+
+
+class ScheduleStateError(BenchMaxError):
+    """Raised when a schedule operation is invalid (maps to HTTP 409)."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message)
+
+
 def normalize_run_control_result(result, run_id=None) -> str:
     """Normalize a run-control outcome to a success string, or raise a typed error.
 

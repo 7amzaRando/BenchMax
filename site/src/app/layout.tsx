@@ -24,12 +24,12 @@ export const metadata: Metadata = {
     url: 'https://7amzarando.github.io/BenchMax/',
     siteName: 'BenchMax',
     title: 'BenchMax: Local LLM Benchmarking Suite',
-    description: '35 benchmarks, 40k samples, 8 providers, sandboxed code tests. Free and open source.',
+    description: '36 benchmarks, 40k samples, 8 providers, sandboxed code tests. Free and open source.',
   },
   twitter: {
     card: 'summary_large_image',
     title: 'BenchMax: Local LLM Benchmarking Suite',
-    description: '35 benchmarks, 40k samples. Local-first LLM evaluation. Free and open source (AGPL v3).',
+    description: '36 benchmarks, 40k samples. Local-first LLM evaluation. Free and open source (AGPL v3).',
   },
   robots: { index: true, follow: true },
 }

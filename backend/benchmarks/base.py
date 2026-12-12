@@ -3,7 +3,6 @@ import json
 import difflib
 import logging
 import statistics
-import sys
 import time
 from abc import ABC, abstractmethod
 from pathlib import Path
@@ -11,6 +10,7 @@ from typing import Dict, Any, List, Tuple
 from sqlalchemy.orm import Session
 from backend.config import AGGREGATE_TASK_IDS
 from backend.database import Run, Result
+from backend.paths import dataset_load_dirs
 from backend.lm_studio.client import LMStudioClient
 from backend.ops.observability import (SCORER_REV, classify_error,
                                        answer_shape, itl_stats,
@@ -98,6 +98,25 @@ def _replace_retry_stale_rows(db, run_id: int, task_ids) -> None:
     ).delete(synchronize_session=False)
 
 
+def _is_transient_db_error(exc: BaseException) -> bool:
+    """True for contention errors worth retrying (never for data errors).
+
+    SQLite serializes writers: a bulk delete, VACUUM or a long flush from
+    another thread can hold the write lock past the busy timeout. Pool
+    exhaustion is the same class of transient pressure. An IntegrityError or
+    a programming error is not retried.
+    """
+    from sqlalchemy.exc import OperationalError, TimeoutError as SATimeoutError
+    if isinstance(exc, SATimeoutError):
+        return True  # connection-pool exhaustion
+    if isinstance(exc, OperationalError):
+        msg = str(exc).lower()
+        return any(marker in msg for marker in (
+            "database is locked", "database table is locked", "busy",
+            "disk i/o error"))
+    return False
+
+
 def _restore_retry_pass(run, index_mode: str = "leave") -> None:
     """Undo the one-shot retry-in-place markers on the run row.
 
@@ -118,6 +137,12 @@ def _restore_retry_pass(run, index_mode: str = "leave") -> None:
     params.pop("retry_task_ids", None)
     params.pop("retry_in_place", None)
     params.pop("retry_failure_types", None)
+    if "retry_original_max_completion_tokens" in params:
+        orig_max = params.pop("retry_original_max_completion_tokens")
+        if orig_max is None:
+            params.pop("max_completion_tokens", None)
+        else:
+            params["max_completion_tokens"] = orig_max
     run.set_parameters(params)
     if orig_total is not None:
         run.total_samples = int(orig_total)
@@ -151,6 +176,10 @@ _BATCH_SIZE_LARGE_THRESHOLD = 500
 # Abort a run after this many consecutive sample failures (points at a
 # systemic problem rather than isolated bad samples).
 _MAX_CONSECUTIVE_FAILURES = 10
+# Abort a Docker-required run after this many consecutive "skipped:
+# docker_unavailable" samples even when the cached probe still says the daemon
+# is up (e.g. the image vanished mid-run).
+_MAX_DOCKER_SKIPS = 3
 # DB status refresh cadence: every N samples (cheap for huge suites) ...
 _STATUS_CHECK_INTERVAL = 50
 # ... or when the last check is older than this (slow long-context samples
@@ -159,25 +188,18 @@ _STATUS_STALE_SECS = 5.0
 
 
 def resolve_data_file(caller_file: str, filename: str) -> str | None:
-    """Find a data file, searching the standard path + exe fallback paths.
+    """Find a data file using the same directories the Settings readout shows.
 
-    In PyInstaller bundles, __file__ resolves to a temp directory that only
-    contains bundled (mini) datasets. This also searches the exe parent dir,
-    grandparent, and cwd for user-installed full datasets.
+    In PyInstaller bundles, __file__ points into a temp extraction dir holding
+    only the bundled mini datasets, so ``backend.paths.dataset_load_dirs()``
+    also covers the persistent ROOT/data folder, the launch folder and the
+    directories next to the .exe.
     """
-    base = Path(caller_file).parents[2] / "data"
-    p = base / filename
-    if p.exists():
-        return str(p)
-    if getattr(sys, 'frozen', False):
-        for candidate in [
-            Path(sys.executable).parent / "data",
-            Path(sys.executable).parent.parent / "data",
-            Path.cwd() / "data",
-        ]:
-            p = candidate / filename
-            if p.exists():
-                return str(p)
+    candidates = [Path(caller_file).parents[2] / "data", *dataset_load_dirs()]
+    for candidate in candidates:
+        p = candidate / filename
+        if p.exists():
+            return str(p)
     return None
 
 class BaseBenchmark(ABC):
@@ -309,7 +331,7 @@ class BaseBenchmark(ABC):
             },
             "scorer_rev": SCORER_REV,
             "error_category": classify_error(error_message),
-            "sample_config": {},
+            "sample_config": dict(gen.get("request_params") or {}),
         }
         return d
 
@@ -357,7 +379,15 @@ class BaseBenchmark(ABC):
         )
         if images:
             kwargs["images"] = images
-        return await self.client.generate_completion(**kwargs)
+        result = await self.client.generate_completion(**kwargs)
+        # Effective per-sample generation params. Benchmarks may override the
+        # run-level budget (the speed tests do), so _result() records these in
+        # sample_meta.sample_config instead of the run defaults.
+        result["request_params"] = {
+            "temperature": kwargs["temperature"],
+            "max_completion_tokens": kwargs["max_completion_tokens"],
+        }
+        return result
 
     async def _generate_chat(
         self,
@@ -398,7 +428,12 @@ class BaseBenchmark(ABC):
             kwargs["images"] = images
         if tools:
             kwargs["tools"] = tools
-        return await self.client.generate_chat_completion(**kwargs)
+        result = await self.client.generate_chat_completion(**kwargs)
+        result["request_params"] = {
+            "temperature": kwargs["temperature"],
+            "max_completion_tokens": kwargs["max_completion_tokens"],
+        }
+        return result
 
     def cleanup(self) -> None:
         """Override to release resources after benchmark finishes."""
@@ -426,6 +461,36 @@ class BaseBenchmark(ABC):
         if run.status != "RUNNING":
             run.status = "RUNNING"
             self.db.commit()
+
+        # Docker preflight. A benchmark that needs the sandbox for every
+        # sample cannot produce a score while Docker is down, and grinding
+        # through hundreds of skip-only samples helps nobody. Abort up front
+        # (FAILED + docker_unavailable reason) so a batch moves on to its next
+        # benchmark and the UI can explain what happened. Partial-Docker
+        # benchmarks keep running: they still grade their non-Docker slice.
+        from backend.config import benchmark_requires_docker
+        if benchmark_requires_docker(run.benchmark_name):
+            from backend.sandbox.docker_executor import is_sandbox_usable_cached
+            if not is_sandbox_usable_cached():
+                run_logger.error(
+                    "Docker is unavailable (daemon down or %s image missing) — "
+                    "aborting this run.", "benchmax-sandbox")
+                retry_marker = bool(params.get("retry_in_place"))
+                run.status = "FAILED"
+                if retry_marker:
+                    _restore_retry_pass(run, index_mode="original")
+                clean = dict(run.get_parameters() or {})
+                clean.pop("_halt_event", None)
+                for key in ("retry_task_ids", "retry_in_place", "retry_failure_types",
+                            "original_total_samples", "original_current_index",
+                            "retry_original_max_completion_tokens"):
+                    clean.pop(key, None)
+                clean["_failure_class"] = "DockerUnavailable"
+                clean["_failed_at_index"] = run.current_index or 0
+                clean["_docker_unavailable"] = True
+                run.set_parameters(clean)
+                self.db.commit()
+                return None
 
         dataset = self.load_dataset()
 
@@ -473,7 +538,12 @@ class BaseBenchmark(ABC):
                     chosen = str(mini) if mini.exists() else str(full)
                 path = Path(chosen) if chosen else None
                 if path is not None and not path.is_absolute():
-                    path = Path(__file__).parents[2] / path
+                    # Search the same directories the loader uses. Never
+                    # rejoin to __file__: in a frozen build that is the
+                    # temporary _MEIPASS folder, not where datasets live.
+                    candidates = [d / path.name for d in dataset_load_dirs()]
+                    path = next((p for p in candidates if p.exists()),
+                                candidates[0] if candidates else path)
                 run.set_meta(dataset_meta(path, len(dataset)))
         except Exception as exc:
             logger.debug("dataset metadata capture failed: %s", exc)
@@ -683,12 +753,16 @@ class BaseBenchmark(ABC):
         error_category = result_data.pop("error_category", None) or sample_meta.get("error_category")
         params = params or {}
         if isinstance(sample_meta.get("sample_config"), dict):
-            sample_meta["sample_config"].update({
-                k: params.get(k) for k in (
-                    "temperature", "max_completion_tokens", "system_prompt",
-                    "quick_test", "stream_timeout", "stream_retries",
-                    "disable_repetition_detection", "context_length")
-            })
+            sample_config = sample_meta["sample_config"]
+            for k in (
+                "temperature", "max_completion_tokens", "system_prompt",
+                "quick_test", "stream_timeout", "stream_retries",
+                "disable_repetition_detection", "context_length",
+            ):
+                # Never overwrite the effective per-sample value recorded by
+                # _result(): the run-level params are only a fallback.
+                if k not in sample_config:
+                    sample_config[k] = params.get(k)
         task_id = sample.get("task_id", f"sample_{i}")
         retry_count, retried_ids_json = _retry_lineage(params, task_id)
 
@@ -847,6 +921,10 @@ class BaseBenchmark(ABC):
             return
         run, dataset, start_index, model_name, run_logger = opened
 
+        from backend.config import benchmark_requires_docker
+        docker_required = benchmark_requires_docker(run.benchmark_name)
+        docker_skip_streak = 0
+
         _batch_count = 0
         result_buffer = []
         consecutive_failures = 0
@@ -859,50 +937,88 @@ class BaseBenchmark(ABC):
             nonlocal _batch_count, result_buffer, _flush_failed
             if _flush_failed:
                 return
-            try:
-                if result_buffer:
-                    if params.get("retry_in_place"):
-                        _replace_retry_stale_rows(
-                            self.db, run_id, [r.task_id for r in result_buffer])
-                    self.db.add_all(result_buffer)
-                    result_buffer = []
-                run.current_index = final_index
-                self.db.commit()
-            except Exception:
-                # The session is poisoned (e.g. the Run row was deleted
-                # mid-flight — FK/integrity violation). Roll back, drop the
-                # local buffer, and flag the run to abort at the next loop
-                # check instead of spamming every subsequent flush.
-                run_logger.error(
-                    "Result flush failed at index %s — aborting run.",
-                    final_index, exc_info=True,
-                )
+            attempts = 3
+            for attempt in range(1, attempts + 1):
                 try:
-                    self.db.rollback()
-                except Exception:
-                    run_logger.debug("Rollback after flush failure also failed.", exc_info=True)
-                result_buffer = []
-                _flush_failed = True
-            _batch_count = 0
+                    if result_buffer:
+                        if params.get("retry_in_place"):
+                            _replace_retry_stale_rows(
+                                self.db, run_id, [r.task_id for r in result_buffer])
+                        self.db.add_all(result_buffer)
+                    run.current_index = final_index
+                    self.db.commit()
+                    # Only a durable commit may discard the buffer: on failure
+                    # the rolled-back rows are transient again and re-addable.
+                    result_buffer = []
+                    _batch_count = 0
+                    return
+                except Exception as exc:
+                    try:
+                        self.db.rollback()
+                    except Exception:
+                        run_logger.debug("Rollback after flush failure also failed.", exc_info=True)
+                    # Contention (SQLite write lock, pool exhaustion) is
+                    # transient: retry before giving up. Data errors abort.
+                    if attempt < attempts and _is_transient_db_error(exc):
+                        run_logger.warning(
+                            "Result flush hit a transient DB error (attempt %d/%d) — retrying: %s",
+                            attempt, attempts, exc)
+                        time.sleep(0.5 * attempt)
+                        continue
+                    # The session is poisoned (e.g. the Run row was deleted
+                    # mid-flight — FK/integrity violation). Drop the local
+                    # buffer and flag the run to abort at the next loop check
+                    # instead of spamming every subsequent flush.
+                    run_logger.error(
+                        "Result flush failed at index %s after %d attempt(s) — aborting run.",
+                        final_index, attempt, exc_info=True)
+                    result_buffer = []
+                    _flush_failed = True
+                    _batch_count = 0
+                    return
 
         def _abort_if_flush_failed() -> bool:
             """Loop escape for a poisoned session — mirrors the _is_halted() pattern."""
             if not _flush_failed:
                 return False
-            run_logger.error("Aborting run %s — a result flush failed earlier; marking FAILED.", run_id)
+            run_logger.error("Aborting run %s — a result flush failed earlier.", run_id)
             try:
+                self.db.refresh(run)
                 marker = "result flush failed — see server log"
                 existing = (run.notes or "").strip()
-                run.status = "FAILED"
-                run.notes = f"{existing} | {marker}" if existing else marker
+                if marker not in existing:
+                    run.notes = f"{existing} | {marker}" if existing else marker
+                # A control state (halt/pause) or a finished run must not be
+                # overwritten by FAILED: the user's command wins and the flush
+                # failure is recorded in notes.
+                if run.status not in ("HALTED", "PAUSED", "COMPLETED"):
+                    run.status = "FAILED"
                 self.db.commit()
             except Exception:
-                run_logger.error("Could not mark run %s FAILED after flush failure.", run_id, exc_info=True)
+                run_logger.error("Could not record the flush failure for run %s.", run_id, exc_info=True)
                 try:
                     self.db.rollback()
                 except Exception:
                     pass
             return True
+
+        def _abort_docker_unavailable(final_index):
+            """Stop a Docker-required run whose sandbox vanished mid-run.
+
+            The run ends FAILED with a docker_unavailable reason (not a
+            generic sample-failure cascade), so the batch chain skips the
+            next Docker-only benchmark and the UI can show a clear notice.
+            """
+            run_logger.error(
+                "Docker became unavailable at sample %s/%s — aborting run.",
+                final_index, len(dataset))
+            _flush_batch(final_index)
+            run.status = "FAILED"
+            params["_failure_class"] = "DockerUnavailable"
+            params["_failed_at_index"] = final_index
+            params["_docker_unavailable"] = True
+            run.set_parameters({k: v for k, v in params.items() if k != "_halt_event"})
+            self.db.commit()
 
         try:
             for i in range(start_index, len(dataset)):
@@ -974,6 +1090,46 @@ class BaseBenchmark(ABC):
                     set_live_progress(run_id, i + 1)
                     update_live_stats(run_id, result_data)
 
+                    # Docker-loss detection. A Docker-required benchmark whose
+                    # samples come back "skipped: docker_unavailable" is not
+                    # making progress: abort the run so the batch can move on.
+                    # The probe is 30s-cached, so this never pays docker info
+                    # per sample; the streak threshold catches image loss when
+                    # the daemon itself still answers.
+                    skip_reason = None
+                    sd = result_data.get("scoring_details")
+                    if isinstance(sd, str):
+                        try:
+                            sd = json.loads(sd)
+                        except Exception:
+                            sd = None
+                    if isinstance(sd, dict):
+                        skip_reason = sd.get("skip_reason")
+                    if docker_required and skip_reason == "docker_unavailable":
+                        docker_skip_streak += 1
+                        from backend.sandbox.docker_executor import is_docker_available_cached
+                        if (docker_skip_streak >= _MAX_DOCKER_SKIPS
+                                or not is_docker_available_cached()):
+                            _abort_docker_unavailable(i + 1)
+                            return
+                    else:
+                        docker_skip_streak = 0
+
+                    # Push progress to opted-in webhooks. The callee throttles
+                    # (10s minimum per run) and never raises — a broken hook
+                    # must not stall or fail a benchmark sample.
+                    try:
+                        from backend.ops.webhooks import fire_run_progress
+                        fire_run_progress(
+                            run_id, "RUNNING", model_name=model_name,
+                            benchmark_name=run.benchmark_name,
+                            samples_done=i + 1,
+                            total_samples=run.total_samples or len(dataset),
+                            batch_id=run.batch_id or "",
+                        )
+                    except Exception:
+                        run_logger.debug("Progress webhook skipped.", exc_info=True)
+
                     # Adaptive flush: NIAHS (3 samples) and other tiny suites need
                     # per-sample visibility (otherwise RUNNING stays 0/3 until the end).
                     if len(dataset) <= 10:
@@ -991,6 +1147,17 @@ class BaseBenchmark(ABC):
                     outcome = self._store_sample_failure(
                         run_id, run, sample, i, exc, run_logger, _flush_batch, params)
                     if outcome == "aborted":
+                        return
+                    # A sandbox infrastructure error is not the model's fault:
+                    # stop the run instead of letting 10 of them pile up as
+                    # generic sample failures.
+                    try:
+                        from backend.sandbox.safe_executor import SandboxUnavailableError
+                        sandbox_lost = isinstance(exc, SandboxUnavailableError)
+                    except Exception:
+                        sandbox_lost = False
+                    if docker_required and sandbox_lost:
+                        _abort_docker_unavailable(i + 1)
                         return
                     consecutive_failures += 1
                     if consecutive_failures >= _MAX_CONSECUTIVE_FAILURES:

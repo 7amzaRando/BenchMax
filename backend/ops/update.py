@@ -210,7 +210,21 @@ def _merge_mcp_config(path, container, name, entry, uninstall=False):
         servers[name] = entry
     data[container] = servers
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(data, indent=2))
+    # Atomic + explicit UTF-8: a crash mid-write must never corrupt a user's
+    # editor config, and the default locale encoding mangles non-ASCII on
+    # Windows.
+    import os
+    payload = json.dumps(data, indent=2)
+    tmp = path.with_name(path.name + ".tmp")
+    try:
+        tmp.write_text(payload, encoding="utf-8")
+        os.replace(tmp, path)
+    finally:
+        if tmp.exists():
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
     return str(path)
 
 

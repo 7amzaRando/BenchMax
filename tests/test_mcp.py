@@ -19,6 +19,10 @@ EXPECTED_TOOLS = {
     "compare_runs", "get_telemetry",
     "set_endpoint", "get_endpoint", "list_models", "check_endpoint_health",
     "register_webhook", "list_webhooks", "delete_webhook",
+    "list_webhook_events", "set_webhook_events",
+    "rescore_preview", "rescore_run", "sample_meta",
+    "maintenance_overview", "run_maintenance",
+    "list_schedules", "create_schedule", "delete_schedule", "run_schedule_now",
 }
 
 

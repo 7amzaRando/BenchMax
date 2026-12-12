@@ -1,11 +1,11 @@
 import string as string_module
 import base64
 import logging
-import sys
 from pathlib import Path
 from typing import Dict, Any, List
 from backend.benchmarks.base import BaseBenchmark
 from backend.benchmarks.scoring import score_mcq, answer_text
+from backend.paths import dataset_load_dirs
 
 logger = logging.getLogger(__name__)
 
@@ -18,31 +18,31 @@ class MMMUProBenchmark(BaseBenchmark):
         path = self._resolve_dataset("mmmu_pro_full.json", fetch_hint="Run 'scripts/fetch_mmmu_pro.py' to download it.")
         return self._load_json_cached(path)
 
-    def _find_data_dir(self) -> Path:
-        """Find data directory, handling PyInstaller frozen builds."""
-        base = Path(__file__).parents[2] / "data"
-        if base.exists():
-            return base
-        if getattr(sys, 'frozen', False):
-            for candidate in [
-                Path(sys.executable).parent / "data",
-                Path(sys.executable).parent.parent / "data",
-                Path.cwd() / "data",
-            ]:
-                if candidate.exists():
-                    return candidate
-        return base
+    def _find_image(self, rel_path: str) -> Path | None:
+        """Resolve an image path across every dataset folder.
+
+        The JSON may come from a bundled (per-launch) folder while the images
+        were installed into the persistent ROOT/data folder, so each loader
+        directory is searched instead of assuming one data root.
+        """
+        rel = Path(rel_path)
+        if rel.is_absolute():
+            return rel if rel.exists() else None
+        for data_dir in dataset_load_dirs():
+            candidate = data_dir / rel
+            if candidate.exists():
+                return candidate
+        return None
 
     def _load_images(self, sample: Dict[str, Any]) -> List[str]:
         """Load images for a sample from disk, return as base64 strings."""
-        data_dir = self._find_data_dir()
         b64s = []
         for rel_path in sample.get("image_paths", []):
-            img_path = data_dir / rel_path
-            if img_path.exists():
+            img_path = self._find_image(rel_path)
+            if img_path is not None:
                 b64s.append(base64.b64encode(img_path.read_bytes()).decode("utf-8"))
             else:
-                logger.warning(f"Image not found: {img_path}")
+                logger.warning(f"Image not found: {rel_path}")
         return b64s
 
     async def evaluate_sample(self, sample: Dict[str, Any], params: Dict[str, Any], model_name: str) -> Dict[str, Any]:

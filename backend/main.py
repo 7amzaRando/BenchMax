@@ -246,15 +246,49 @@ def _sweep_stale_runs(db) -> tuple[int, int, int]:
             r.error_class = "ServerRestart"
             r.ended_at = datetime.now(timezone.utc)
     # Queued-at-restart PENDING runs (never started) would otherwise be
-    # invisible zombies: History hides PENDING and the resume queue is
-    # in-memory, so flip them to PAUSED (visible + resumable).
+    # invisible zombies: History hides PENDING, so flip them to PAUSED —
+    # EXCEPT rows that have a persistent queue entry. Those are restored by
+    # queue_store.restore_from_db() below and must stay PENDING to auto-start.
+    queued_ids = _persisted_queue_run_ids(db)
     pending_runs = db.query(Run).filter(Run.status == "PENDING").all()
     for r in pending_runs:
+        if r.id in queued_ids:
+            logger.info(
+                "Keeping run #%s PENDING — it has a persistent queue entry.", r.id
+            )
+            continue
         logger.warning(f"Marking stale pending run #{r.id} ({r.benchmark_name}) as PAUSED (server restart)")
         r.status = "PAUSED"
         r.termination_reason = "queued_at_restart"
         pending += 1
+    # A crash between the terminal-status commit and the retry-marker restore
+    # leaves a finished run carrying retry_in_place/retry_task_ids and the
+    # reduced total_samples. Repair it now, otherwise a later retry snapshots
+    # the reduced values as its "original". (Mid-pass PAUSED runs are kept.)
+    from backend.benchmarks.base import _restore_retry_pass
+    repaired = 0
+    for r in db.query(Run).filter(
+            Run.status.in_(["COMPLETED", "FAILED", "HALTED"])).all():
+        if not _is_retry_pass_run(r):
+            continue
+        _restore_retry_pass(
+            r, index_mode="complete" if r.status == "COMPLETED" else "leave")
+        repaired += 1
+    if repaired:
+        logger.warning("Repaired %d half-finalized retry-pass run(s).", repaired)
     return len(stale) - retry, retry, pending
+
+
+def _persisted_queue_run_ids(db) -> set[int]:
+    """Run ids with a durable queue row. Uses raw SQL so startup works even
+    before the queue module is imported; an empty set is fail-safe (legacy DB).
+    """
+    from sqlalchemy import text as _sa_text_q
+    try:
+        rows = db.execute(_sa_text_q("SELECT run_id FROM run_queue")).fetchall()
+        return {int(r[0]) for r in rows}
+    except Exception:
+        return set()
 
 
 @asynccontextmanager
@@ -264,6 +298,14 @@ async def _app_lifespan(_app):
     logger.info("Initializing BenchMax SQLite database...")
     try:
         init_db()
+        # Restore an interrupted multi-model queue BEFORE the stale-run sweep:
+        # its interrupted runs must stay resumable (PAUSED), not FAILED.
+        interrupted_queue = False
+        try:
+            from backend.ops.modelqueue import restore_interrupted_model_queues
+            interrupted_queue = restore_interrupted_model_queues()
+        except Exception as e:
+            logger.warning(f"Model queue restore failed (non-fatal): {e}")
         with get_db() as db:
             n_stale, n_retry, n_pending = _sweep_stale_runs(db)
             db.commit()
@@ -273,6 +315,42 @@ async def _app_lifespan(_app):
                 logger.info(f"Marked {n_retry} stale retry run(s) as PAUSED")
             if n_pending:
                 logger.info(f"Marked {n_pending} stale pending run(s) as PAUSED")
+        # Restore the persistent queue BEFORE draining: queued runs survived a
+        # restart in run_queue, so rehydrate the in-memory mirror and let the
+        # normal FIFO drain start them as soon as the server is idle.
+        try:
+            from backend.ops import queue_store
+            restored = queue_store.restore_from_db()
+            if restored:
+                logger.info("Restored %d queued run(s) from the database.", restored)
+            from backend.ops.lifecycle import _drain_resume_queue
+            _drain_resume_queue()
+        except Exception as e:
+            logger.warning(f"Queue restore failed (non-fatal): {e}")
+        # Resume an interrupted model queue from its checkpoint. The worker
+        # waits for idle, so this never overlaps the run-queue drain above.
+        if interrupted_queue:
+            try:
+                from backend.ops.modelqueue import resume_model_queue
+                _qid, qmsg = resume_model_queue()
+                if _qid:
+                    logger.warning("Resumed interrupted model queue: %s", qmsg)
+            except Exception as e:
+                logger.warning(f"Model queue resume failed (non-fatal): {e}")
+        # Cron-style scheduled runs are an in-process daemon: one worker only.
+        try:
+            from backend.ops.scheduler import start_scheduler
+            start_scheduler()
+        except Exception as e:
+            logger.warning(f"Scheduler start failed (non-fatal): {e}")
+        # Historical HumanEval runs get their HumanEval+ score replayed from
+        # stored completions (no model calls). Background + idempotent; skips
+        # itself when Docker cannot grade (BENCHMAX_PAIR_BACKFILL=false opts out).
+        try:
+            from backend.ops.pair_backfill import start_pair_backfill
+            start_pair_backfill()
+        except Exception as e:
+            logger.warning(f"HumanEval+ backfill start failed (non-fatal): {e}")
         try:
             from backend.ops.exports import prune_old_exports
             prune_old_exports()
@@ -286,7 +364,14 @@ async def _app_lifespan(_app):
     except Exception as e:
         logger.error(f"Critical error initializing database: {e}")
         raise
-    yield
+    try:
+        yield
+    finally:
+        try:
+            from backend.ops.scheduler import stop_scheduler
+            stop_scheduler()
+        except Exception as e:
+            logger.warning(f"Scheduler stop failed (non-fatal): {e}")
 
 
 # MCP mounting below wraps this lifespan; installing it here keeps the
@@ -341,6 +426,18 @@ async def shutdown(request: Request, body: _ShutdownBody | None = None):
         import sys
         import time
         time.sleep(0.6)
+        # Flush the WAL and close pooled connections before the hard exit:
+        # os._exit skips SQLAlchemy dispose and SQLite's checkpoint, leaving a
+        # growing -wal file behind. Best effort only.
+        try:
+            from sqlalchemy import text as _text
+            from backend.database import engine
+            with engine.connect() as conn:
+                conn.execute(_text("PRAGMA wal_checkpoint(TRUNCATE)"))
+                conn.commit()
+            engine.dispose()
+        except Exception:
+            pass
         # Only kill the reloader parent when --reload is active; otherwise
         # ppid is the cmd.exe running run.bat and killing it triggers the
         # "Terminate batch job (Y/N)?" prompt.

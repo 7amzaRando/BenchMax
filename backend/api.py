@@ -3,6 +3,9 @@ import functools
 import inspect
 import logging
 import math
+import os
+import subprocess
+import sys
 from pathlib import Path
 from fastapi import APIRouter, HTTPException, Query, Body, Request
 from fastapi.responses import FileResponse, StreamingResponse, JSONResponse
@@ -29,6 +32,7 @@ from backend.operations import (  # noqa: E402
     save_lb_api_key, load_lb_settings, sync_to_online_leaderboard,
     poll,
     start_model_queue, get_model_queue_state, halt_model_queue, skip_current_model,
+    resume_model_queue,
     check_benchmark_readiness,
     build_docker_image, get_docker_status,
     build_trusted_card, export_selected_runs,
@@ -45,6 +49,7 @@ from backend.operations import (  # noqa: E402
     register_webhook, list_webhooks, delete_webhook,
 )
 from backend.config import BENCHMARKS  # noqa: E402
+from backend.ops.bench import expand_paired_benchmarks  # noqa: E402
 from backend.ops.datasets import mask_secret  # noqa: E402
 from backend.ops.webhooks import mask_webhook_url  # noqa: E402
 from backend.ops.errors import normalize_run_control_result  # noqa: E402
@@ -108,6 +113,9 @@ class ModelQueueRequest(BaseRunParams):
     models: list[str]
     benchmarks: list[str]
 
+class ModelQueueResumeRequest(BaseModel):
+    api_key: str = ""
+
 class ResumeRequest(BaseRunParams):
     api_url: str = ""
     api_key: str = ""
@@ -132,9 +140,51 @@ class RetryFailedRequest(BaseModel):
     # Retry only these failure classes (valid values: backend.ops.failures.FAILURE_TYPES,
     # e.g. ["repetition"]). None/[] = every failed sample (back-compat).
     failure_types: list[str] | None = None
+    # Optional one-shot generation budget for the retry pass (e.g. give
+    # truncated no-answer samples more room). Restored after the pass.
+    max_completion_tokens: int | None = None
 
 class MoveResumeQueueRequest(BaseModel):
     direction: str  # "up" (sooner) or "down" (later)
+
+
+class RescoreRequest(BaseModel):
+    dry_run: bool = False
+    max_samples: int | None = None
+    include_skipped: bool = False
+
+
+class MaintenanceRequest(BaseModel):
+    # None = let each action use its own default (exports keep 50, backups 1).
+    keep: int | None = None
+    confirm: bool = False
+    dry_run: bool = True
+    keep_incomplete: bool = True
+
+
+class ScheduleCreateRequest(BaseModel):
+    name: str | None = None
+    model: str
+    benchmark: str
+    cron: str
+    tz: str = "UTC"
+    enabled: bool = True
+    params: dict = {}
+
+
+class ScheduleUpdateRequest(BaseModel):
+    name: str | None = None
+    cron: str | None = None
+    tz: str | None = None
+    enabled: bool | None = None
+    params: dict | None = None
+    model: str | None = None
+    benchmark: str | None = None
+
+
+class WebhookEventsRequest(BaseModel):
+    events: list[str]
+
 
 class ApiKeyRequest(BaseModel):
     api_key: str
@@ -169,11 +219,13 @@ def _map_service_error(exc: Exception):
         NothingToExportError,
         RunNotFoundError,
         RunStateError,
+        ScheduleNotFoundError,
+        ScheduleStateError,
     )
 
-    if isinstance(exc, (RunNotFoundError, NothingToExportError)):
+    if isinstance(exc, (RunNotFoundError, NothingToExportError, ScheduleNotFoundError)):
         raise HTTPException(status_code=404, detail=str(exc))
-    if isinstance(exc, RunStateError):
+    if isinstance(exc, (RunStateError, ScheduleStateError)):
         raise HTTPException(status_code=409, detail=str(exc))
     if isinstance(exc, NoValidIdsError):
         raise HTTPException(status_code=400, detail=str(exc))
@@ -437,8 +489,19 @@ class RunCheckRequest(BaseRunParams):
 def api_check_run_readiness(req: RunCheckRequest):
     """Check whether the selected benchmark(s) are ready to run (datasets/runtime installed)."""
     issues = []
-    for bn in req.benchmarks:
-        issues.extend(check_benchmark_readiness(bn, req.quick_test))
+    seen_runtime: set = set()
+    # A paired HumanEval/+ start needs both datasets and the Docker runtime;
+    # report both up front instead of failing the companion mid-chain. The
+    # Docker prerequisite is shared, so keep only one runtime issue per
+    # severity instead of repeating it for each member of the pair.
+    for bn in expand_paired_benchmarks(req.benchmarks):
+        for issue in check_benchmark_readiness(bn, req.quick_test):
+            if issue.get("kind") == "runtime":
+                key = (issue.get("severity"), issue.get("action"))
+                if key in seen_runtime:
+                    continue
+                seen_runtime.add(key)
+            issues.append(issue)
     blocking = [i for i in issues if i.get("severity", "blocking") == "blocking"]
     warnings = [i for i in issues if i.get("severity") == "warning"]
     return {"ok": len(blocking) == 0, "issues": blocking, "warnings": warnings}
@@ -466,6 +529,16 @@ def api_skip_model_queue():
     """Skip the currently running model and advance to the next in the queue."""
     status = skip_current_model()
     return _queue_control_error(status)
+
+
+@router.post("/model-queue/resume")
+@handle_api_errors
+def api_resume_model_queue(req: Optional[ModelQueueResumeRequest] = None):
+    """Resume an interrupted model queue from its persisted checkpoint."""
+    queue_id, msg = resume_model_queue((req.api_key if req else "") or "")
+    if not queue_id:
+        raise HTTPException(status_code=409, detail={"message": msg})
+    return {"queue_id": queue_id, "message": msg}
 
 
 @router.post("/run/{run_id}/pause")
@@ -535,12 +608,122 @@ def api_retry_failed_samples(run_id: int, req: Optional[RetryFailedRequest] = No
     run / no failures / unknown failure type / runtime-generated benchmark).
     """
     req = req or RetryFailedRequest()
+    if req.max_completion_tokens is not None and req.max_completion_tokens < 1:
+        raise HTTPException(status_code=400, detail="max_completion_tokens must be >= 1")
     # A caller-supplied URL must pass the same SSRF gate as run/start before
     # an api_key is attached to it (lifecycle re-validates as defense in depth).
     return retry_failed_samples(
         run_id, api_url=_provider_url_or_400(req.api_url), api_key=req.api_key,
         only_skipped=req.only_skipped, failure_types=req.failure_types,
+        max_completion_tokens=req.max_completion_tokens,
     )
+
+
+# --- Re-score finished runs -------------------------------------------------
+# Re-grading replays each stored raw_response through the benchmark's own
+# scorer (no model calls). It is deliberately a separate verb from retry-failed:
+# retry re-generates answers, rescore only re-applies today's grading rules.
+
+@router.get("/run/{run_id}/rescore-preview")
+@handle_api_errors
+def api_rescore_preview(run_id: int):
+    """Report whether a finished run can be re-graded with current scorers."""
+    from backend.ops.rescore import list_rescoreable
+    return list_rescoreable(run_id)
+
+
+@router.post("/run/{run_id}/rescore")
+@handle_api_errors
+def api_rescore_run(run_id: int, req: Optional[RescoreRequest] = None):
+    """Re-grade stored samples with current scorers, without calling the model.
+
+    ``dry_run=True`` returns the before/after diff without writing anything.
+    404 missing run, 409 active run or unsupported benchmark.
+    """
+    from backend.ops.rescore import rescore_run
+    req = req or RescoreRequest()
+    if req.max_samples is not None and req.max_samples < 1:
+        raise HTTPException(status_code=400, detail="max_samples must be >= 1")
+    return rescore_run(run_id, dry_run=req.dry_run, max_samples=req.max_samples,
+                       include_skipped=req.include_skipped)
+
+
+@router.get("/runs/{run_id}/samples/{task_id:path}")
+@handle_api_errors
+def api_sample_detail(run_id: int, task_id: str):
+    """Full stored detail for one sample — powers the History sample inspector.
+
+    Unlike the list view, this returns untruncated prompt/raw_response plus the
+    parsed ``scoring_details`` and ``sample_meta_json`` blobs.
+    """
+    import json
+    from backend.database import Result, get_db
+    with get_db() as db:
+        row = db.query(Result).filter(
+            Result.run_id == run_id, Result.task_id == task_id).first()
+        if row is None:
+            raise HTTPException(status_code=404, detail=f"Sample {task_id!r} not found in run {run_id}.")
+        try:
+            scoring = json.loads(row.scoring_details or "{}")
+        except (ValueError, TypeError):
+            scoring = {"_invalid": True, "raw": str(row.scoring_details or "")}
+        try:
+            meta = row.get_meta()
+        except (ValueError, TypeError):
+            meta = {"_invalid": True, "raw": str(row.sample_meta_json or "")}
+        return {
+            "id": row.id,
+            "run_id": row.run_id,
+            "task_id": row.task_id,
+            "correct": bool(row.correct),
+            "prompt": row.prompt or "",
+            "raw_response": row.raw_response or "",
+            "extracted_code": row.extracted_code or "",
+            "error_message": row.error_message or "",
+            "error_category": row.error_category or "",
+            "finish_reason": row.finish_reason or "",
+            "elapsed_time": row.elapsed_time or 0.0,
+            "tps": row.tps or 0.0,
+            "ttft": row.ttft or 0.0,
+            "thinking_tokens": row.thinking_tokens or 0,
+            "response_tokens": row.response_tokens or 0,
+            "prompt_tokens": row.prompt_tokens or 0,
+            "scoring_details": scoring,
+            "sample_meta": meta,
+            "created_at": row.created_at.isoformat() if row.created_at else None,
+        }
+
+
+@router.get("/runs/{run_id}/samples/{sample_id}/meta")
+@handle_api_errors
+def api_sample_meta_by_id(run_id: int, sample_id: int):
+    """Full stored detail for one sample by its Result id (sample inspector)."""
+    import json
+    from backend.database import Result, get_db
+    with get_db() as db:
+        row = db.query(Result).filter(
+            Result.id == sample_id, Result.run_id == run_id).first()
+        if row is None:
+            raise HTTPException(
+                status_code=404, detail=f"Sample {sample_id} not found in run {run_id}.")
+        try:
+            meta = row.get_meta()
+        except (ValueError, TypeError):
+            meta = {"_invalid": True, "raw": str(row.sample_meta_json or "")}
+        try:
+            scoring = json.loads(row.scoring_details or "{}")
+        except (ValueError, TypeError):
+            scoring = {"_invalid": True, "raw": str(row.scoring_details or "")}
+        return {
+            "run_id": run_id, "sample_id": row.id, "task_id": row.task_id,
+            "sample_meta": meta, "scoring_details": scoring,
+            "finish_reason": row.finish_reason or "",
+            "error_category": row.error_category or "",
+            "attempt_index": row.attempt_index or 0,
+            "retried_task_ids": row.retried_task_ids or None,
+            "correct": bool(row.correct),
+            "error_message": row.error_message or "",
+        }
 
 
 @router.get("/run/{run_id}/status")
@@ -1052,6 +1235,48 @@ def api_mcp_info():
     return get_mcp_info()
 
 
+@router.get("/storage/locations")
+def api_storage_locations():
+    """Resolved dataset/benchmark storage locations for the Settings tab.
+
+    Paths come from backend.paths (frozen-aware), so a source checkout and the
+    standalone .exe each report the folders that are actually used at runtime.
+    """
+    from backend.paths import storage_locations
+    return storage_locations()
+
+
+class StorageOpenBody(BaseModel):
+    key: str
+
+
+@router.post("/storage/open")
+def api_storage_open(request: Request, body: StorageOpenBody):
+    """Open one of the reported storage folders in the OS file manager.
+
+    The client sends a location *key*, never a path, so this cannot be used to
+    open arbitrary folders. Loopback only: a LAN visitor must not pop windows
+    open on the server machine (same rule as POST /api/mcp/install).
+    """
+    from backend import auth as lan_auth
+    from backend.paths import openable_dir
+    if not lan_auth.is_loopback_request(request):
+        raise HTTPException(status_code=403, detail="Open folders from the server machine itself.")
+    target = openable_dir(body.key)
+    if target is None:
+        raise HTTPException(status_code=400, detail="That storage folder is not available on this machine.")
+    try:
+        if sys.platform == "win32":
+            os.startfile(str(target))  # type: ignore[attr-defined]
+        elif sys.platform == "darwin":
+            subprocess.Popen(["open", str(target)])
+        else:
+            subprocess.Popen(["xdg-open", str(target)])
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Could not open folder: {e}")
+    return {"status": "ok", "path": str(target)}
+
+
 class McpInstallBody(BaseModel):
     clients: list[str] = ["all"]
     url: str = ""
@@ -1078,22 +1303,34 @@ async def api_mcp_install(request: Request, body: McpInstallBody):
 
 class WebhookBody(BaseModel):
     url: str = ""
+    events: list[str] | None = None
 
 
 @router.post("/webhooks", status_code=201)
 @handle_api_errors
 def api_register_webhook(body: WebhookBody):
-    """Register a run-completion webhook (fired on COMPLETED/FAILED/HALTED)."""
+    """Register a webhook. Default events = completion (legacy behavior)."""
     try:
-        return register_webhook(body.url)
+        return register_webhook(body.url, events=body.events)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
+
+
+@router.get("/webhooks/events")
+@handle_api_errors
+def api_webhook_events():
+    """Catalog of subscribable webhook events for the settings UI."""
+    from backend.ops.webhooks import WEBHOOK_EVENTS
+    return {"events": [
+        {"id": e, "label": e.replace("run.", "").replace(".", " ").title()}
+        for e in sorted(WEBHOOK_EVENTS)
+    ]}
 
 
 @router.get("/webhooks")
 @handle_api_errors
 def api_list_webhooks():
-    """List registered completion webhooks (URLs display-masked)."""
+    """List registered webhooks (URLs display-masked)."""
     # list_webhooks() already masks; re-apply at the response boundary so a
     # future change in the storage layer cannot accidentally leak a secret.
     return {"webhooks": [
@@ -1102,13 +1339,144 @@ def api_list_webhooks():
     ]}
 
 
+@router.patch("/webhooks/{hook_id}")
+@handle_api_errors
+def api_set_webhook_events(hook_id: str, body: WebhookEventsRequest):
+    """Change which events a webhook subscribes to."""
+    from backend.ops.webhooks import set_webhook_events
+    try:
+        ok = set_webhook_events(hook_id, body.events)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    if not ok:
+        raise HTTPException(status_code=404, detail=f"Unknown webhook {hook_id}.")
+    return {"status": "updated", "events": body.events}
+
+
 @router.delete("/webhooks/{hook_id}")
 @handle_api_errors
 def api_delete_webhook(hook_id: str):
-    """Remove a completion webhook."""
+    """Remove a webhook."""
     if not delete_webhook(hook_id):
         raise HTTPException(status_code=404, detail=f"Unknown webhook {hook_id}.")
     return {"status": "deleted"}
+
+
+# --- Data maintenance -------------------------------------------------------
+# All destructive actions are preview-first: pass confirm=true to actually
+# delete. Nothing here touches benchmark data or the live database rows.
+
+@router.get("/maintenance/overview")
+@handle_api_errors
+def api_maintenance_overview():
+    """Read-only storage footprint overview for the Settings maintenance panel."""
+    from backend.ops.maintenance import storage_overview
+    return storage_overview()
+
+
+@router.post("/maintenance/{action}")
+@handle_api_errors
+def api_run_maintenance(action: str, body: Optional[MaintenanceRequest] = None):
+    """Preview or run one maintenance action.
+
+    ``action``: vacuum | prune_exports | prune_backups | hf_prune |
+    looplab_cleanup. Destructive forms require ``confirm=true``.
+    """
+    from backend.ops.maintenance import run_maintenance
+    body = body or MaintenanceRequest()
+    kwargs = {
+        "confirm": body.confirm,
+        "dry_run": body.dry_run,
+        "keep_incomplete": body.keep_incomplete,
+    }
+    if body.keep is not None:
+        kwargs["keep"] = body.keep
+    try:
+        return run_maintenance(action, **kwargs)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except RuntimeError as e:
+        raise HTTPException(status_code=409, detail=str(e))
+
+
+# --- Scheduled runs ---------------------------------------------------------
+
+def _schedule_service():
+    from backend.ops import scheduler
+    return scheduler
+
+
+def _schedule_call(fn, *args, **kwargs):
+    """Run a scheduler service call with its ValueError contract mapped to HTTP.
+
+    The scheduler defines its own ScheduleNotFoundError (ValueError subclass);
+    translate it here so a missing id is 404 rather than a generic 500.
+    """
+    from backend.ops.scheduler import ScheduleNotFoundError
+    try:
+        return fn(*args, **kwargs)
+    except ScheduleNotFoundError as e:
+        raise HTTPException(status_code=404, detail=str(e)) from e
+    except (ValueError, TypeError) as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+
+
+@router.post("/schedules", status_code=201)
+@handle_api_errors
+def api_create_schedule(body: ScheduleCreateRequest):
+    """Create a cron-scheduled benchmark run. API keys are never stored."""
+    svc = _schedule_service()
+    params = dict(body.params or {})
+    params.update({
+        "model": body.model,
+        "benchmark": body.benchmark,
+        "temperature": params.get("temperature", 0.0),
+    })
+    return _schedule_call(
+        svc.create_schedule,
+        name=body.name, model_name=body.model, benchmark_name=body.benchmark,
+        params=params, cron=body.cron, tz=body.tz, enabled=body.enabled,
+    )
+
+
+@router.get("/schedules")
+@handle_api_errors
+def api_list_schedules():
+    """List all scheduled runs with human-readable cron descriptions."""
+    return {"schedules": _schedule_service().list_schedules()}
+
+
+@router.get("/schedules/{schedule_id}")
+@handle_api_errors
+def api_get_schedule(schedule_id: int):
+    return _schedule_call(_schedule_service().get_schedule, schedule_id)
+
+
+@router.patch("/schedules/{schedule_id}")
+@handle_api_errors
+def api_update_schedule(schedule_id: int, body: ScheduleUpdateRequest):
+    changes = {k: v for k, v in body.model_dump(exclude_none=True).items()
+               if k not in ("model", "benchmark")}
+    if body.model is not None:
+        changes["model_name"] = body.model
+    if body.benchmark is not None:
+        changes["benchmark_name"] = body.benchmark
+    return _schedule_call(_schedule_service().update_schedule, schedule_id, **changes)
+
+
+@router.delete("/schedules/{schedule_id}")
+@handle_api_errors
+def api_delete_schedule(schedule_id: int):
+    if not _schedule_service().delete_schedule(schedule_id):
+        raise HTTPException(status_code=404, detail=f"Unknown schedule {schedule_id}.")
+    return {"status": "deleted"}
+
+
+@router.post("/schedules/{schedule_id}/run-now")
+@handle_api_errors
+def api_run_schedule_now(schedule_id: int):
+    """Trigger a schedule immediately without changing its cron timing."""
+    return _schedule_call(_schedule_service().run_schedule_now, schedule_id)
 
 
 

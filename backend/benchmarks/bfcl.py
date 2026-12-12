@@ -52,6 +52,19 @@ def _extract_bfcl_json(text: str) -> Optional[List[Dict]]:
     return None
 
 
+def _normalize_call_args(call: Dict[str, Any]) -> Dict[str, Any]:
+    """Parse arguments emitted as a JSON string (common model shape)."""
+    args = call.get("arguments")
+    if isinstance(args, str):
+        try:
+            parsed = json.loads(args)
+        except json.JSONDecodeError:
+            return call
+        if isinstance(parsed, dict):
+            return {**call, "arguments": parsed}
+    return call
+
+
 class BFCLBenchmark(BaseBenchmark):
     """
     BenchMax Function Call Language (BFCL) Benchmark
@@ -241,20 +254,34 @@ class BFCLBenchmark(BaseBenchmark):
         actual_calls = _extract_bfcl_json(cleaned)
         if actual_calls is None:
             actual_calls = _extract_bfcl_json(extracted)
+        if actual_calls is not None:
+            # Keep only real call objects: bracketed prose ("values [1, 2, 3]")
+            # or a non-call dict must not count as a function call.
+            actual_calls = [c for c in actual_calls
+                            if isinstance(c, dict) and "name" in c]
+            actual_calls = [_normalize_call_args(c) for c in actual_calls]
+
+        # A malformed/truncated call is an attempt, not an abstention.
+        parse_failed = actual_calls is None and '"name"' in (extracted or "")
 
         if actual_calls is None:
             actual_calls = []
 
         if category in ("irrelevance", "live_irrelevance"):
             # Abstaining is correct only when the model actually produced an
-            # answer that contains no calls; an empty/cut-off response is not
-            # a valid abstention.
-            correct = len(actual_calls) == 0 and not no_answer and bool(extracted.strip())
+            # answer that contains no calls; an empty/cut-off response or a
+            # failed call attempt is not a valid abstention.
+            correct = (len(actual_calls) == 0 and not no_answer
+                       and bool(extracted.strip()) and not parse_failed)
             score_data = {
                 "category": category,
                 "ast_score": 1.0 if correct else 0.0,
                 "refusal_detected": len(actual_calls) > 0,
-                "error_message": None if correct else "Model called functions when it should abstain",
+                "parse_failed": parse_failed,
+                "error_message": None if correct else (
+                    "Model produced an unparseable function call when it should abstain"
+                    if parse_failed else
+                    "Model called functions when it should abstain"),
             }
         elif not expected_answer:
             # No gold call exists for these categories (memory/web_search have

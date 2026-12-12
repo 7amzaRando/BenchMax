@@ -364,3 +364,123 @@ class TestOpenRunControlRace:
         assert bench._open_run(991, {}) is None
         assert paused.status == "PAUSED"
         db.commit.assert_not_called()
+
+
+def test_wait_for_idle_blocks_while_a_finishing_thread_chains(monkeypatch):
+    """The model queue must not see the gap between a run's self-pop and chain.
+
+    A finishing benchmark thread holds ``_resume_drain_lock`` across
+    pop → chain → drain; ``_queue_wait_for_idle`` checks idleness under the
+    same lock, so it can never decide "idle" inside that window and start
+    loading the next model under a chained benchmark.
+    """
+    import threading
+    import time as time_mod
+
+    from backend.ops import modelqueue, state
+
+    monkeypatch.setattr(state, "_active_threads", {})  # no run is active
+    with state._model_queue_lock:
+        saved = dict(state._model_queue_state)
+        state._model_queue_state.update(status="idle", message="")
+    try:
+        waiter = threading.Thread(target=modelqueue._queue_wait_for_idle, daemon=True)
+        with state._resume_drain_lock:  # held = a finishing thread is chaining
+            waiter.start()
+            time_mod.sleep(0.2)
+            with state._model_queue_lock:
+                assert state._model_queue_state["status"] == "pending"
+        waiter.join(timeout=5)
+        assert not waiter.is_alive()
+        with state._model_queue_lock:
+            assert state._model_queue_state["status"] == "running"
+    finally:
+        with state._model_queue_lock:
+            state._model_queue_state.clear()
+            state._model_queue_state.update(saved)
+
+
+def test_staging_reuses_existing_run_rows():
+    """Resume staging is idempotent: no duplicate rows for the same benchmark."""
+    from backend.database import Run, get_db
+    from backend.ops.modelqueue import _QueueConfig, _stage_model_runs
+
+    qid = str(uuid.uuid4())
+    with get_db() as db:
+        rec = Run(model_name="m1", benchmark_name="MMLU-Pro", status="PAUSED",
+                  batch_id=qid, parameters="{}")
+        db.add(rec)
+        db.commit()
+        db.refresh(rec)
+        rid = rec.id
+
+    cfg = _QueueConfig(qid, [("m1", ["MMLU-Pro"])], API_URL, "", 0.0, 2048, "", True)
+    assert _stage_model_runs(cfg, "m1", ["MMLU-Pro"]) == [rid]
+    with get_db() as db:
+        assert db.query(Run).filter(Run.batch_id == qid).count() == 1
+
+
+def test_interrupted_queue_restores_and_resumes(monkeypatch):
+    """A persisted checkpoint rehydrates at startup and resumes at the gap."""
+    from backend.database import ModelQueue, Run, get_db
+    from backend.ops import modelqueue as mq
+
+    qid = str(uuid.uuid4())
+    definition = {
+        "model_benchmarks": [["m-resume", ["MMLU-Pro", "HumanEval"]]],
+        "config": {"api_url": API_URL, "quick_test": True, "max_tokens": 2048},
+    }
+    with get_db() as db:
+        db.add(ModelQueue(queue_id=qid, definition_json=json.dumps(definition),
+                          current_model_index=0, current_benchmark_index=1,
+                          status="running"))
+        done = Run(model_name="m-resume", benchmark_name="MMLU-Pro", status="COMPLETED",
+                   batch_id=qid, total_samples=1, current_index=1, parameters="{}")
+        interrupted = Run(model_name="m-resume", benchmark_name="HumanEval",
+                          status="RUNNING", batch_id=qid, parameters="{}")
+        db.add_all([done, interrupted])
+        db.commit()
+        db.refresh(interrupted)
+        interrupted_id = interrupted.id
+
+    # Startup restore: the interrupted RUNNING row stays resumable (PAUSED),
+    # and the queue state is rehydrated without being live.
+    assert mq.restore_interrupted_model_queues() is True
+    with get_db() as db:
+        assert db.query(Run).filter(Run.id == interrupted_id).first().status == "PAUSED"
+    assert mq.get_model_queue_state()["status"] == "interrupted"
+
+    # Resume: capture the worker config instead of starting a real thread.
+    captured = {}
+
+    class _Thread:
+        def __init__(self, target=None, args=None, daemon=None, name=None):
+            captured["target"], captured["args"] = target, args
+
+        def start(self):
+            captured["started"] = True
+
+    monkeypatch.setattr(mq.threading, "Thread", _Thread)
+    assert mq.resume_model_queue()[0] == qid
+    assert captured["started"] is True
+    cfg = captured["args"][0]
+    assert cfg.resume and cfg.start_model_index == 0 and cfg.start_benchmark_index == 1
+
+    # Run the captured worker synchronously with mocked I/O.
+    client = _FakeClient()
+    calls = []
+    fake_bench_cls = _make_fake_bench({}, calls)
+
+    def _fake_instantiate(bn, db, client_arg, quick_test=False, **kwargs):
+        return fake_bench_cls(db, client_arg, quick_test)
+
+    with patch("backend.ops.modelqueue._make_client", return_value=client), \
+         patch("backend.ops.modelqueue._instantiate_benchmark", side_effect=_fake_instantiate), \
+         patch("backend.ops.modelqueue.time.sleep", return_value=None):
+        captured["target"](*captured["args"])
+
+    # The completed benchmark was skipped; only the interrupted one ran.
+    assert calls == ["m-resume"]
+    with get_db() as db:
+        assert db.query(Run).filter(Run.id == interrupted_id).first().status == "COMPLETED"
+        assert db.query(ModelQueue).filter(ModelQueue.queue_id == qid).first().status == "completed"

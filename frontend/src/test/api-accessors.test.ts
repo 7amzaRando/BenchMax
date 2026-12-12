@@ -1,6 +1,8 @@
 import { describe, it, expect } from 'vitest'
 import {
   modelContextLength,
+  modelQuantization,
+  normalizeQuantization,
   sampleCategory,
   sampleElapsed,
   sampleError,
@@ -56,5 +58,23 @@ describe('shared API accessors', () => {
     expect(modelContextLength({ context_window: 4096 })).toBe(4096)
     expect(modelContextLength({})).toBeNull()
     expect(modelContextLength(null)).toBeNull()
+  })
+
+  it('prefers the loaded context over the model maximum', () => {
+    expect(modelContextLength({ loaded_context_length: 65536, max_context_length: 262144 })).toBe(65536)
+    expect(modelContextLength({ loaded_context_length: 0, max_context_length: 262144 })).toBe(0)
+  })
+
+  it('normalizes v0 string and v1 object quantization', () => {
+    expect(normalizeQuantization('Q5_K_M')).toBe('Q5_K_M')
+    expect(normalizeQuantization({ name: 'Q5_K_S', bits_per_weight: 5 })).toBe('Q5_K_S')
+    expect(normalizeQuantization({})).toBeNull()
+    expect(normalizeQuantization('  ')).toBeNull()
+    expect(modelQuantization({ quantization: 'Q4_K_M' })).toBe('Q4_K_M')
+    expect(modelQuantization({ quantization: { name: 'Q5_K_M' } })).toBe('Q5_K_M')
+    expect(modelQuantization({ quant: 'Q6_K' })).toBe('Q6_K')
+    expect(modelQuantization({ quantization: { name: '' }, quant: 'Q8_0' })).toBe('Q8_0')
+    expect(modelQuantization({})).toBeNull()
+    expect(modelQuantization(null)).toBeNull()
   })
 })

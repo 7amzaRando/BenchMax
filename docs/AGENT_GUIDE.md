@@ -61,7 +61,7 @@ py cli.py results --run-id 1 --json
 
 | Command | What it does | Example |
 |---------|-------------|---------|
-| `benchmarks` | List all 35 benchmarks | `py cli.py benchmarks` |
+| `benchmarks` | List all 36 benchmarks | `py cli.py benchmarks` |
 | `datasets` | Show install status | `py cli.py datasets` |
 
 ### Run a Benchmark
@@ -112,7 +112,9 @@ py cli.py model-queue-active  # check progress
 | `cancel-resume --run-id N` | Cancel a queued run (never starts) | `py cli.py cancel-resume --run-id 1` |
 | `queue-move --run-id N --direction up\|down` | Move a queued run in the queue | `py cli.py queue-move --run-id 1 --direction up` |
 | `halt` | Stop permanently | `py cli.py halt --run-id 1` |
-| `retry-failed` | Re-run only the failed samples of a finished run in place — the same run is re-opened for just the failures, no child run (409 on an active run, no failures for the selection, an unknown failure type, or NIAHS/RULER) | `py cli.py retry-failed --run-id 1 --wait` (select buckets with `--failure-type TYPE` / `--failure-types "TYPE,TYPE"`; `--only-skipped` is the legacy Docker-skip shortcut; `--api-url`/`--api-key` for cloud-backed parents — keys are never persisted) |
+| `retry-failed` | Re-run only the failed samples of a finished run in place — the same run is re-opened for just the failures, no child run (409 on an active run, no failures for the selection, an unknown failure type, or NIAHS/RULER) | `py cli.py retry-failed --run-id 1 --wait` (select buckets with `--failure-type TYPE` / `--failure-types "TYPE,TYPE"`; `--only-skipped` is the legacy Docker-skip shortcut; `--max-completion-tokens N` overrides the generation budget for this pass; `--api-url`/`--api-key` for cloud-backed parents — keys are never persisted) |
+| `rescore-preview --run-id N` | Check whether a finished run can be re-graded with current scorers (no model calls) | `py cli.py rescore-preview --run-id 1` |
+| `rescore --run-id N` | Re-grade stored responses with current scorers (no model calls); sandbox benchmarks replay stored code in Docker | `py cli.py rescore --run-id 1 --dry-run` (`--max-samples N`; `--include-skipped` also grades Docker-unavailable skips) |
 | `poll` | Live telemetry | `py cli.py poll --run-id 1` |
 
 #### Retry by failure type
@@ -122,6 +124,7 @@ py cli.py model-queue-active  # check progress
 ```powershell
 py cli.py retry-failed --run-id 7 --failure-type repetition --failure-type skipped --wait
 py cli.py retry-failed --run-id 7 --failure-types "repetition,skipped" --wait   # same selection, comma form
+py cli.py retry-failed --run-id 7 --failure-type no_answer --max-completion-tokens 16384 --wait  # more room for truncated thinking
 ```
 
 The same selection is available over REST (`POST /api/run/{id}/retry-failed` with `{"failure_types": [...]}`; `only_skipped: true` is the legacy equivalent of `["skipped"]`) and via MCP (`retry_failed_samples(run_id=..., failure_types=[...])`). An unknown bucket returns HTTP 409 with the valid list and makes no changes. Before retrying, inspect `GET /api/runs/{id}` — it includes `failure_breakdown` (per-bucket counts) and `failure_total`; the MCP equivalent is `get_results(run_id=...)`.
@@ -167,6 +170,7 @@ py cli.py install-dataset HumanEval
 py cli.py install-all
 py cli.py hf-token --token hf_...
 py cli.py build-docker   # sandbox image for the 6 code benchmarks
+                        # (native Aider: python scripts/aider_native.py build)
 py cli.py docker-status  # Docker daemon/image availability probe
 ```
 
@@ -187,7 +191,7 @@ py cli.py telemetry    # CPU/RAM/GPU stats
 | `MMLU-Pro` | Knowledge MCQ | 12,032 |
 | `IFEval` | Instruction Following | 541 |
 | `IfBench` | Instruction Following | 300 |
-| `AIME` | Math | 90 |
+| `AIME` | Math (AIME 2026 I & II) | 30 |
 | `ZebraLogic` | Logic-Grid Puzzles | 1,000 |
 | `BigCodeBench` | Coding | 1,140 |
 | `BigCodeBench-Hard` | Coding (hard) | 148 |
@@ -196,9 +200,10 @@ py cli.py telemetry    # CPU/RAM/GPU stats
 | `XSTest` | Over-Refusal | 450 |
 | `CRUXEval` | Code Execution Reasoning | 1,600 (800 output + 800 input; input tasks need Docker) |
 | `Aider Polyglot` | Code Editing (6 langs) | 225 |
+| `Aider Polyglot (Native)` | Code Editing via upstream Aider harness | 225 |
 | `MMMU-Pro` | Multimodal Vision | 1,200 |
 | `LiveBench` | Meta-Benchmark | 1,436 |
-| `LiveCodeBench` | Live Code Gen | 175 |
+| `LiveCodeBench` | Live Code Gen (v6 slice, Jan–Apr 2025) | 175 (not the 1,055-problem `release_v6`) |
 | `BenchMax Personal` | Composite Score | 100 |
 | `BenchMax Lite` | All-Round | 50 |
 | `BenchMax Code` | Coding MCQ | 100 |
@@ -313,7 +318,7 @@ Every command supports `--json`. Use this for programmatic parsing.
 8. Check `py cli.py status --run-id N` if a run seems stuck
 9. Use `pause`/`resume` to manage long runs without losing progress
 10. Export to CSV for spreadsheets, JSON for code
-11. The six code benchmarks (HumanEval, HumanEval+, BigCodeBench ×2, LiveCodeBench, Aider Polyglot) are Docker-only (`benchmax-sandbox`) and error clearly if Docker is unavailable — check `GET /api/docker/status` and build with `py cli.py build-docker`. The *mixed* benchmarks differ: CRUXEval's input-generation tasks and LiveBench's coding questions **skip with a warning** when the sandbox is down (LiveBench coding also skips unconditionally — it ships no upstream tests); they are recorded as skips, not failures. Re-grade them later with `retry-failed --only-skipped`.
+11. The six code benchmarks (HumanEval, HumanEval+, BigCodeBench ×2, LiveCodeBench, Aider Polyglot) are Docker-only (`benchmax-sandbox`) and error clearly if Docker is unavailable — check `GET /api/docker/status` and build with `py cli.py build-docker`. Aider Polyglot (Native) needs Docker too, with its own `benchmax-aider-bench` image (`python scripts/aider_native.py build`) and bridge networking. BigCodeBench also grades with network access, matching the official harness. Since 2026-12-08 a Docker-only run **aborts** instead of grinding through skip-only samples: at start if the sandbox is unusable, or mid-run when samples start coming back `docker_unavailable`. The run ends `FAILED` with `termination_reason=docker_unavailable`; a batch skips its next Docker-only sibling and keeps running non-Docker benchmarks, and the UI shows a dismissible popup. The *mixed* benchmarks differ: CRUXEval's input-generation tasks and LiveBench's coding questions **skip with a warning** when the sandbox is down (LiveBench coding also skips unconditionally — it ships no upstream tests); they are recorded as skips, not failures. After Docker is back, re-grade stored answers with `py cli.py rescore --run-id N --include-skipped` (no model calls) or re-run the skipped samples with `retry-failed --only-skipped`.
 12. Aider Polyglot grades all 6 languages in the Docker sandbox with **network off by default** — no separate runtime download. Only 3 Rust samples whose `Cargo.toml` needs crates.io (`gigasecond`, `grep`, `simple-cipher`) get a network-enabled container, with `host.docker.internal` pinned to loopback so model-generated code cannot reach the host. Those 3 are being made skip-on-network by a security agent; if that path is unavailable they may appear as skips rather than failures.
 13. Benchmark runs never overlap — a start (single/batch/model queue from the Run tab, retry, or resume) while something is active is queued FIFO and auto-starts when the active run finishes; the multi-model queue waits for idle before loading its first model; `py cli.py resume-queue` lists the queue, `queue-move` reorders it (↑/↓ buttons in the History tab strip), `cancel-resume` removes an entry; pause/halt/resume on a missing run is 404, on a wrong-state run is 409
 14. Same API under `/api/v1/*` (e.g. `GET /api/v1/poll`); bulk delete via `DELETE /api/runs?run_ids=1,2` (the `/api/leaderboard` delete paths are deprecated aliases)

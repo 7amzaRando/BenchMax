@@ -111,11 +111,11 @@ export const benchmarks: Benchmark[] = [
   },
   {
     slug: 'aime',
-    name: 'AIME',
-    subtitle: 'Competition math',
+    name: 'AIME 2026',
+    subtitle: '2026 AIME I & II',
     category: 'math',
-    samples: 90,
-    description: 'American Invitational Mathematics Examination: 90 competition math problems needing multi-step reasoning. Integer answers 0 to 999.',
+    samples: 30,
+    description: 'American Invitational Mathematics Examination 2026 (AIME I and AIME II): 30 competition math problems needing multi-step reasoning. Integer answers 0 to 999.',
     scoring: 'Exact integer answer (0 to 999)',
     source: 'MAA / AoPS',
     tags: ['math', 'competition', 'reasoning'],
@@ -128,7 +128,7 @@ export const benchmarks: Benchmark[] = [
     category: 'code',
     samples: 1140,
     description: '1,140 real-world Python tasks with complex function calls and library usage. Full test suite runs safely isolated.',
-    scoring: 'Code runs against real-world tests in the sandbox',
+    scoring: 'Official harness semantics (full builtins/imports, ~241s timeout, network) in the sandbox',
     source: 'BigCode',
     tags: ['code-gen', 'real-world', 'python'],
     docker: true,
@@ -140,7 +140,7 @@ export const benchmarks: Benchmark[] = [
     category: 'code',
     samples: 148,
     description: 'The hardest 148 problems from BigCodeBench. Requires deep API knowledge and multi-library reasoning.',
-    scoring: 'Same as BigCodeBench, hardest 148 problems',
+    scoring: 'Same official harness semantics, hardest 148 problems',
     source: 'BigCode',
     tags: ['code-gen', 'hard', 'python'],
     docker: true,
@@ -182,6 +182,18 @@ export const benchmarks: Benchmark[] = [
     docker: true,
   },
   {
+    slug: 'aider-polyglot-native',
+    name: 'Aider Polyglot (Native)',
+    subtitle: 'Upstream Aider harness',
+    category: 'code',
+    samples: 225,
+    description: "Runs Aider's own coder and test harness per Exercism exercise, so results are comparable to a standalone Aider Polyglot run.",
+    scoring: 'Upstream test commands and pass_rate_1/2 per exercise',
+    source: 'Aider / Exercism',
+    tags: ['code-editing', 'polyglot', 'upstream-harness'],
+    docker: true,
+  },
+  {
     slug: 'mmmu-pro',
     name: 'MMMU-Pro',
     subtitle: 'Multimodal vision',
@@ -209,13 +221,13 @@ export const benchmarks: Benchmark[] = [
   {
     slug: 'livecodebench',
     name: 'LiveCodeBench',
-    subtitle: 'Competition programming',
+    subtitle: 'Competition programming · v6 slice',
     category: 'code',
     samples: 175,
-    description: 'Fresh coding challenges from programming contests. Submitted code runs against hidden tests.',
+    description: 'The 175 problems added in LiveCodeBench v6 (Jan–Apr 2025), not the cumulative 1,055-problem release_v6. Submitted code runs against hidden tests.',
     scoring: 'Competition code runs against hidden tests',
     source: 'LiveCodeBench',
-    tags: ['code-gen', 'competitive', 'live'],
+    tags: ['code-gen', 'competitive', 'live', 'v6-slice'],
     docker: true,
   },
   {
@@ -501,8 +513,8 @@ export const ALL_CATEGORIES: BenchmarkCategory[] = [
 
 // factual aggregates: use these across the site
 export const TOTAL_BENCHMARKS = benchmarks.length // 35 (backend truth: BENCHMARKS in backend/config.py)
-export const TOTAL_SAMPLES = benchmarks.reduce((s, b) => s + b.samples, 0) // 42,572 exact
-// Rounded for display ("40k" reads better than "42,572")
+export const TOTAL_SAMPLES = benchmarks.reduce((s, b) => s + b.samples, 0) // 42,797 exact
+// Rounded for display ("40k" reads better than "42,797")
 export const TOTAL_SAMPLES_DISPLAY = `${Math.round(TOTAL_SAMPLES / 10000) * 10}k` // "40k"
 export const DOCKER_BENCHMARKS = benchmarks.filter(b => b.docker).length // 7 (backend truth: DOCKER_BENCHMARKS)
 // Backend truth: LiveBench coding subset and CRUXEval input-generation need Docker (config.py "docker_partial")

@@ -103,18 +103,37 @@ export function authSetup(password: string) {
 
 export interface ModelMetadata {
   context_length?: number | string;
+  loaded_context_length?: number | string;
   max_context_length?: number | string;
   context_window?: number | string;
+  quantization?: string | { name?: string; bits_per_weight?: number } | null;
+  quant?: string | null;
   [key: string]: unknown;
 }
 
-/** Providers expose context length under different keys — one typed accessor. */
+/** Providers expose context length under different keys — one typed accessor.
+ * Prefers the loaded context (what inference actually uses) over the model max. */
 export function modelContextLength(m: ModelMetadata | undefined | null): number | string | null {
   if (!m) return null
-  for (const v of [m.context_length, m.max_context_length, m.context_window]) {
+  for (const v of [m.loaded_context_length, m.context_length, m.max_context_length, m.context_window]) {
     if (v !== undefined && v !== null && v !== '') return v
   }
   return null
+}
+
+/** LM Studio /api/v0 returns a string, /api/v1 a {name, bits_per_weight} object. */
+export function normalizeQuantization(value: unknown): string | null {
+  if (typeof value === 'string') return value.trim() || null
+  if (value && typeof value === 'object' && !Array.isArray(value)) {
+    const name = (value as { name?: unknown }).name
+    if (typeof name === 'string' && name.trim()) return name.trim()
+  }
+  return null
+}
+
+export function modelQuantization(m: ModelMetadata | undefined | null): string | null {
+  if (!m) return null
+  return normalizeQuantization(m.quantization) ?? normalizeQuantization(m.quant)
 }
 
 interface ConnectResult {
@@ -140,6 +159,7 @@ export interface DatasetEntry {
   Benchmark: string;
   Installed: string;
   Samples: string;
+  Size?: string;
   Category?: string;
   Docker?: string;
   Vision?: string;
@@ -270,6 +290,8 @@ export interface RetryFailedOptions {
   api_key?: string;
   only_skipped?: boolean;
   failure_types?: FailureType[];
+  /** One-shot generation budget for this retry pass (e.g. more room for no-answer samples). */
+  max_completion_tokens?: number;
 }
 
 export function retryFailedSamples(runId: number, opts: RetryFailedOptions = {}) {
@@ -280,6 +302,7 @@ export function retryFailedSamples(runId: number, opts: RetryFailedOptions = {})
   if (opts.api_key) body.api_key = opts.api_key;
   if (opts.only_skipped) body.only_skipped = true;
   if (opts.failure_types && opts.failure_types.length) body.failure_types = opts.failure_types;
+  if (opts.max_completion_tokens) body.max_completion_tokens = opts.max_completion_tokens;
   const init: RequestInit = { method: 'POST' };
   if (Object.keys(body).length) init.body = JSON.stringify(body);
   return fetchJson<{ run_id: number; parent_run_id: number | null; retried: number; message: string }>(
@@ -363,6 +386,14 @@ export interface PollResponse {
   live_turn?: { run_id: number; turn: number; max_turns: number; elapsed: number; ts: number } | null;
   active_runs?: { run_id: number; model_name: string; benchmark_name: string; status: string; batch_id: string | null; current_index: number; total_samples: number }[];
   resume_queue?: ResumeQueueEntry[];
+  /** Present when a run was stopped because Docker was unavailable/crashed. */
+  docker_notice?: {
+    run_id: number;
+    benchmark: string;
+    model: string;
+    message: string;
+    at?: string | null;
+  } | null;
 }
 
 export interface ResumeQueueEntry {
@@ -932,6 +963,39 @@ export function installMcp(body: { clients?: string[]; url?: string; remote?: bo
   });
 }
 
+// — Storage locations (Settings → Data) —
+
+export interface StorageLocation {
+  key: string
+  label: string
+  path: string | null
+  exists: boolean
+  kind: 'dir' | 'file' | 'builtin'
+  note: string
+  file_count: number | null
+}
+
+export interface StorageLocations {
+  mode: 'source' | 'exe'
+  app_path: string
+  config_root: string
+  dataset_dirs: string[]
+  locations: StorageLocation[]
+}
+
+/** Resolved paths for datasets/benchmarks, correct in both repo and .exe builds. */
+export function getStorageLocations() {
+  return fetchJson<StorageLocations>('/storage/locations');
+}
+
+/** Open a reported folder in the server's file manager. Loopback only. */
+export function openStorageFolder(key: string) {
+  return fetchJson<{ status: string; path: string }>('/storage/open', {
+    method: 'POST',
+    body: JSON.stringify({ key }),
+  });
+}
+
 // — Custom benchmarks (user-authored JSON definitions) —
 
 export interface CustomBenchmarkMeta {
@@ -987,6 +1051,234 @@ export function validateCustomBenchmark(doc: Record<string, unknown>) {
     method: 'POST',
     body: JSON.stringify(doc),
   })
+}
+
+// — Re-score finished runs (no model calls) —
+
+export interface RescorePreview {
+  run_id: number
+  benchmark: string
+  mode: 'text' | 'stored-truth' | 'sandbox' | 'unsupported' | string
+  reason: string
+  eligible: boolean
+  result_count: number
+  empty_count: number
+  status?: string
+  sandbox_available?: boolean
+}
+
+export interface RescoreResult {
+  run_id: number
+  benchmark: string
+  mode: string
+  dry_run: boolean
+  status?: 'ok' | 'skipped' | 'unsupported' | string
+  reason?: string
+  scored: number
+  changed: number
+  skipped_empty: number
+  skipped_no_sample: number
+  skipped_aggregate?: number
+  skipped_non_gradeable?: number
+  before_correct: number
+  after_correct: number
+  errors: string[]
+  diffs?: Array<{ task_id: string; before: boolean; after: boolean }>
+  scorer_rev?: string
+}
+
+export function getRescorePreview(runId: number) {
+  return fetchJson<RescorePreview>(`/run/${runId}/rescore-preview`)
+}
+
+export function rescoreRun(runId: number, opts?: { dry_run?: boolean; max_samples?: number }) {
+  return fetchJson<RescoreResult>(`/run/${runId}/rescore`, {
+    method: 'POST',
+    body: JSON.stringify(opts ?? {}),
+  })
+}
+
+// — Sample inspector —
+
+export interface SampleDetail {
+  id: number
+  run_id: number
+  task_id: string
+  correct: boolean
+  prompt: string
+  raw_response: string
+  extracted_code: string
+  error_message: string
+  error_category: string
+  finish_reason: string
+  elapsed_time: number
+  tps: number
+  ttft: number
+  thinking_tokens: number
+  response_tokens: number
+  prompt_tokens: number
+  scoring_details: Record<string, unknown>
+  sample_meta: Record<string, unknown>
+  created_at: string | null
+}
+
+export interface SampleMetaResponse {
+  run_id: number
+  sample_id: number
+  task_id: string
+  sample_meta: Record<string, unknown>
+  scoring_details: Record<string, unknown>
+  finish_reason: string
+  error_category: string
+  attempt_index: number
+  retried_task_ids: string | null
+  correct: boolean
+  error_message: string
+}
+
+export function getRunSampleDetail(runId: number, taskId: string) {
+  return fetchJson<SampleDetail>(`/runs/${runId}/samples/${encodeURIComponent(taskId)}`)
+}
+
+export function getRunSampleMeta(runId: number, sampleId: number) {
+  return fetchJson<SampleMetaResponse>(`/runs/${runId}/samples/${sampleId}/meta`)
+}
+
+// — Data maintenance —
+
+export interface MaintenanceOverview {
+  generated_at: string
+  database: Record<string, number | string | null>
+  backups: Record<string, unknown>
+  exports: Record<string, unknown>
+  logs: Record<string, unknown>
+  looplab: Record<string, unknown>
+  hf_cache: Record<string, unknown>
+}
+
+export interface MaintenanceResult {
+  dry_run?: boolean
+  status?: string
+  reason?: string
+  kept?: unknown
+  removed?: unknown
+  freed_bytes?: number
+  before_bytes?: number
+  after_bytes?: number
+  duration_s?: number
+  [key: string]: unknown
+}
+
+export function getMaintenanceOverview() {
+  return fetchJson<MaintenanceOverview>('/maintenance/overview')
+}
+
+export function runMaintenance(
+  action: 'vacuum' | 'prune_exports' | 'prune_backups' | 'hf_prune' | 'looplab_cleanup',
+  opts?: { keep?: number; confirm?: boolean; dry_run?: boolean; keep_incomplete?: boolean },
+) {
+  return fetchJson<MaintenanceResult>(`/maintenance/${action}`, {
+    method: 'POST',
+    body: JSON.stringify(opts ?? {}),
+  })
+}
+
+// — Scheduled runs —
+
+export interface ScheduleEntry {
+  id: number
+  name: string | null
+  model_name: string
+  benchmark_name: string
+  cron: string
+  cron_description: string
+  tz: string
+  enabled: boolean
+  next_run_at: string | null
+  last_run_at: string | null
+  last_run_id: number | null
+  last_status: string | null
+  run_count: number
+  created_at: string
+  updated_at: string
+  params: Record<string, unknown>
+}
+
+export function listSchedules() {
+  return fetchJson<{ schedules: ScheduleEntry[] }>('/schedules')
+}
+
+export function createSchedule(body: {
+  name?: string | null
+  model: string
+  benchmark: string
+  cron: string
+  tz?: string
+  enabled?: boolean
+  params?: Record<string, unknown>
+}) {
+  return fetchJson<ScheduleEntry>('/schedules', {
+    method: 'POST',
+    body: JSON.stringify(body),
+  })
+}
+
+export function getSchedule(id: number) {
+  return fetchJson<ScheduleEntry>(`/schedules/${id}`)
+}
+
+export function updateSchedule(id: number, body: Record<string, unknown>) {
+  return fetchJson<ScheduleEntry>(`/schedules/${id}`, {
+    method: 'PATCH',
+    body: JSON.stringify(body),
+  })
+}
+
+export function deleteSchedule(id: number) {
+  return fetchJson<{ status: string }>(`/schedules/${id}`, { method: 'DELETE' })
+}
+
+export function runScheduleNow(id: number) {
+  return fetchJson<{ schedule_id: number; run_id: number | null; message: string }>(
+    `/schedules/${id}/run-now`, { method: 'POST' },
+  )
+}
+
+// — Webhooks with event subscriptions —
+
+export interface WebhookEntry {
+  id: string
+  url: string
+  events: string[]
+  created_at?: number
+}
+
+export interface WebhookEventOption { id: string; label: string }
+
+export function listWebhookEvents() {
+  return fetchJson<{ events: WebhookEventOption[] }>('/webhooks/events')
+}
+
+export function listWebhooks() {
+  return fetchJson<{ webhooks: WebhookEntry[] }>('/webhooks')
+}
+
+export function registerWebhook(url: string, events?: string[]) {
+  return fetchJson<WebhookEntry>('/webhooks', {
+    method: 'POST',
+    body: JSON.stringify({ url, events }),
+  })
+}
+
+export function updateWebhookEvents(id: string, events: string[]) {
+  return fetchJson<{ status: string; events: string[] }>(`/webhooks/${id}`, {
+    method: 'PATCH',
+    body: JSON.stringify({ events }),
+  })
+}
+
+export function deleteWebhook(id: string) {
+  return fetchJson<{ status: string }>(`/webhooks/${id}`, { method: 'DELETE' })
 }
 
 

@@ -11,6 +11,7 @@ import json
 from unittest.mock import patch, MagicMock
 
 from backend.database import get_db
+from backend.sandbox.safe_executor import SandboxUnavailableError
 
 
 def _seed_humaneval_run(status="COMPLETED"):
@@ -98,7 +99,7 @@ class TestHumanEvalDockerSkip:
         })
 
         with patch("backend.benchmarks.humaneval.check_correctness_humaneval",
-                   side_effect=RuntimeError("Docker daemon is not running")):
+                   side_effect=SandboxUnavailableError("Docker daemon is not running")):
             result = asyncio.run(bench.evaluate_sample(sample, {}, "m"))
 
         details = result["scoring_details"]

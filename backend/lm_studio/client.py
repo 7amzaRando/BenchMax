@@ -19,6 +19,16 @@ logger = logging.getLogger(__name__)
 # generation call (user-configurable per run, see below).
 _STREAM_RETRY_BACKOFF_SECS = 2.0
 
+# Deferred-abort completion signals (Loop Lab 2026-12-05, f24 + structural guard).
+# A model that is finishing a normal answer says one of these in its reasoning
+# tail and/or closes a fenced answer block; a runaway loop does not. Used only
+# AFTER the repetition detector fires, to decide whether to cancel the abort.
+_DEFER_DONE_MARKER = re.compile(
+    r"output generation|proceeds|\(done\)|\*done|all good|all steps verified|"
+    r"final answer|i am ready|i will output|"
+    r"matches (?:the )?(?:response|requirement)|✅",
+    re.I)
+
 #: Bounds for the per-run stream resilience options (user-configurable via
 #: Settings → Connection resilience, stored per run, clamped server-side).
 STREAM_TIMEOUT_MIN, STREAM_TIMEOUT_MAX = 30.0, 3600.0
@@ -170,15 +180,24 @@ class LMStudioClient:
         self._rep_buffers = {"reasoning": "", "content": "", "tool": ""}
         self._rep_max_len = 1000     # Max chars to retain per buffer for loop analysis
         self._rep_check_len = 200    # Length of tail gram to check for repeats (200 chars ≈ 50 tokens)
-        self._rep_min_buf = 400      # Minimum total buffer length before we start checking
+        # f24 config (Loop Lab 2026-12-05 final test): 200-char minimum buffer starts
+        # checking earlier than the old 400 while keeping the tail gram meaningful.
+        self._rep_min_buf = 200      # Minimum total buffer length before we start checking
         self._rep_sim_threshold = 0.95 # SequenceMatcher ratio for adjacent blocks
         self._repetition_detected = False
         self._rep_trigger: Optional[Dict[str, Any]] = None  # {strategy, phase, consecutive} once confirmed
         self._rep_disabled = False   # Set by operations.py when user disables detection
         self._rep_consecutive = {"reasoning": 0, "content": 0, "tool": 0}  # Consecutive flags per phase (cooldown)
-        self._rep_required_reasoning = 3  # Thinking-phase confirm threshold
-        self._rep_required_content = 4    # Answer/code phase needs one extra confirmation (precision)
-        self._rep_grace_content = 150     # Chars of answer skipped before content-phase checks begin
+        # Loop Lab (2026-11-30): required=2 for both phases (confirm2 config) doubles
+        # detection recall (0.10 vs 0.05) at the same FP rate (13.65/1000) with
+        # zero score-flip FPs, per the 3333-trace merged-corpus sweep. The
+        # previous 3/4 thresholds were over-conservative and missed half the
+        # genuine loops. Strategy D stays disabled in reasoning (retrospective
+        # 2026-11-24): enabling it raises recall to 0.25 but introduces 35
+        # score-flip FPs on enumeration traces.
+        self._rep_required_reasoning = 2  # Thinking-phase confirm threshold
+        self._rep_required_content = 2    # Answer/code phase confirm threshold
+        self._rep_grace_content = 100    # Chars of answer skipped before content-phase checks begin
         self._rep_content_seen = 0        # Total content chars ingested (drives the grace window)
         self._rep_chars_since_check = {"reasoning": 0, "content": 0, "tool": 0}
         # Caches for the hot per-check path: normalized view keyed by exact
@@ -197,11 +216,21 @@ class LMStudioClient:
         # reasoning-phase D rejections had zero answer tokens). Kept as an
         # attribute so regression tests can replay the pre-fix behaviour.
         self._rep_shingle_reasoning = False
-        # Strategy A occurrences required in the reasoning phase. A single
-        # restatement of a formula/plan/worked example is normal reasoning, not
-        # a loop; the 4 genuine reasoning-A rejections in the local history were
-        # degenerate character runs ("0000…", "∃∃∃…") that repeat many times.
-        self._rep_a_reasoning_min = 2
+        # Strategy D globally. Disabled 2026-12-05 (f24): the Loop Lab guard
+        # search showed D adds no holdout recall the guard can keep while it
+        # feeds score-flip FPs. Kept as an attribute for regression replay.
+        self._rep_shingle_enabled = False
+        # Strategy P globally. Disabled 2026-12-05 (f24): the guarded f24
+        # config reaches higher holdout recall without it.
+        self._rep_p_enabled = False
+        # Strategy C fragment occurrences required. f24 uses 2 (was 3).
+        self._rep_c_min = 2
+        # Strategy A occurrences required in the reasoning phase. f24 uses 1:
+        # the raw-tail guard below is disabled when this is < 2. A single
+        # restatement of a formula/plan is still the normal-reasoning case the
+        # deferred-abort guard handles (it cancels the abort when the answer
+        # completes), so the detector itself no longer needs the 2x margin.
+        self._rep_a_reasoning_min = 1
         # Strategy B (adjacent 200-char similarity >= 0.95) in the reasoning
         # phase. Disabled 2026-11-27: all 8 reasoning-phase B rejections were
         # step-by-step enumeration/case analysis ("Iteration i=3 ... i=4 ...",
@@ -211,6 +240,22 @@ class LMStudioClient:
         # 150-char fragments repeated 3+ times. B is reasoning-only by design,
         # so disabling it here means it never runs.
         self._rep_adjacent_reasoning = False
+        # Deferred abort (2026-12-05, Loop Lab final test): when the detector
+        # fires, do not cut the stream immediately. Consume up to
+        # _rep_defer_lookahead chars more; if the model completes a fenced
+        # answer (or signals it is done and punctuates), cancel the abort and
+        # let the trace finish. Genuine loops never complete an answer, so they
+        # stay aborted and still save tokens. Holdout: 0 score flips, 79.5%
+        # recall vs 64.7% for the old detector at 2.0 vs 3.1 FP/1000.
+        self._rep_defer_enabled = True
+        self._rep_defer_lookahead = 2000   # Answer chars consumed after detection before giving up
+        self._rep_defer_total_cap = 6000   # Hard cap on all chars consumed while deferring
+        self._rep_defer_pending = False    # Detector fired; waiting for the tail decision
+        self._rep_defer_muted = False      # Abort was cancelled; stop detecting this generation
+        self._rep_defer_seen = 0           # Answer chars consumed since detection
+        self._rep_defer_total = 0          # All chars consumed since detection
+        self._rep_defer_reasoning: List[str] = []
+        self._rep_defer_answer: List[str] = []
         self._tool_call_acc: Dict[int, Dict[str, Any]] = {}  # Native tool calls, keyed by index
 
         # Model management state: instance_id captured from last load_model() call
@@ -438,7 +483,16 @@ class LMStudioClient:
         # restatements and the 4 real ones were degenerate character runs.
         if newline_ok and tail:
             needed = self._rep_a_reasoning_min if phase == "reasoning" else 1
-            if body.count(tail) >= needed:
+            # Guard against whitespace-normalization false positives: the
+            # normalized tail may match an earlier block even when the raw
+            # text does not repeat verbatim. Require the raw (un-normalized)
+            # 200-char tail to appear at least twice in the raw buffer. This
+            # removes ~7/11 content-phase FPs (songs, code, enumeration whose
+            # repetition is structural, not verbatim) while preserving ~92%
+            # of genuine loops (Loop Lab 2026-11-30 mutation analysis).
+            raw_tail = work[-self._rep_check_len:]
+            raw_ok = (self._rep_a_reasoning_min < 2) or (work.count(raw_tail) >= 2)
+            if raw_ok and body.count(tail) >= needed:
                 strategy = "A"
 
         # Strategy B: adjacent block similarity — reasoning phase only
@@ -449,10 +503,11 @@ class LMStudioClient:
                 if self._similar(tail, preceding, self._rep_sim_threshold):
                     strategy = "B"
 
-        # Strategy C: 150-char fragment appearing 3+ times (handles alignment issues)
+        # Strategy C: 150-char fragment appearing _rep_c_min+ times (handles
+        # alignment issues). f24 uses 2 (was hardcoded 3).
         if strategy is None:
             half = tail[-150:]
-            if len(half) >= 150 and newline_ok and body.count(half) >= 3:
+            if len(half) >= 150 and newline_ok and body.count(half) >= self._rep_c_min:
                 strategy = "C"
 
         # Strategy D: exact 8-word shingle appearing 5+ times.
@@ -464,8 +519,10 @@ class LMStudioClient:
         # structurally repetitive while content is not (model 1: 96/96
         # genuine). Strategy A still covers genuine reasoning loops; D and
         # B-style checks stay active in the content phase.
-        # _rep_shingle_reasoning lets tests replay the pre-fix behaviour.
-        if strategy is None and (phase != "reasoning" or self._rep_shingle_reasoning):
+        # _rep_shingle_reasoning lets tests replay the pre-fix behaviour;
+        # _rep_shingle_enabled turns D off globally (f24, 2026-12-05).
+        if strategy is None and self._rep_shingle_enabled \
+                and (phase != "reasoning" or self._rep_shingle_reasoning):
             words = self._rep_words
             if words is None or words[0] != norm:
                 words = (norm, norm.split())
@@ -473,8 +530,9 @@ class LMStudioClient:
             if self._shingle_repeat(words[1]) and newline_ok:
                 strategy = "D"
 
-        # Strategy P: ≥3 consecutive near-identical 300–800 char blocks at the tail
-        if strategy is None and self._period_repeat(work):
+        # Strategy P: ≥3 consecutive near-identical 300–800 char blocks at the tail.
+        # Disabled in the f24 config (2026-12-05).
+        if strategy is None and self._rep_p_enabled and self._period_repeat(work):
             strategy = "P"
 
         if strategy is not None:
@@ -624,6 +682,12 @@ class LMStudioClient:
         self._rep_content_seen = 0
         self._repetition_detected = False
         self._rep_trigger = None
+        self._rep_defer_pending = False
+        self._rep_defer_muted = False
+        self._rep_defer_seen = 0
+        self._rep_defer_total = 0
+        self._rep_defer_reasoning = []
+        self._rep_defer_answer = []
         self._tool_call_acc = {}
 
     def _assemble_tool_calls(self) -> List[Dict[str, Any]]:
@@ -672,6 +736,10 @@ class LMStudioClient:
             "model": model_name,
             "messages": messages,
             "stream": True,
+            # OpenAI-compatible servers only send the final `usage` chunk in
+            # streaming mode when this is set. `usage` is the only exact token
+            # source we have (including completion_tokens_details.reasoning_tokens).
+            "stream_options": {"include_usage": True},
         }
         if temperature is not None:
             payload["temperature"] = temperature
@@ -697,6 +765,7 @@ class LMStudioClient:
         repetition detection confirmed a loop and the stream was closed.
         """
         got_content = False
+        tool_text = ""
         # Native tool calls arrive as fragments keyed by index; fold them into
         # per-slot accumulators (id/type/name/arguments-string) here.
         tc_pieces = delta.get("tool_calls")
@@ -723,20 +792,61 @@ class LMStudioClient:
                 # answer-phase check.
                 fn_text = (fn.get("name") or "") + (fn.get("arguments") or "")
                 if fn_text:
+                    tool_text += fn_text
                     self._ingest_rep_text(fn_text, "tool")
         rc = delta.get("reasoning_content")
-        if rc is not None:
-            if rc != "":
-                got_content = True
+        content = delta.get("content")
+        # Deferred abort: only text arriving AFTER the detection event feeds
+        # the completion check (same as the Loop Lab replay, which reads the
+        # tail starting at event_index + 1).
+        was_pending = self._rep_defer_pending
+        if rc:
             thinking_parts.append(rc)
             self._ingest_rep_text(rc, "reasoning")
-        content = delta.get("content")
-        if content is not None:
-            if content != "":
-                got_content = True
+        elif rc is not None:
+            thinking_parts.append(rc)
+        if content:
             full_text_parts.append(content)
             self._ingest_rep_text(content, "content")
+        elif content is not None:
+            full_text_parts.append(content)
+        if rc is not None and rc != "":
+            got_content = True
+        if content is not None and content != "":
+            got_content = True
+        if was_pending and self._rep_defer_pending:
+            self._defer_step(rc or "", (content or "") + tool_text)
         return got_content, self._repetition_detected
+
+    def _defer_step(self, reasoning_piece: str, answer_piece: str) -> None:
+        """Decide a pending abort from the post-detection tail (f24 guard).
+
+        Cancels the abort when the model completes a fenced answer or says a
+        done marker and punctuates; confirms it once the lookahead is spent.
+        """
+        if reasoning_piece:
+            self._rep_defer_reasoning.append(reasoning_piece)
+        if answer_piece:
+            self._rep_defer_answer.append(answer_piece)
+            self._rep_defer_seen += len(answer_piece)
+        self._rep_defer_total += len(reasoning_piece) + len(answer_piece)
+        answer_tail = "".join(self._rep_defer_answer).strip()
+        fence = len(answer_tail) > 80 and answer_tail.endswith("```")
+        done = (len(answer_tail) > 5
+                and answer_tail.endswith((".", "```", "}", "]", '"', "?"))
+                and bool(_DEFER_DONE_MARKER.search(
+                    "".join(self._rep_defer_reasoning)[-600:])))
+        if fence or done:
+            logger.info("Deferred abort cancelled: the answer completed (%s).",
+                        "fence" if fence else "done marker")
+            self._rep_defer_pending = False
+            self._rep_defer_muted = True
+            self._repetition_detected = False
+            self._rep_trigger = None
+        elif (self._rep_defer_seen >= self._rep_defer_lookahead
+              or self._rep_defer_total >= self._rep_defer_total_cap):
+            self._rep_defer_pending = False
+            self._repetition_detected = True
 
     def _ingest_rep_text(self, text: str, phase: str) -> None:
         """Feed streamed text through repetition detection in fixed slices.
@@ -753,7 +863,7 @@ class LMStudioClient:
         suppressed during a short grace window after the answer starts (models
         legitimately re-state the question there).
         """
-        if self._rep_disabled or not text:
+        if self._rep_disabled or self._rep_defer_muted or self._rep_defer_pending or not text:
             return
         step = self._rep_check_chars
         pending = text
@@ -784,6 +894,11 @@ class LMStudioClient:
                     "Repetition detected in %s phase (strategy %s, %d consecutive) — model may be looping.",
                     trigger.get("phase", phase), trigger.get("strategy", "?"), trigger.get("consecutive", 0),
                 )
+                if self._rep_defer_enabled:
+                    # Wait for the post-detection tail before aborting: a model
+                    # that completes its answer was not looping.
+                    self._rep_defer_pending = True
+                    return
                 self._repetition_detected = True
                 return
 
@@ -809,6 +924,9 @@ class LMStudioClient:
             full_text_parts: list[str] = []
             thinking_parts: list[str] = []
             completion_tokens_est = 0
+            # Exact reasoning share from the API usage chunk, when reported
+            # (OpenAI-compatible: usage.completion_tokens_details.reasoning_tokens).
+            reasoning_tokens: Optional[int] = None
             ttft = 0.0
             start_time = time.time()
             first_chunk_received = False
@@ -915,8 +1033,21 @@ class LMStudioClient:
                             if "usage" in chunk_json:
                                 usage = chunk_json["usage"]
                                 usage_raw = dict(usage) if isinstance(usage, dict) else None
-                                prompt_tokens_est = usage.get("prompt_tokens", prompt_tokens_est)
-                                completion_tokens_est = usage.get("completion_tokens", completion_tokens_est)
+                                if isinstance(usage, dict):
+                                    prompt_tokens_est = usage.get("prompt_tokens", prompt_tokens_est)
+                                    completion_tokens_est = usage.get("completion_tokens", completion_tokens_est)
+                                    details = usage.get("completion_tokens_details")
+                                    if isinstance(details, dict) and details.get("reasoning_tokens") is not None:
+                                        try:
+                                            reasoning_tokens = int(details["reasoning_tokens"])
+                                        except (TypeError, ValueError):
+                                            reasoning_tokens = None
+                if self._rep_defer_pending:
+                    # Stream ended while the deferred decision was pending: no
+                    # completed answer appeared, so the loop confirmation stands.
+                    self._rep_defer_pending = False
+                    self._repetition_detected = True
+                    finish_reason = "repetition"
             except RuntimeError:
                 # HTTP error statuses carry their own message — not transient, no retry.
                 raise
@@ -955,6 +1086,7 @@ class LMStudioClient:
                 "thinking_content": "".join(thinking_parts),
                 "prompt_tokens": prompt_tokens_est,
                 "completion_tokens": completion_tokens_est,
+                "reasoning_tokens": reasoning_tokens,
                 "ttft": ttft,
                 "first_chunk_received": first_chunk_received,
                 "total_time": total_time,
@@ -996,6 +1128,7 @@ class LMStudioClient:
         *,
         stop_reason_raw: Optional[str] = None,
         usage_raw: Optional[Dict[str, Any]] = None,
+        reasoning_tokens: Optional[int] = None,
         response_id: Optional[str] = None,
         response_model: Optional[str] = None,
         response_created: Optional[int] = None,
@@ -1015,7 +1148,17 @@ class LMStudioClient:
         else:
             answer_content = full_text
 
-        if completion_tokens_est == 0:
+        if (
+            reasoning_tokens is not None
+            and completion_tokens_est > 0
+            and (reasoning_tokens > 0 or not thinking_content)
+        ):
+            # Exact split from the API usage chunk: reasoning_tokens is a subset
+            # of completion_tokens (OpenAI-compatible contract). Clamp because
+            # some backends report reasoning_tokens > completion_tokens.
+            thinking_tokens = max(0, min(reasoning_tokens, completion_tokens_est))
+            answer_tokens = completion_tokens_est - thinking_tokens
+        elif completion_tokens_est == 0:
             thinking_tokens = int(len(thinking_content) / _TOKEN_CHARS_ESTIMATE)
             answer_tokens = int(len(answer_content) / _TOKEN_CHARS_ESTIMATE)
             # A non-empty part is at least one token — never report 0 for real output.
@@ -1025,6 +1168,10 @@ class LMStudioClient:
                 answer_tokens = 1
             completion_tokens_est = thinking_tokens + answer_tokens
         elif thinking_content:
+            if reasoning_tokens is not None:
+                logger.debug(
+                    "usage reported reasoning_tokens=%s but reasoning text was streamed; "
+                    "falling back to length-proportional split", reasoning_tokens)
             thinking_ratio = len(thinking_content) / (len(thinking_content) + len(answer_content) + 1)
             thinking_tokens = max(1, int(completion_tokens_est * thinking_ratio))
             answer_tokens = max(1, completion_tokens_est - thinking_tokens)
@@ -1325,6 +1472,7 @@ class LMStudioClient:
             tool_calls=outcome["tool_calls"],
             stop_reason_raw=outcome.get("stop_reason_raw"),
             usage_raw=outcome.get("usage_raw"),
+            reasoning_tokens=outcome.get("reasoning_tokens"),
             response_id=outcome.get("response_id"),
             response_model=outcome.get("response_model"),
             response_created=outcome.get("response_created"),
@@ -1430,6 +1578,7 @@ class LMStudioClient:
             tool_calls=outcome["tool_calls"],
             stop_reason_raw=outcome.get("stop_reason_raw"),
             usage_raw=outcome.get("usage_raw"),
+            reasoning_tokens=outcome.get("reasoning_tokens"),
             response_id=outcome.get("response_id"),
             response_model=outcome.get("response_model"),
             response_created=outcome.get("response_created"),

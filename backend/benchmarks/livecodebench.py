@@ -4,7 +4,10 @@ import re
 from typing import Dict, Any, List
 from backend.benchmarks.base import BaseBenchmark
 from backend.benchmarks.scoring import answer_text, NO_ANSWER_ERROR
-from backend.sandbox.safe_executor import check_correctness_livecodebench
+from backend.sandbox.safe_executor import (
+    SandboxUnavailableError,
+    check_correctness_livecodebench,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -34,10 +37,11 @@ def _extract_code(text: str) -> str:
         return ""
     matches = re.findall(r"```python\s*(.*?)\s*```", text, re.DOTALL | re.IGNORECASE)
     if matches:
-        return matches[0].strip()
+        # Last block wins: models often show a draft and then the final code.
+        return matches[-1].strip()
     matches = re.findall(r"```\s*(.*?)\s*```", text, re.DOTALL)
     if matches:
-        return matches[0].strip()
+        return matches[-1].strip()
     lines = text.splitlines()
     code_lines = []
     for line in lines:
@@ -98,7 +102,7 @@ class LiveCodeBenchBenchmark(BaseBenchmark):
             error_msg = None if result["passed"] else result["result"]
             if error_msg:
                 error_msg = error_msg[:1500]
-        except RuntimeError as e:
+        except SandboxUnavailableError as e:
             return self._result(prompt, gen, extracted_code=extracted_code,
                                 error_message=f"Skipped: {e}",
                                 scoring_details={"category": cat, "platform": sample.get("platform", ""), "difficulty": cat,

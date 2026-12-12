@@ -2,7 +2,12 @@ import logging
 import string as string_module
 from typing import Dict, Any, List
 from backend.benchmarks.base import BaseBenchmark
-from backend.benchmarks.scoring import _expand_valid_letters, score_mcq, answer_text
+from backend.benchmarks.scoring import (
+    NO_ANSWER_ERROR,
+    _expand_valid_letters,
+    answer_text,
+    score_mcq,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -29,7 +34,7 @@ class GenericMCQBenchmark(BaseBenchmark):
 
         gen = await self._generate(prompt, params, model_name)
 
-        answer_content, _no_answer = answer_text(gen)
+        answer_content, no_answer = answer_text(gen)
         # Option universe = letters actually shown (options count), capped by
         # the benchmark's valid_letters. A stray letter from prose outside the
         # shown options can no longer count as (or spoil) the answer.
@@ -38,6 +43,8 @@ class GenericMCQBenchmark(BaseBenchmark):
         universe = "".join(L for L in shown if L in allowed) or self.valid_letters
         correct, err = score_mcq(answer_content, sample.get("answer", ""),
                                  universe, single_answer=True)
+        if not correct and no_answer:
+            err = NO_ANSWER_ERROR
 
         # Store category for per-category chart (sorted display via operations.py)
         cat = sample.get("category") or sample.get("topic") or sample.get("domain") or sample.get("subject") or "unknown"

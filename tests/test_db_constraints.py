@@ -123,7 +123,9 @@ def test_v3_migration_dedupes_legacy_rows(tmp_engine, caplog):
         kept = conn.execute(text(
             "SELECT id FROM results ORDER BY id")).scalars().all()
     assert kept == [1, 4, 5]  # graded-over-skip, then highest-id tiebreak
-    assert _version(tmp_engine) == "3"
+    # init_db() applies every pending gate in one pass, so a v2 database lands
+    # on the current version rather than stopping at v3.
+    assert _version(tmp_engine) == "6"
     assert _has_unique_index(tmp_engine)
     assert not _has_unique_index(tmp_engine, "ix_results_run_task")
     assert "Schema v3 dedupe: removing Result id=2" in caplog.text
@@ -134,8 +136,8 @@ def test_v3_migration_dedupes_legacy_rows(tmp_engine, caplog):
 def test_schema_meta_records_v3_and_is_idempotent(tmp_engine):
     assert _version(tmp_engine) is None  # create_all alone does not set the gate
     _run_init_db(tmp_engine)
-    assert dbmod.SCHEMA_VERSION == 3
-    assert _version(tmp_engine) == "3"
+    assert dbmod.SCHEMA_VERSION == 6
+    assert _version(tmp_engine) == "6"
     with sessionmaker(bind=tmp_engine)() as db:
         run = Run(model_name="m", benchmark_name="B", status="COMPLETED")
         db.add(run)
@@ -144,6 +146,43 @@ def test_schema_meta_records_v3_and_is_idempotent(tmp_engine):
         db.add(Result(run_id=run.id, task_id="t/0", correct=True))
         db.commit()
     _run_init_db(tmp_engine)  # re-running must not drop or rewrite data
-    assert _version(tmp_engine) == "3"
+    assert _version(tmp_engine) == "6"
     with sessionmaker(bind=tmp_engine)() as db:
         assert db.query(Result).count() == 1
+
+
+_V6_PK_INDEXES = (
+    ("ix_runs_id", "runs"),
+    ("ix_results_id", "results"),
+    ("ix_run_telemetry_id", "run_telemetry"),
+    ("ix_run_queue_id", "run_queue"),
+    ("ix_scheduled_runs_id", "scheduled_runs"),
+)
+
+
+def _index_names(tmp_engine, table):
+    with tmp_engine.connect() as conn:
+        return set(conn.execute(
+            text(f"SELECT name FROM pragma_index_list('{table}')")).scalars().all())
+
+
+def test_v6_drops_redundant_pk_indexes(tmp_engine):
+    """A v5 DB loses its ix_*_id indexes and create_all() cannot bring them back."""
+    with tmp_engine.connect() as conn:
+        for name, table in _V6_PK_INDEXES:
+            conn.execute(text(f"CREATE INDEX IF NOT EXISTS {name} ON {table}(id)"))
+        dbmod.schema_meta.create(bind=tmp_engine, checkfirst=True)
+        conn.execute(text(
+            "INSERT INTO schema_meta(key, value) VALUES('version', '5') "
+            "ON CONFLICT(key) DO UPDATE SET value='5'"))
+        conn.commit()
+
+    _run_init_db(tmp_engine)
+
+    assert _version(tmp_engine) == "6"
+    for name, table in _V6_PK_INDEXES:
+        assert name not in _index_names(tmp_engine, table)
+    # A second startup (create_all + idempotent migration) must not resurrect them.
+    _run_init_db(tmp_engine)
+    for name, table in _V6_PK_INDEXES:
+        assert name not in _index_names(tmp_engine, table)

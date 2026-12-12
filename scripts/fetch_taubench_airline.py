@@ -43,8 +43,8 @@ UPSTREAM_FILES = {
     f"{RAW}/data/tau2/user_simulator/simulation_guidelines.md": "guidelines.md",
 }
 
-MAX_TURNS = 30
-# 30 agent turns x 2 LLM calls (agent + user sim) needs a generous per-sample cap.
+MAX_TURNS = 50
+# 50 agent turns x 2 LLM calls (agent + user sim) needs a generous per-sample cap.
 MAX_WALL_CLOCK_SEC = 1200
 
 

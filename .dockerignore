@@ -47,3 +47,7 @@ Testing-*/
 !backend/sandbox/container_runner.py
 !backend/benchmarks/evalplus_official/
 !backend/benchmarks/evalplus_official/**
+
+# Aider-native checkouts: keep VCS and run output out of the build context
+.aider-bench/**/.git/
+.aider-bench/benchmarks/

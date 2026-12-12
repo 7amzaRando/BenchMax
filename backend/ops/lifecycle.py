@@ -37,12 +37,52 @@ from backend.ops.bench import (
     _make_client,
     _run_async,
     benchmark_exists,
+    expand_paired_benchmarks,
+    paired_role_map,
+    HUMANEVAL_PAIR,
 )
 from backend.ops.stats import (
     _build_batch_summary,
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _fire_progress(run_id, status, *, model_name=None, benchmark_name=None,
+                   samples_done=None, total_samples=None, batch_id=None,
+                   detail=None) -> None:
+    """Best-effort progress webhook — a delivery failure must never break a run."""
+    try:
+        from backend.ops.webhooks import fire_run_progress
+        fire_run_progress(
+            run_id, status, model_name=model_name or "",
+            benchmark_name=benchmark_name or "",
+            samples_done=samples_done or 0, total_samples=total_samples or 0,
+            batch_id=batch_id or "", detail=detail or {},
+        )
+    except Exception:
+        logger.debug("progress webhook failed for run %s (%s)", run_id, status,
+                     exc_info=True)
+
+
+def _fire_terminal_progress(run_id: int) -> None:
+    """Fire the terminal status from the actual row after a benchmark thread ends."""
+    try:
+        with get_db() as db:
+            run = db.query(Run).filter(Run.id == run_id).first()
+            if run is None:
+                return
+            status = (run.status or "").lower()
+            if status not in ("completed", "failed", "halted"):
+                return
+            _fire_progress(
+                run_id, status, model_name=run.model_name,
+                benchmark_name=run.benchmark_name,
+                samples_done=run.current_index or 0,
+                total_samples=run.total_samples, batch_id=run.batch_id,
+            )
+    except Exception:
+        logger.debug("terminal progress webhook failed for run %s", run_id, exc_info=True)
 
 
 @dataclass(frozen=True)
@@ -64,6 +104,9 @@ class _RunRequest:
     remaining_ids: Optional[list[int]] = None
     marker_batch_id: Optional[str] = None
     previous_status: str = "PENDING"
+    # Queue metadata only — deliberately not part of to_entry() (the stored
+    # entry dict must stay byte-for-byte compatible with existing consumers).
+    kind: str = "fresh"
 
     def to_entry(self, run_id: int) -> dict:
         """Shape consumed by ``_enqueue_resume``/``_drain_resume_queue``."""
@@ -85,7 +128,7 @@ class _RunRequest:
 
 def _enqueue_request(request: _RunRequest, run_id: int) -> int:
     """Enqueue one request; returns the count of runs queued ahead of it."""
-    return _enqueue_resume(request.to_entry(run_id))
+    return _enqueue_resume(request.to_entry(run_id), kind=request.kind)
 
 
 def _create_run_row(db, model_name: str, benchmark_name: str, params: dict,
@@ -104,6 +147,19 @@ def _create_run_row(db, model_name: str, benchmark_name: str, params: dict,
     return run
 
 
+def _paired_runs(db, run, params: dict) -> list[Run]:
+    """Other Run rows sharing this run's HumanEval/+ generation-pass token."""
+    token = params.get("_he_pair_token")
+    if not token or not run.batch_id:
+        return []
+    out = []
+    for other in db.query(Run).filter(Run.batch_id == run.batch_id,
+                                      Run.id != run.id).all():
+        if (other.get_parameters() or {}).get("_he_pair_token") == token:
+            out.append(other)
+    return out
+
+
 def _finalize_run_observability(run_id: int, net_before=None, fatal_exc=None) -> None:
     """Write terminal run metadata (timestamps, reason, peaks, network totals)."""
     try:
@@ -114,7 +170,14 @@ def _finalize_run_observability(run_id: int, net_before=None, fatal_exc=None) ->
                 return
             params = run.get_parameters()
             status = run.status
-            if fatal_exc is not None or status == "FAILED":
+            if params.get("_docker_unavailable") or params.get("_failure_class") == "DockerUnavailable":
+                # A sandbox outage is an environment problem, not a model
+                # failure: keep the distinct reason so the UI/history can say
+                # so instead of the generic "sample_failures".
+                reason = "docker_unavailable"
+                run.error_class = "DockerUnavailable"
+                run.failed_at_index = params.get("_failed_at_index")
+            elif fatal_exc is not None or status == "FAILED":
                 reason = "fatal_error" if fatal_exc is not None else "sample_failures"
                 run.error_class = (type(fatal_exc).__name__ if fatal_exc is not None
                                    else params.get("_failure_class"))
@@ -150,6 +213,7 @@ def _start_benchmark_thread(
         nonlocal quick_test
         net_before = None
         fatal_holder = [None]
+        batch_id_val = None
         try:
             with get_db() as db:
                 try:
@@ -159,6 +223,7 @@ def _start_benchmark_thread(
                         return
                     params = run.get_parameters()
                     model_name = run.model_name
+                    batch_id_val = run.batch_id
                     # A resumed model-queue run must be scored on its own model;
                     # the queue that originally loaded it no longer exists.
                     model_queue_run = bool(params.get("model_queue"))
@@ -262,23 +327,40 @@ def _start_benchmark_thread(
                         raise  # outer finally still finalizes, then propagates
         finally:
             _finalize_run_observability(run_id, net_before, fatal_holder[0])
-            with _active_threads_lock:
-                _active_threads.pop(run_id, None)
-            with _halt_events_lock:
-                _halt_events.pop(run_id, None)
-            # Chain + drain must both run no matter what — a failure here can
-            # never leave a queued resume stalled.
-            try:
-                if _remaining_ids:
-                    _chain_batch(_remaining_ids, api_url, api_key, temp, max_tokens, sys_prompt, quick_test, context_length)
-            except Exception:
-                logger.error(f"Batch chaining after run {run_id} failed", exc_info=True)
-            try:
-                # A benchmark thread just finished — try to start the next queued
-                # resume (if any) so resumed runs run one after another.
-                _drain_resume_queue()
-            except Exception:
-                logger.error(f"Resume-queue drain after run {run_id} failed", exc_info=True)
+            _fire_terminal_progress(run_id)
+            # Pop + chain + drain are atomic with respect to the model queue's
+            # idle check (_queue_wait_for_idle takes this same lock). Without
+            # it, the queue could look in the window between this thread's
+            # self-pop and the chained thread's registration, decide the
+            # server is idle, and load the next model under a running
+            # benchmark. The lock is reentrant: _chain_batch and
+            # _drain_resume_queue re-enter it on this thread.
+            with _resume_drain_lock:
+                with _active_threads_lock:
+                    _active_threads.pop(run_id, None)
+                with _halt_events_lock:
+                    _halt_events.pop(run_id, None)
+                # Chain + drain must both run no matter what — a failure here can
+                # never leave a queued resume stalled.
+                try:
+                    if _remaining_ids:
+                        _chain_batch(_remaining_ids, api_url, api_key, temp, max_tokens, sys_prompt, quick_test, context_length)
+                    else:
+                        # Last run of a batch (or a single run): clear the marker
+                        # here, because _chain_batch(empty) is never called for the
+                        # final sibling and poll() would keep showing a finished
+                        # batch card until the next batch or a restart.
+                        with _batch_lock:
+                            if batch_id_val and _state.batch_is_active(batch_id_val):
+                                clear_active_batch()
+                except Exception:
+                    logger.error(f"Batch chaining after run {run_id} failed", exc_info=True)
+                try:
+                    # A benchmark thread just finished — try to start the next queued
+                    # resume (if any) so resumed runs run one after another.
+                    _drain_resume_queue()
+                except Exception:
+                    logger.error(f"Resume-queue drain after run {run_id} failed", exc_info=True)
 
     with _active_threads_lock:
         existing = _active_threads.get(run_id)
@@ -321,6 +403,11 @@ def _start_benchmark_thread(
                 _active_threads.pop(run_id, None)
             _run_slots.release()
             raise
+    _fire_progress(
+        run_id, "running", benchmark_name=benchmark_name,
+        samples_done=0, total_samples=None, batch_id=None,
+        detail={"source": "thread_start"},
+    )
     return thread
 
 
@@ -366,6 +453,61 @@ def _chain_batch(remaining_ids, api_url, api_key, temp, max_tokens, sys_prompt, 
                 with _batch_lock:
                     clear_active_batch()
             return
+        # A HumanEval/+ companion only has generations to replay when its
+        # primary actually completed. If the primary was halted or failed,
+        # skip the companion instead of silently re-prompting the model.
+        pair_primary_id = (run.get_parameters() or {}).get("_he_pair_primary_id")
+        if pair_primary_id:
+            primary = db.query(Run).filter(Run.id == pair_primary_id).first()
+            if primary is None or primary.status != "COMPLETED":
+                status = (primary.status if primary and primary.status in
+                          ("HALTED", "FAILED", "PAUSED") else "HALTED")
+                logger.info(
+                    "Paired companion run %s skipped — primary run %s ended as %s.",
+                    next_run_id, pair_primary_id,
+                    primary.status if primary else "missing",
+                )
+                run.status = status
+                run.termination_reason = "paired_primary_not_completed"
+                db.commit()
+                if rest:
+                    _chain_batch(rest, api_url, api_key, temp, max_tokens,
+                                 sys_prompt, quick_test, context_length)
+                else:
+                    with _batch_lock:
+                        clear_active_batch()
+                return
+
+        # Docker-aware chaining: when the sandbox is down, a Docker-only
+        # benchmark would just abort again at preflight. Mark it FAILED with
+        # the same reason and move on; non-Docker benchmarks still run, and
+        # partial-Docker ones start normally (they grade their non-Docker
+        # slice). The probe is short-TTL cached, so a whole batch costs at
+        # most one docker info.
+        from backend.config import benchmark_requires_docker
+        if benchmark_requires_docker(run.benchmark_name):
+            from backend.sandbox.docker_executor import is_sandbox_usable_cached
+            if not is_sandbox_usable_cached():
+                logger.warning(
+                    "Batch chaining: Docker unavailable — skipping %s (run %s).",
+                    run.benchmark_name, next_run_id)
+                run.status = "FAILED"
+                run.termination_reason = "docker_unavailable"
+                run.error_class = "DockerUnavailable"
+                run.ended_at = datetime.now(timezone.utc)
+                skipped_params = run.get_parameters()
+                skipped_params["_docker_unavailable"] = True
+                skipped_params["_failure_class"] = "DockerUnavailable"
+                run.set_parameters(skipped_params)
+                db.commit()
+                if rest:
+                    _chain_batch(rest, api_url, api_key, temp, max_tokens,
+                                 sys_prompt, quick_test, context_length)
+                else:
+                    with _batch_lock:
+                        clear_active_batch()
+                return
+
         # Prefer each chained run's own stored settings so resumed batches
         # continue with the connection config the run was originally created with.
         stored = run.get_parameters()
@@ -382,16 +524,31 @@ def _chain_batch(remaining_ids, api_url, api_key, temp, max_tokens, sys_prompt, 
         )
 
 
-def _enqueue_resume(entry: dict) -> int:
-    """Append a resume request to the FIFO queue. Returns the number of
-    runs queued ahead of it (0 = it will start as soon as possible).
-    De-dupes by run_id — re-resuming an already-queued run is a no-op."""
+def _enqueue_resume(entry: dict, kind: str = "") -> int:
+    """Persist a queue entry, then mirror it into the in-process FIFO.
+
+    Returns the number of runs queued ahead of it (0 = it will start as soon
+    as possible), or ``-1`` when that run_id is already queued. The DB's
+    UNIQUE(run_id) is the final arbiter: only a successful DB insert is
+    mirrored, so a stale in-memory copy can never resurrect a duplicate.
+    """
+    from backend.ops import queue_store
+
+    run_id = entry["run_id"]
     with _resume_queue_lock:
-        if any(e["run_id"] == entry["run_id"] for e in _resume_queue):
-            return -1  # already queued
-        ahead = len(_resume_queue)
+        ahead = queue_store.enqueue(entry, kind=kind)
+        if ahead == -1:
+            return -1
+        # Drop any stale mirror copy (e.g. left by a previous process) so the
+        # in-memory order matches the newly persisted tail exactly.
+        _resume_queue[:] = [e for e in _resume_queue if e["run_id"] != run_id]
         _resume_queue.append(entry)
-        return ahead
+    _fire_progress(
+        run_id, "queued", benchmark_name=entry.get("benchmark_name"),
+        samples_done=0, total_samples=None,
+        batch_id=entry.get("marker_batch_id"), detail={"position": ahead},
+    )
+    return ahead
 
 
 def _any_benchmark_thread_active() -> bool:
@@ -408,6 +565,16 @@ def _any_benchmark_thread_active() -> bool:
     return _state.model_queue_is_live()
 
 
+def _is_local_api_url(url: str) -> bool:
+    """True for loopback provider URLs (no API key needed)."""
+    try:
+        from urllib.parse import urlparse
+        host = (urlparse(url).hostname or "").lower()
+    except Exception:
+        return False
+    return host in ("localhost", "127.0.0.1", "::1", "0.0.0.0")
+
+
 def _drain_resume_queue() -> list[int]:
     """Start queued resumed runs, one at a time, while nothing is running.
 
@@ -416,6 +583,8 @@ def _drain_resume_queue() -> list[int]:
     resume on an idle server starts immediately). Returns the run_ids it
     actually started (0 or 1 — starting one makes something active).
     """
+    from backend.ops import queue_store
+
     started: list[int] = []
     with _resume_drain_lock:
         while True:
@@ -423,11 +592,15 @@ def _drain_resume_queue() -> list[int]:
                 break
             # Pop the first queued entry whose run is still PENDING (the only
             # status a queued resume is allowed to be in). Anything else
-            # (halted/deleted/already-started run) is dropped from the queue.
+            # (halted/deleted/already-started run) is dropped from BOTH views
+            # at the moment of the pop — the DB is the source of truth.
             entry = None
+            kind = ""
             with _resume_queue_lock:
                 while _resume_queue:
                     candidate = _resume_queue.pop(0)
+                    kind = queue_store.get_kind(candidate["run_id"])
+                    queue_store.remove(candidate["run_id"])
                     with get_db() as db:
                         run = db.query(Run).filter(Run.id == candidate["run_id"]).first()
                         if run and run.status == "PENDING":
@@ -440,14 +613,39 @@ def _drain_resume_queue() -> list[int]:
             if entry is None:
                 break
             run_id = entry["run_id"]
+            # A restored entry lost its api_key (never persisted). Auto-starting
+            # a non-local provider without one would 401 every sample and fail
+            # the run unattended; park it so the user can supply the key. An
+            # empty URL means the local default, so it is left alone.
+            url = entry.get("api_url") or ""
+            if (entry.get("_restored") and url and not entry.get("api_key")
+                    and not _is_local_api_url(url)):
+                with get_db() as db:
+                    run = db.query(Run).filter(Run.id == run_id).first()
+                    if run and run.status == "PENDING":
+                        run.status = "PAUSED"
+                        db.commit()
+                logger.warning(
+                    "Queued run %s restored without an API key for %s — leaving it PAUSED.",
+                    run_id, entry.get("api_url"))
+                continue
             with get_db() as db:
                 run = db.query(Run).filter(Run.id == run_id).first()
                 if run is None:
                     continue
                 benchmark_name = run.benchmark_name
                 marker_batch_id = entry.get("marker_batch_id")
-                run.status = "RUNNING"
+                # Compare-and-set: a halt/pause that lands between the PENDING
+                # check above and this write must win, never be overwritten by
+                # RUNNING (the old unconditional assignment lost the halt).
+                updated = db.query(Run).filter(
+                    Run.id == run_id, Run.status == "PENDING",
+                ).update({"status": "RUNNING"}, synchronize_session=False)
                 db.commit()
+                if updated == 0:
+                    logger.info(
+                        "Queued run %s left PENDING before start — dropping it.", run_id)
+                    continue
             if marker_batch_id is not None:
                 with _batch_lock:
                     set_active_batch(marker_batch_id, time.time())
@@ -464,8 +662,8 @@ def _drain_resume_queue() -> list[int]:
                 logger.error(f"resume queue: thread start raised for run {run_id}: {e}", exc_info=True)
             if result is None:
                 # Couldn't start (slot contention or duplicate thread) — put it
-                # back at the front so a later drain can retry, and leave the
-                # run PENDING (the queue is the source of truth for intent).
+                # back at the front of BOTH views so a later drain can retry,
+                # and leave the run PENDING (the queue holds the intent).
                 with get_db() as db:
                     run = db.query(Run).filter(Run.id == run_id).first()
                     if run and run.status == "RUNNING":
@@ -479,6 +677,7 @@ def _drain_resume_queue() -> list[int]:
                             clear_active_batch()
                 with _resume_queue_lock:
                     _resume_queue.insert(0, entry)
+                queue_store.insert_front(entry, kind=kind)
                 logger.warning(f"Queued resume for run {run_id} could not start — kept in queue.")
                 break
             started.append(run_id)
@@ -491,9 +690,11 @@ def list_queued_resumes() -> list[dict]:
 
     Read-only: no DB writes, no side effects. Entries whose run row was
     deleted are filtered out (they will be dropped on the next drain).
+    The persisted queue is authoritative; the in-memory mirror is not read.
     """
-    with _resume_queue_lock:
-        entries = [dict(e) for e in _resume_queue]
+    from backend.ops import queue_store
+
+    entries = queue_store.peek_all()
     if not entries:
         return []
     with get_db() as db:
@@ -518,6 +719,40 @@ def list_queued_resumes() -> list[dict]:
     return out
 
 
+def drop_queued_entry(run_id: int, *, pause_siblings: bool = True) -> None:
+    """Remove a run's queued intent (mirror + DB) without restoring its status.
+
+    Used when a control action (halt) or a delete takes a run out of PENDING:
+    the queue entry must go too. The entry may own the rest of a batch
+    (``remaining_ids``); those never-started siblings are parked as PAUSED,
+    otherwise they stay PENDING forever with no thread to chain them.
+
+    Never holds a DB session across the drain lock (lock order:
+    drain lock -> queue locks -> DB).
+    """
+    from backend.ops import queue_store
+
+    with _resume_drain_lock:
+        with _resume_queue_lock:
+            entry = next((e for e in _resume_queue if e["run_id"] == run_id), None)
+            if entry is not None:
+                _resume_queue.remove(entry)
+            db_entry = queue_store.remove(run_id)
+            if entry is None:
+                entry = db_entry
+        if not pause_siblings or entry is None:
+            return
+        remaining = entry.get("remaining_ids") or []
+        if not remaining:
+            return
+        with get_db() as db:
+            for sid in remaining:
+                sib = db.query(Run).filter(Run.id == sid).first()
+                if sib and sib.status == "PENDING":
+                    sib.status = "PAUSED"
+            db.commit()
+
+
 def cancel_queued_resume(run_id: int) -> str:
     """Cancel a queued run (fresh resume or fresh run) so it never auto-starts.
 
@@ -530,16 +765,20 @@ def cancel_queued_resume(run_id: int) -> str:
     when the run does not exist, :class:`RunStateError` (409) when it is not
     in the queue.
     """
+    from backend.ops import queue_store
     from backend.ops.errors import RunNotFoundError, RunStateError
 
     # Take the drain lock so a cancel can't race a start: whatever the drain
     # decides below, this call either removes the entry or the run starts —
-    # never both.
+    # never both. Both the persisted row and the mirror must be removed.
     with _resume_drain_lock:
         with _resume_queue_lock:
             entry = next((e for e in _resume_queue if e["run_id"] == run_id), None)
             if entry is not None:
                 _resume_queue.remove(entry)
+            db_entry = queue_store.remove(run_id)
+            if entry is None:
+                entry = db_entry  # mirror may be cold (fresh process)
         with get_db() as db:
             run = db.query(Run).filter(Run.id == run_id).first()
             if run is None:
@@ -592,6 +831,7 @@ def move_queued_resume(run_id: int, direction: str) -> str:
     Raises :class:`RunStateError` (409) when the run is not queued or the
     move would leave the queue — mirrors cancel's error contract.
     """
+    from backend.ops import queue_store
     from backend.ops.errors import RunStateError
 
     direction = (direction or "").lower()
@@ -606,6 +846,7 @@ def move_queued_resume(run_id: int, direction: str) -> str:
             if j < 0 or j >= len(_resume_queue):
                 edge = "front" if direction == "up" else "end"
                 raise RunStateError(f"Run {run_id} is already at the {edge} of the queue.")
+            queue_store.move(run_id, direction)  # DB is authoritative
             _resume_queue[idx], _resume_queue[j] = _resume_queue[j], _resume_queue[idx]
     return f"Run {run_id} moved {'up' if direction == 'up' else 'down'} in the queue."
 
@@ -648,35 +889,64 @@ def trigger_run(
     """
     if not benchmark_exists(benchmark_name):
         return None, f"Unknown benchmark: {benchmark_name}"
+
+    # HumanEval and HumanEval+ share their questions: start both as one linked
+    # chain so the second scores the same generations instead of re-prompting
+    # the model. The user's choice is always the primary (first) run.
+    expanded = expand_paired_benchmarks([benchmark_name])
+    pair_token = str(uuid.uuid4()) if len(expanded) == 2 else None
+    roles = paired_role_map(expanded) if pair_token else {}
     with get_db() as db:
         try:
-            params_dict = _build_run_params(api_url, max_tokens, sys_prompt, temp, quick_test, disable_rep_detection, context_length, stream_timeout, stream_retries)
-            run = _create_run_row(db, selected_model, benchmark_name, params_dict)
-            run_id = run.id
+            run_ids: list[int] = []
+            primary_id: int | None = None
+            for bn in expanded:
+                params_dict = _build_run_params(api_url, max_tokens, sys_prompt, temp, quick_test, disable_rep_detection, context_length, stream_timeout, stream_retries)
+                if pair_token:
+                    params_dict["_he_pair_token"] = pair_token
+                    params_dict["_he_pair_role"] = roles[bn]
+                    if roles[bn] == "secondary":
+                        params_dict["_he_pair_primary_id"] = primary_id
+                run = _create_run_row(db, selected_model, bn, params_dict,
+                                      batch_id=pair_token)
+                if primary_id is None:
+                    primary_id = run.id
+                run_ids.append(run.id)
+            run_id = primary_id
 
             logger.info(
                 "Triggering run %d: model=%s benchmark=%s temp=%s max_tokens=%d quick_test=%s batch=%s",
-                run_id, selected_model, benchmark_name,
+                run_id, selected_model, "+".join(expanded),
                 f"{temp:.2f}" if temp is not None else "default",
                 max_tokens, quick_test,
-                "yes" if _state.get_active_batch()[0] else "no",
+                "yes" if pair_token or _state.get_active_batch()[0] else "no",
             )
 
             # Like resumes, a fresh run never starts while anything is running:
             # it is queued FIFO and auto-starts when the active run finishes.
+            # A paired companion is chained directly behind its primary.
             request = _RunRequest(
                 api_url=api_url, api_key=api_key, temperature=temp,
                 max_tokens=max_tokens, sys_prompt=sys_prompt,
                 quick_test=quick_test, context_length=context_length,
-                benchmark_name=benchmark_name,
+                benchmark_name=expanded[0],
+                remaining_ids=run_ids[1:] if len(run_ids) > 1 else None,
+                marker_batch_id=pair_token,
+                kind="batch" if pair_token else "fresh",
             )
             ahead = _enqueue_request(request, run_id)
             started = _drain_resume_queue()
+            pair_note = ""
+            if pair_token:
+                pair_note = (f" Companion run {run_ids[1]} ({expanded[1]}) scores the "
+                             "same generations with its own tests — no second model pass.")
             if run_id in started:
-                return run_id, f"Run {run_id} started."
+                return run_id, f"Run {run_id} started.{pair_note}"
             if ahead and ahead > 0:
-                return run_id, f"Run {run_id} queued — {ahead} run(s) ahead of it; runs will start one after another."
-            return run_id, f"Run {run_id} queued — it will start automatically when the active run finishes."
+                return run_id, (f"Run {run_id} queued — {ahead} run(s) ahead of it; "
+                                f"runs will start one after another.{pair_note}")
+            return run_id, (f"Run {run_id} queued — it will start automatically when "
+                            f"the active run finishes.{pair_note}")
         except Exception as e:
             db.rollback()
             logger.error(f"trigger_run failed: {e}", exc_info=True)
@@ -721,17 +991,28 @@ def start_batch(
     """
     if not selected_benchmarks:
         return None, "", "No benchmarks selected.", pd.DataFrame(), ""
+    # Selecting HumanEval and HumanEval+ together means one generation pass,
+    # not two — deduplicate into a single linked pair (same as a single start).
+    selected_benchmarks = expand_paired_benchmarks(selected_benchmarks)
     unknown = [bn for bn in selected_benchmarks if not benchmark_exists(bn)]
     if unknown:
         return None, "", f"Unknown benchmark(s): {', '.join(unknown)}", pd.DataFrame(), ""
 
     batch_id = str(uuid.uuid4())
+    roles = paired_role_map(selected_benchmarks)
+    primary_ids: dict[str, int] = {}
     run_ids = []
     with get_db() as db:
         try:
             for bn in selected_benchmarks:
                 params_dict = _build_run_params(api_url, max_tokens, sys_prompt, temp, quick_test, disable_rep_detection, context_length, stream_timeout, stream_retries)
+                if roles and bn in roles:
+                    params_dict["_he_pair_token"] = batch_id
+                    params_dict["_he_pair_role"] = roles[bn]
+                    if roles[bn] == "secondary":
+                        params_dict["_he_pair_primary_id"] = primary_ids.get(HUMANEVAL_PAIR[bn])
                 run = _create_run_row(db, selected_model, bn, params_dict, batch_id)
+                primary_ids.setdefault(bn, run.id)
                 run_ids.append(run.id)
 
             summary_df = _build_batch_summary(batch_id)
@@ -749,11 +1030,15 @@ def start_batch(
                 benchmark_name=selected_benchmarks[0],
                 remaining_ids=run_ids[1:] if len(run_ids) > 1 else None,
                 marker_batch_id=batch_id,
+                kind="batch",
             )
             ahead = _enqueue_request(request, run_ids[0])
             started = _drain_resume_queue()
+            pair_note = (" HumanEval/+ share one generation pass." if roles else "")
             if run_ids[0] in started:
-                return first_id, batch_id, f"Batch {batch_id[:8]} started — {len(run_ids)} benchmarks.", summary_df, batch_id[:8]
+                return (first_id, batch_id,
+                        f"Batch {batch_id[:8]} started — {len(run_ids)} benchmarks.{pair_note}",
+                        summary_df, batch_id[:8])
             if ahead and ahead > 0:
                 msg = f"Batch {batch_id[:8]} queued — {ahead} run(s) ahead of it; it will start automatically when they finish."
             else:
@@ -799,6 +1084,11 @@ def pause_run(run_id: int) -> str:
             run.status = "PAUSED"
             run.termination_reason = "paused"
             db.commit()
+            _fire_progress(
+                run_id, "paused", model_name=run.model_name,
+                benchmark_name=run.benchmark_name, samples_done=run.current_index,
+                total_samples=run.total_samples, batch_id=run.batch_id,
+            )
             msg = f"Run {run_id} paused."
             if in_queue:
                 msg += " Model queue paused — it will wait here until resumed."
@@ -871,6 +1161,11 @@ def resume_run(
                 with _state._model_queue_lock:
                     _state._model_queue_state["status"] = "running"
                     _state._model_queue_state["message"] = ""
+                _fire_progress(
+                    run_id, "resumed", model_name=run.model_name,
+                    benchmark_name=run.benchmark_name, samples_done=run.current_index,
+                    total_samples=run.total_samples, batch_id=run.batch_id,
+                )
                 return f"Run {run_id} resumed in model queue."
 
             stored = run.get_parameters()
@@ -936,6 +1231,11 @@ def resume_run(
             run.failed_at_index = None
             db.commit()
             benchmark_name = run.benchmark_name
+            resume_meta = dict(
+                model_name=run.model_name, benchmark_name=benchmark_name,
+                samples_done=run.current_index, total_samples=run.total_samples,
+                batch_id=run.batch_id,
+            )
             with _halt_events_lock:
                 halt_ev = _halt_events.get(run_id)
                 if halt_ev is None:
@@ -953,6 +1253,7 @@ def resume_run(
                 remaining_ids=remaining_ids,
                 marker_batch_id=marker_batch_id,
                 previous_status=previous_status,
+                kind="resume",
             )
             ahead = _enqueue_request(request, run_id)
             if ahead == -1:
@@ -965,6 +1266,7 @@ def resume_run(
                 return f"Run {run_id} is already queued to resume — it will start when the active run finishes."
             started = _drain_resume_queue()
             if run_id in started:
+                _fire_progress(run_id, "resumed", **resume_meta)
                 msg = f"Run {run_id} resumed."
                 if remaining_ids:
                     msg += f" Continuing batch {run.batch_id[:8]} — {len(remaining_ids)} remaining benchmark(s)."
@@ -987,6 +1289,14 @@ def halt_run(run_id: int) -> str:
     benchmark thread exits its loop) and updates the DB status to HALTED.
     Unlike pause (which freezes in place), halt ends the thread — but the
     run can still be resumed later from its saved index via resume_run()."""
+    # A queued run may own the rest of its batch (remaining_ids): drop that
+    # intent and park the siblings before halting, otherwise they stay
+    # PENDING forever with no thread to chain them. No DB session is held here
+    # (drain lock order).
+    with _resume_queue_lock:
+        is_queued = any(e["run_id"] == run_id for e in _resume_queue)
+    if is_queued:
+        drop_queued_entry(run_id)
     with get_db() as db:
         try:
             run = db.query(Run).filter(Run.id == run_id).first()
@@ -1002,7 +1312,11 @@ def halt_run(run_id: int) -> str:
             # sees "halt did nothing". The queue owns model load/unload.
             if run.batch_id and run.batch_id == active_model_queue_id():
                 from backend.ops.modelqueue import halt_model_queue
+                meta = dict(model_name=run.model_name, benchmark_name=run.benchmark_name,
+                            samples_done=run.current_index, total_samples=run.total_samples,
+                            batch_id=run.batch_id)
                 result = halt_model_queue()
+                _fire_progress(run_id, "halted", **meta)
                 return f"Run {run_id} halted. {result}"
             with _halt_events_lock:
                 halt_ev = _halt_events.get(run_id)
@@ -1010,7 +1324,28 @@ def halt_run(run_id: int) -> str:
                     halt_ev.set()
             run.status = "HALTED"
             run.termination_reason = "halted"
+            # A paired HumanEval/+ run must not leave its companion generating
+            # (or waiting to replay) after the operator halted the pair.
+            for other in _paired_runs(db, run, run.get_parameters() or {}):
+                if other.status in ("PENDING", "RUNNING", "PAUSED"):
+                    other.status = "HALTED"
+                    other.termination_reason = "paired_run_halted"
+                    with _halt_events_lock:
+                        peer_ev = _halt_events.get(other.id)
+                        if peer_ev:
+                            peer_ev.set()
+                    try:
+                        from backend.telemetry.run_sampler import stop_run_sampler
+                        stop_run_sampler(other.id)
+                    except Exception:
+                        logger.debug("stop_run_sampler failed for paired run %s",
+                                     other.id, exc_info=True)
             db.commit()
+            _fire_progress(
+                run_id, "halted", model_name=run.model_name,
+                benchmark_name=run.benchmark_name, samples_done=run.current_index,
+                total_samples=run.total_samples, batch_id=run.batch_id,
+            )
             # Stop the run's telemetry sampler immediately so a halted run
             # records no further rows (the run thread also stops it in its
             # own finally block when it observes the halt).
@@ -1050,7 +1385,8 @@ _RETRY_CHAIN_MAX = 10  # matches stats.py's chain walk depth
 
 def retry_failed_samples(run_id: int, api_url: str = "", api_key: str = "",
                          only_skipped: bool = False,
-                         failure_types: list[str] | None = None) -> dict:
+                         failure_types: list[str] | None = None,
+                         max_completion_tokens: int | None = None) -> dict:
     """Re-score the failed samples of ``run_id`` inside the same run.
 
     The run is reset to PENDING and its failed Result rows are purged when
@@ -1070,6 +1406,9 @@ def retry_failed_samples(run_id: int, api_url: str = "", api_key: str = "",
             failed sample (the original behaviour).
         only_skipped: Legacy flag — equivalent to ``failure_types=["skipped"]``.
             When both are given, the selections are merged.
+        max_completion_tokens: Optional one-shot generation budget for this
+            pass (e.g. retry truncated no-answer samples with more room). The
+            pre-retry value is restored at finalization.
 
     A selection that matches no failed row raises :class:`RunStateError` (409)
     naming the requested types; an unknown type name raises the same error
@@ -1132,6 +1471,19 @@ def retry_failed_samples(run_id: int, api_url: str = "", api_key: str = "",
         params = run.get_parameters()
         params.pop("api_key", None)  # provider keys are never persisted
         params["api_url"] = resolve_api_url(api_url or params.get("api_url", ""))
+
+        # One-shot generation budget for this pass. Keep the pre-retry value so
+        # a later plain resume goes back to the run's original configuration.
+        if max_completion_tokens is not None:
+            try:
+                budget = int(max_completion_tokens)
+            except (TypeError, ValueError):
+                raise RunStateError("max_completion_tokens must be a positive integer")
+            if budget < 1:
+                raise RunStateError("max_completion_tokens must be a positive integer")
+            if "retry_original_max_completion_tokens" not in params:
+                params["retry_original_max_completion_tokens"] = params.get("max_completion_tokens")
+            params["max_completion_tokens"] = budget
 
         # Snapshot for a clean cancel-restore (the queue entry carries it).
         original_params_json = run.parameters
@@ -1197,7 +1549,7 @@ def retry_failed_samples(run_id: int, api_url: str = "", api_key: str = "",
         "previous_current_index": original_current_index,
         "previous_total_samples": original_total,
     }
-    if _enqueue_resume(entry) == -1:
+    if _enqueue_resume(entry, kind="retry") == -1:
         # Should never happen (the status guard flips to PENDING first), but
         # never leave the run mutated behind an already-full queue.
         with get_db() as db:

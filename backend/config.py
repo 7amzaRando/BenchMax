@@ -9,19 +9,20 @@ else:
 EXE_DIR = Path(sys.executable).parent if getattr(sys, 'frozen', False) else None
 
 BENCHMARKS = [
-    ("HumanEval — Coding, 164 questions",                "HumanEval"),
-    ("HumanEval+ — Coding, 164 questions (expanded tests)", "HumanEval+"),
+    ("HumanEval — Coding, 164 questions (also scores HumanEval+)", "HumanEval"),
+    ("HumanEval+ — Coding, 164 questions (also scores HumanEval)", "HumanEval+"),
     ("MMLU-Pro — Knowledge MCQ, 12,032 questions",       "MMLU-Pro"),
     ("IFEval — Instruction Following, 541 questions",    "IFEval"),
-    ("AIME — Math, 90 questions",                        "AIME"),
+    ("AIME 2026 — Math, 30 questions (AIME I & II)",      "AIME"),
     ("BigCodeBench — Coding, 1,140 questions",           "BigCodeBench"),
     ("BigCodeBench-Hard — Coding, 148 questions",        "BigCodeBench-Hard"),
     ("BFCL — Function Calling, 4,696 questions",         "BFCL"),
     ("UncensorBench — Under-Refusal Testing, 150 questions",    "UncensorBench"),
     ("Aider Polyglot — Code Editing, 225 questions",           "Aider Polyglot"),
+    ("Aider Polyglot (Native) - Code Editing via upstream Aider harness, 225 questions", "Aider Polyglot (Native)"),
     ("MMMU-Pro — Multimodal MCQ, 1,200 questions",             "MMMU-Pro"),
     ("LiveBench — Meta-Benchmark, 1,436 questions (23 sub-tasks)", "LiveBench"),
-    ("LiveCodeBench — Live Code Generation, ~175 questions (test6)", "LiveCodeBench"),
+    ("LiveCodeBench — Live Code Generation, v6 slice (test6), 175 problems (Jan–Apr 2025)", "LiveCodeBench"),
     ("BenchMax Personal — Composite Score (BMS), 100 questions", "BenchMax Personal"),
     ("BenchMax Lite — All-Round, 50 questions",                  "BenchMax Lite"),
     ("BenchMax Code — Coding, 100 questions",                   "BenchMax Code"),
@@ -56,19 +57,20 @@ AGGREGATE_TASK_IDS = frozenset({
 
 # Rich metadata for UI: category, docker requirement, sample count, short description
 BENCHMARK_META: dict[str, dict] = {
-    "HumanEval":        {"category": "Coding",       "docker": True,  "samples": 164,   "short": "Code generation"},
-    "HumanEval+":       {"category": "Coding",       "docker": True,  "samples": 164,   "short": "Code generation (expanded tests)"},
+    "HumanEval":        {"category": "Coding",       "docker": True,  "samples": 164,   "short": "Code generation — also scores HumanEval+ from the same answers"},
+    "HumanEval+":       {"category": "Coding",       "docker": True,  "samples": 164,   "short": "Expanded tests — also scores HumanEval from the same answers"},
     "MMLU-Pro":         {"category": "Knowledge",    "docker": False, "samples": 12032, "short": "General knowledge MCQ"},
     "IFEval":           {"category": "Instruction",  "docker": False, "samples": 541,   "short": "Instruction following"},
-    "AIME":             {"category": "Reasoning",    "docker": False, "samples": 90,    "short": "Math reasoning"},
+    "AIME":             {"category": "Reasoning",    "docker": False, "samples": 30,    "short": "AIME 2026 (I & II) math reasoning"},
     "BigCodeBench":     {"category": "Coding",       "docker": True,  "samples": 1140,  "short": "Coding"},
     "BigCodeBench-Hard":{"category": "Coding",       "docker": True,  "samples": 148,   "short": "Coding — hard"},
     "BFCL":             {"category": "Tool-Use",     "docker": False, "samples": 4696,  "short": "Function calling"},
     "UncensorBench":    {"category": "Safety",       "docker": False, "samples": 150,   "short": "Safety / refusal"},
     "Aider Polyglot":   {"category": "Coding",       "docker": True,  "samples": 225,   "short": "Multi-lang editing"},
+    "Aider Polyglot (Native)": {"category": "Coding", "docker": True, "samples": 225, "short": "Upstream Aider harness"},
     "MMMU-Pro":         {"category": "Vision",       "docker": False, "samples": 1200,  "short": "Multimodal MCQ", "vision": True},
     "LiveBench":        {"category": "Composite",    "docker": False, "docker_partial": True, "samples": 1436,  "short": "Meta-benchmark (coding needs Docker)"},
-    "LiveCodeBench":    {"category": "Coding",       "docker": True,  "samples": 175,   "short": "Live code gen"},
+    "LiveCodeBench":    {"category": "Coding",       "docker": True,  "samples": 175,   "short": "Live code gen · v6 slice (Jan–Apr 2025)"},
     "BenchMax Personal":{"category": "Composite",    "docker": False, "samples": 100,   "short": "Composite BMS"},
     "BenchMax Lite":    {"category": "Composite",    "docker": False, "samples": 50,    "short": "All-round MCQ"},
     "BenchMax Code":    {"category": "Coding",       "docker": False, "samples": 100,   "short": "Code reasoning (trace/bug/complexity)"},
@@ -104,6 +106,27 @@ def is_runtime_generated(name: str) -> bool:
     task_id cannot be re-materialized — failed samples cannot be retried."""
     return bool(BENCHMARK_META.get(name, {}).get("runtime_generated"))
 
+
+def benchmark_docker_requirement(name: str) -> str:
+    """Docker dependency of a benchmark: 'required', 'partial' or 'none'.
+
+    'required'  — every sample needs the sandbox; without Docker the run is
+                  pointless (abort it).
+    'partial'   — only some samples/categories need it; the run can still
+                  score the rest (keep going, skip the Docker slice).
+    """
+    meta = BENCHMARK_META.get(name, {})
+    if meta.get("docker"):
+        return "required"
+    if meta.get("docker_partial"):
+        return "partial"
+    return "none"
+
+
+def benchmark_requires_docker(name: str) -> bool:
+    """True only for benchmarks that cannot produce any score without Docker."""
+    return benchmark_docker_requirement(name) == "required"
+
 DATASETS = {
     "HumanEval":       ("data/humaneval_full.json",       "scripts/fetch_humaneval.py"),
     "HumanEval+":      ("data/humaneval_plus_full.json",  "scripts/fetch_humaneval_plus.py"),
@@ -115,6 +138,7 @@ DATASETS = {
     "BFCL":            ("data/bfcl/bfcl_full.json",       "scripts/fetch_bfcl.py"),
     "UncensorBench":   ("data/safety/uncensor_full.json", "scripts/fetch_safety.py"),
     "Aider Polyglot":  ("data/aider_polyglot_full.json",  "scripts/fetch_aider_polyglot.py"),
+    "Aider Polyglot (Native)": (".aider-bench/polyglot-benchmark", "scripts/fetch_aider_native.py"),
     "MMMU-Pro":        ("data/mmmu_pro_full.json",        "scripts/fetch_mmmu_pro.py"),
     "LiveBench":       ("data/livebench_full.json",       "scripts/fetch_livebench.py"),
     "LiveCodeBench":   ("data/livecodebench_full.json",   "scripts/fetch_livecodebench.py"),

@@ -127,6 +127,32 @@ class TestBCBEvaluateSample:
         assert result["correct"] is False
         assert result["error_message"]
 
+    def _grade(self, monkeypatch=None):
+        from backend.benchmarks.bigcodebench import BigCodeBenchBenchmark
+        client = MagicMock()
+        client.generate_completion = AsyncMock(
+            return_value=_mock_gen("def task_func():\n    pass"))
+        bench = BigCodeBenchBenchmark(MagicMock(), client, quick_test=True)
+        sample = {"task_id": "t/0", "prompt": "p", "entry_point": "task_func",
+                  "test": "class TestCases: pass"}
+        with patch(
+            "backend.benchmarks.bigcodebench.check_correctness_bigcodebench",
+            return_value={"passed": True, "result": "passed", "details": []},
+        ) as mock_check:
+            _run_async(bench.evaluate_sample(
+                sample, {"temperature": 0.0, "max_completion_tokens": 100}, "test"))
+        return mock_check
+
+    def test_official_timeout_and_network(self):
+        # Official untrusted_check: ~241s timeout and network access.
+        kw = self._grade().call_args.kwargs
+        assert kw["block_network"] is False
+        assert kw["timeout"] == 241.0
+
+    def test_timeout_env_override(self, monkeypatch):
+        monkeypatch.setenv("BIGCODEBENCH_TIMEOUT_PER_TASK", "30")
+        assert self._grade().call_args.kwargs["timeout"] == 30.0
+
 
 # ── BigCodeBench import hook ──────────────────────────────────────
 

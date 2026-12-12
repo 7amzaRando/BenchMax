@@ -224,5 +224,9 @@ def _run_sampler(run_id: int, stop_ev: threading.Event) -> None:
         logger.debug("Final flush failed for run %s", run_id, exc_info=True)
     finally:
         with _lock:
-            _samplers.pop(run_id, None)
-            _sampler_threads.pop(run_id, None)
+            # Identity check: a stop that timed out may have unregistered us and
+            # a resume may have registered a NEW sampler for the same run id.
+            # Only the owner may remove the registry entry.
+            if _samplers.get(run_id) is stop_ev:
+                _samplers.pop(run_id, None)
+                _sampler_threads.pop(run_id, None)

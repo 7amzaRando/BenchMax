@@ -8,8 +8,6 @@ import json as _json
 import threading
 from unittest.mock import MagicMock
 
-import pytest
-
 from backend.lm_studio.client import LMStudioClient
 
 
@@ -39,7 +37,7 @@ class TestRepetition:
         assert c._check_repetition() is False
         assert c._rep_consecutive["reasoning"] == 0
 
-    def test_verbatim_loop_confirms_after_three(self):
+    def test_verbatim_loop_confirms_after_two(self):
         tail = "x" * 200
         buf = ("y" * 200 + tail) + tail  # tail appears earlier in body
         c = _client_with_buffer(buf + " " * 100)  # ensure len >= 400
@@ -47,15 +45,14 @@ class TestRepetition:
         frag = "LOOP-FRAGMENT-" * 14  # 210 chars
         frag = frag[:200]
         c._rep_buffers["reasoning"] = ("prefix " + frag + " middle ") * 4 + frag
-        assert c._check_repetition() is False  # 1st event
-        assert c._check_repetition() is False  # 2nd event
-        assert c._check_repetition() is True  # 3rd consecutive confirms
+        assert c._check_repetition() is False  # 1st event (below threshold)
+        assert c._check_repetition() is True   # 2nd consecutive confirms
 
     def test_cooldown_resets_on_clean_chunk(self):
         frag = ("Q" * 200)
         c = _client_with_buffer(("p " + frag + " m ") * 4 + frag)
-        assert c._check_repetition() is False
-        assert c._check_repetition() is False
+        assert c._check_repetition() is False   # 1st (below threshold)
+        assert c._check_repetition() is True    # 2nd confirms (required=2)
         # Genuinely varied buffer (unique numbered sentences) breaks the streak.
         # NOTE: must not repeat a 150+ char fragment 3x, or strategy C fires.
         c._rep_buffers["reasoning"] = " ".join(
@@ -91,9 +88,8 @@ class TestRepetition:
         assert c._check_repetition() is False   # 3rd
         c2 = _client_with_buffer(buf, phase="reasoning")
         c2._rep_adjacent_reasoning = True
-        assert c2._check_repetition() is False   # 1st
-        assert c2._check_repetition() is False   # 2nd
-        assert c2._check_repetition() is True    # 3rd (reasoning threshold = 3)
+        assert c2._check_repetition() is False   # 1st (below threshold)
+        assert c2._check_repetition() is True    # 2nd confirms (reasoning threshold = 2)
         assert c2._rep_trigger["strategy"] == "B"
         assert c2._rep_trigger["phase"] == "reasoning"
 
@@ -107,14 +103,12 @@ class TestRepetition:
         for _ in range(4):
             assert c._check_repetition("content") is False
 
-    def test_content_phase_requires_four_consecutive(self):
+    def test_content_phase_requires_two_consecutive(self):
         frag = "LOOP-FRAGMENT-" * 14
         frag = frag[:200]
         c = _client_with_buffer(("prefix " + frag + " middle ") * 4 + frag, phase="content")
-        assert c._check_repetition("content") is False   # 1st
-        assert c._check_repetition("content") is False   # 2nd
-        assert c._check_repetition("content") is False   # 3rd — reasoning passes at 3, content must not
-        assert c._check_repetition("content") is True    # 4th confirms
+        assert c._check_repetition("content") is False   # 1st (below threshold)
+        assert c._check_repetition("content") is True    # 2nd confirms (required=2)
 
     def test_strategy_c_fragment_count(self):
         frag = ("alpha bravo charlie delta echo foxtrot golf hotel india juliet "
@@ -124,9 +118,8 @@ class TestRepetition:
         body = frag + " SEP-ALPHA " + frag + " SEP-BRAVO " + frag
         tail = "X" * 40 + frag          # tail[-150:] == last 150 chars of frag
         c = _client_with_buffer(body + tail, phase="reasoning")
-        assert c._check_repetition() is False
-        assert c._check_repetition() is False
-        assert c._check_repetition() is True
+        assert c._check_repetition() is False   # 1st (below threshold)
+        assert c._check_repetition() is True    # 2nd confirms (required=2)
         assert c._rep_trigger["strategy"] == "C"
 
     def test_strategy_d_shingle_frequency(self):
@@ -142,7 +135,8 @@ class TestRepetition:
             f"unique{i}payload{i}" for i in range(60))
         assert len(buf) >= 400
         c = _client_with_buffer(buf, phase="content")  # D is off in reasoning
-        for _ in range(3):
+        c._rep_shingle_enabled = True  # f24 disables D globally; this test pins D itself
+        for _ in range(1):
             assert c._check_repetition("content") is False
         assert c._check_repetition("content") is True
         assert c._rep_trigger["strategy"] == "D"
@@ -155,7 +149,8 @@ class TestRepetition:
         buf = block("a") + " " + block("b") + " " + block("c")
         assert len(buf) >= 900
         c = _client_with_buffer(buf, phase="content")  # content phase: B disabled
-        for _ in range(3):
+        c._rep_p_enabled = True  # f24 disables P globally; this test pins P itself
+        for _ in range(1):
             assert c._check_repetition("content") is False
         assert c._check_repetition("content") is True
         assert c._rep_trigger["strategy"] == "P"
@@ -181,6 +176,7 @@ class TestRepetition:
     def test_content_grace_window_suppresses_check(self):
         c = LMStudioClient(base_url="http://127.0.0.1:1234/v1")
         c._rep_check_chars = 1
+        c._rep_defer_enabled = False  # this test pins the detector, not the guard
         c._rep_grace_content = 10000  # grace never elapses during this test
         frag = "LOOP-FRAGMENT-" * 14
         frag = frag[:200]
@@ -216,6 +212,7 @@ class TestRepetitionCadence:
         def chars_until_abort(size):
             c = LMStudioClient(base_url="http://127.0.0.1:1234/v1")
             c._rep_grace_content = 0
+            c._rep_defer_enabled = False  # this test pins cadence, not the guard
             fed = 0
             for i in range(0, len(loop), size):
                 chunk = loop[i:i + size]
@@ -267,6 +264,7 @@ class TestReasoningBDisabled:
         answer-phase check."""
         c = LMStudioClient(base_url="http://127.0.0.1:1234/v1")
         c._rep_check_chars = 1
+        c._rep_defer_enabled = False  # this test pins tool-buffer routing, not the guard
         chunk = '{"city": "Paris", "date": "2026-11-26", "passengers": 2}, '
         delta = {"tool_calls": [{"index": 0, "function": {"arguments": chunk}}]}
         aborted = False
@@ -277,6 +275,65 @@ class TestReasoningBDisabled:
         assert aborted
         assert c._rep_trigger["phase"] == "tool"
         assert c._rep_buffers["content"] == ""
+
+
+class TestDeferredAbort:
+    """f24 guard: a detected loop is not cut until the post-detection tail is read.
+
+    The abort is cancelled when the model completes a fenced answer or says a
+    done marker and punctuates; it is confirmed once the lookahead is spent.
+    """
+
+    @staticmethod
+    def _pending_client():
+        c = LMStudioClient(base_url="http://127.0.0.1:1234/v1")
+        c._rep_check_chars = 1
+        c._rep_grace_content = 0
+        frag = ("LOOP-FRAGMENT-" * 14)[:200]
+        loop_text = ("prefix " + frag + " middle ") * 4 + frag
+        for _ in range(3):
+            c._ingest_rep_text(loop_text, "content")
+        assert c._rep_defer_pending and not c._repetition_detected
+        return c, frag
+
+    def test_completed_fence_cancels_abort(self):
+        c, _frag = self._pending_client()
+        answer = "```json\n{\"rows\": [\"1\"]}\n" + "x" * 80 + "\n```"
+        _got, aborted = c._accumulate_delta_text({"content": answer}, [], [])
+        assert aborted is False
+        assert c._repetition_detected is False
+        assert c._rep_defer_muted is True
+        # Muted for the rest of the generation: no re-detection.
+        _got, aborted = c._accumulate_delta_text({"content": "plain text"}, [], [])
+        assert aborted is False
+
+    def test_done_marker_with_punctuated_answer_cancels_abort(self):
+        c, _frag = self._pending_client()
+        c._accumulate_delta_text(
+            {"reasoning_content": "All steps verified. Final answer:"}, [], [])
+        _got, aborted = c._accumulate_delta_text(
+            {"content": "The answer is 42."}, [], [])
+        assert aborted is False
+        assert c._rep_defer_muted is True
+
+    def test_unfinished_answer_stays_aborted(self):
+        c, frag = self._pending_client()
+        aborted = False
+        for _ in range(15):  # 15 x 200 chars = 3,000 > 2,000 lookahead
+            _got, aborted = c._accumulate_delta_text(
+                {"tool_calls": [{"index": 0, "function": {"arguments": frag}}]}, [], [])
+            if aborted:
+                break
+        assert aborted is True
+        assert c._rep_trigger is not None
+
+    def test_reset_clears_deferral_state(self):
+        c, _frag = self._pending_client()
+        c._reset_rep_state()
+        assert c._rep_defer_pending is False
+        assert c._rep_defer_muted is False
+        assert c._rep_defer_seen == 0
+        assert c._rep_defer_answer == []
 
 
 class TestReasoningParsing:
@@ -489,6 +546,20 @@ class TestGenerateCompletion:
         assert out["answer_content"] == "Final"
         assert out["raw_response"].startswith("<think>")
         assert out["stop_reason"] == "stop"
+
+    def test_usage_reasoning_tokens_split_is_exact(self):
+        lines = [_content_chunk(None, reasoning="plan "),
+                 _content_chunk("Final"),
+                 _sse_data({"choices": [], "usage": {
+                     "prompt_tokens": 8, "completion_tokens": 40,
+                     "completion_tokens_details": {"reasoning_tokens": 30}}}),
+                 "data: [DONE]"]
+        c, fake = self._client(lines)
+        out = _run(c.generate_completion("q", model_name="m"))
+        assert out["thinking_tokens"] == 30
+        assert out["response_tokens"] == 10
+        # OpenAI-compatible streaming only sends the usage chunk when asked.
+        assert fake.stream_payloads[0]["json"]["stream_options"] == {"include_usage": True}
 
     def test_finish_reason_length_propagates(self):
         lines = [_content_chunk(None, reasoning="plan "),

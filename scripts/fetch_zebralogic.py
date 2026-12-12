@@ -11,9 +11,13 @@ from pathlib import Path
 try:
     from datasets import load_dataset
 except ImportError:
-    import subprocess
-    subprocess.check_call([sys.executable, "-m", "pip", "install", "datasets"])
-    from datasets import load_dataset
+    # Never install packages into the running interpreter: that mutates the
+    # user's venv mid-run and can break the rest of the app. Tell them instead.
+    raise SystemExit(
+        "ERROR: the 'datasets' package is required for this fetch script.\n"
+        "Install it in the BenchMax venv, then re-run:\n"
+        "  .venv\\Scripts\\python -m pip install datasets"
+    )
 
 REPO_ROOT = Path(__file__).parents[1]
 DATA_DIR = REPO_ROOT / "data"

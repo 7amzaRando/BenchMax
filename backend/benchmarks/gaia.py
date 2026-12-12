@@ -43,6 +43,7 @@ import httpx
 from backend.benchmarks.multi_turn_base import MultiTurnBenchmark
 from backend.benchmarks.scoring import answer_text
 from backend.benchmarks.gaia_scorer import question_scorer
+from backend.paths import dataset_load_dirs
 from backend.sandbox.safe_executor import run_python_in_sandbox
 
 logger = logging.getLogger(__name__)
@@ -66,7 +67,7 @@ _BLOCKED_MARKERS = (
     "captcha",
     "checking your browser",
 )
-_ATT_DIR = Path(__file__).parents[2] / "data" / "gaia_attachments"
+_ATTACHMENT_SUBDIR = "gaia_attachments"
 
 # Safe math operators for calculator tool
 _SAFE_OPS = {
@@ -226,12 +227,16 @@ def _attachment_for(sample_row: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     if not file_name:
         return None
     rel = sample_row.get("file_path") or file_name
-    p = _ATT_DIR / rel
-    if not p.exists():
-        p = _ATT_DIR / file_name  # tolerate layout drift
-    if not p.exists():
-        return None
-    return {"path": str(p), "name": file_name, "kind": _attachment_kind(file_name)}
+    # Attachments are user-installed, so they may live in any loader folder
+    # (ROOT/data in a frozen build), never only next to the bundled code.
+    for data_dir in dataset_load_dirs():
+        att_dir = data_dir / _ATTACHMENT_SUBDIR
+        p = att_dir / rel
+        if not p.exists():
+            p = att_dir / file_name  # tolerate layout drift
+        if p.exists():
+            return {"path": str(p), "name": file_name, "kind": _attachment_kind(file_name)}
+    return None
 
 
 def _image_b64(path: str) -> Optional[str]:
@@ -667,7 +672,7 @@ class GAIABenchmark(MultiTurnBenchmark):
 
         images: Optional[List[str]] = None
 
-        # Add system prompt on first turn (+ attach the file content/image)
+        # Attach the file content/image on the first turn only.
         if turn_idx == 0:
             att = sample.get("attachment")
             if att:
@@ -687,35 +692,39 @@ class GAIABenchmark(MultiTurnBenchmark):
                             f"(extracted to text):\n```\n{att_text}\n```"
                         )
                         messages[-1] = {**last, "content": f"{q}{block}"}
-            tools = sample.get("tools") or GAIA_TOOLS
-            tools_desc = self._format_tools_for_prompt(tools)
-            system_msg = {
-                "role": "system",
-                "content": (
-                    "You are a general AI assistant. I will ask you a question. "
-                    "Report your thoughts, and finish your answer with the following template:\n"
-                    "FINAL ANSWER: [YOUR FINAL ANSWER]\n\n"
-                    "YOUR FINAL ANSWER should be a number OR as few words as possible OR a "
-                    "comma separated list of numbers and/or strings. If you are asked for a "
-                    "number, don't use comma to write your number neither use units such as $ or "
-                    "percent sign unless specified otherwise. If you are asked for a string, "
-                    "don't use articles, neither abbreviations (e.g. for cities), and write the "
-                    "digits in plain text unless specified otherwise.\n\n"
-                    "You have access to the following tools. Use them by calling them "
-                    "directly — they are provided in the request:\n\n"
-                    f"{tools_desc}\n\n"
-                    "If your serving stack does not support native tool calling, output a "
-                    "JSON block on its own line instead:\n"
-                    '```tool\n{"name": "tool_name", "arguments": {"param": "value"}}\n```\n\n'
-                    "You will then receive the tool result as the next message — read it carefully. "
-                    "You may call tools as many times as you need. If a tool returns an error or no "
-                    "information, do not make up the answer — search differently or reason from what "
-                    "you actually found.\n\n"
-                    "When you have the final answer, output it on a new line as:\n"
-                    "FINAL ANSWER: <your answer>"
-                ),
-            }
-            messages.insert(0, system_msg)
+        # The system prompt is re-inserted EVERY turn: `conversation` only
+        # stores agent/user/tool messages, so a turn-0-only insert would drop
+        # the FINAL ANSWER template after the first tool call and make correct
+        # answers unparseable.
+        tools = sample.get("tools") or GAIA_TOOLS
+        tools_desc = self._format_tools_for_prompt(tools)
+        system_msg = {
+            "role": "system",
+            "content": (
+                "You are a general AI assistant. I will ask you a question. "
+                "Report your thoughts, and finish your answer with the following template:\n"
+                "FINAL ANSWER: [YOUR FINAL ANSWER]\n\n"
+                "YOUR FINAL ANSWER should be a number OR as few words as possible OR a "
+                "comma separated list of numbers and/or strings. If you are asked for a "
+                "number, don't use comma to write your number neither use units such as $ or "
+                "percent sign unless specified otherwise. If you are asked for a string, "
+                "don't use articles, neither abbreviations (e.g. for cities), and write the "
+                "digits in plain text unless specified otherwise.\n\n"
+                "You have access to the following tools. Use them by calling them "
+                "directly — they are provided in the request:\n\n"
+                f"{tools_desc}\n\n"
+                "If your serving stack does not support native tool calling, output a "
+                "JSON block on its own line instead:\n"
+                '```tool\n{"name": "tool_name", "arguments": {"param": "value"}}\n```\n\n'
+                "You will then receive the tool result as the next message — read it carefully. "
+                "You may call tools as many times as you need. If a tool returns an error or no "
+                "information, do not make up the answer — search differently or reason from what "
+                "you actually found.\n\n"
+                "When you have the final answer, output it on a new line as:\n"
+                "FINAL ANSWER: <your answer>"
+            ),
+        }
+        messages.insert(0, system_msg)
 
         # Native tool calling first (like the official GAIA agents); if the
         # server rejects the tools payload we fall back to the prompt-fence

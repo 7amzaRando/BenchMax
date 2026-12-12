@@ -65,9 +65,12 @@ def _detect(text: str, phase: str, *, old_d: bool = False, old_a: bool = False,
     """
     client = LMStudioClient(base_url="http://127.0.0.1:1234/v1")
     if old_d:
+        client._rep_shingle_enabled = True
         client._rep_shingle_reasoning = True
     if old_a:
-        client._rep_a_reasoning_min = 1
+        # Pre-f24 margins (2026-12-05 lowered them: A reasoning 2 -> 1, C 3 -> 2).
+        client._rep_a_reasoning_min = 2
+        client._rep_c_min = 3
     client._rep_buffers[phase] = text[-client._rep_max_len:]
     return any(client._check_repetition(phase) for _ in range(calls))
 
@@ -121,25 +124,22 @@ class TestReasoningDFalsePositivesSuppressed:
         )
 
 
-class TestReasoningARestatementsSuppressed:
+class TestReasoningARestatements:
     """One restatement of a formula/plan is normal reasoning, not a loop.
 
-    Reasoning now needs three occurrences of the 200-char tail. The 4 genuine
-    reasoning-A rejections in the local history were degenerate character runs
-    (moved to ``genuine_loops.json``), so this only removes single restatements.
+    f24 (2026-12-05) lowered the reasoning-A margin to one occurrence and
+    paired it with the deferred-abort guard, which cancels the abort when the
+    answer completes. This pins that these fixtures stay silent under the
+    pre-f24 strict margins, so a regression in the strict path is caught.
     """
 
     _rows = _filtered_fixture("false_positives.json", "A", "reasoning")
 
     @pytest.mark.parametrize("row", _rows, ids=[r["result_id"] for r in _rows])
-    def test_old_code_flags_new_code_does_not(self, row):
+    def test_strict_margin_does_not_flag(self, row):
         text = row["abort_tail"]
-        assert _detect(text, "reasoning", old_a=True), (
-            f"pre-fix detector no longer flags {row['result_id']} — the fixture "
-            f"does not reproduce the production rejection"
-        )
-        assert not _detect(text, "reasoning"), (
-            f"single reasoning restatement still flagged: {row['result_id']}"
+        assert not _detect(text, "reasoning", old_a=True), (
+            f"reasoning-A restatement flagged under the strict 2x margin: {row['result_id']}"
         )
 
 

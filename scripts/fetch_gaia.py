@@ -15,12 +15,19 @@ from pathlib import Path
 try:
     from datasets import load_dataset
 except ImportError:
-    import subprocess
-    subprocess.check_call([sys.executable, "-m", "pip", "install", "datasets"])
-    from datasets import load_dataset
+    # Never install packages into the running interpreter: that mutates the
+    # user's venv mid-run and can break the rest of the app. Tell them instead.
+    raise SystemExit(
+        "ERROR: the 'datasets' package is required to fetch GAIA.\n"
+        "Install it in the BenchMax venv, then re-run:\n"
+        "  .venv\\Scripts\\python -m pip install datasets"
+    )
 
 REPO_ROOT = Path(__file__).parents[1]
 DATA_DIR = REPO_ROOT / "data"
+
+sys.path.insert(0, str(Path(__file__).parent))
+from _atomic_io import atomic_write_json  # noqa: E402
 
 # GAIA has multiple level configs. We combine all validation levels into one dataset.
 # Configs: 2023_level1, 2023_level2, 2023_level3, 2024_level1, 2024_level2, 2024_level3
@@ -100,13 +107,12 @@ def download_gaia():
     random.shuffle(samples)
 
     full_path = DATA_DIR / "gaia_full.json"
-    with open(full_path, "w", encoding="utf-8") as f:
-        json.dump(samples, f, indent=2, ensure_ascii=False)
+    # Atomic: a killed download must never clobber an existing good dataset.
+    atomic_write_json(full_path, samples, indent=2, ensure_ascii=False)
     print(f"\nSaved {len(samples)} samples to {full_path}", flush=True)
 
     mini_path = DATA_DIR / "gaia_mini.json"
-    with open(mini_path, "w", encoding="utf-8") as f:
-        json.dump(samples[:5], f, indent=2, ensure_ascii=False)
+    atomic_write_json(mini_path, samples[:5], indent=2, ensure_ascii=False)
     print(f"Saved 5 samples to {mini_path}", flush=True)
 
     print(f"\nLevel breakdown: {json.dumps(level_counts, indent=2)}", flush=True)

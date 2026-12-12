@@ -1,10 +1,14 @@
 import json
+import sys
 import urllib.request
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).parents[1]
 DATA_DIR = REPO_ROOT / "data" / "bfcl"
 DATA_DIR.mkdir(parents=True, exist_ok=True)
+
+sys.path.insert(0, str(Path(__file__).parent))
+from _atomic_io import atomic_write_json  # noqa: E402
 
 BFCL_FILES = [
     "BFCL_v4_simple_python.json",
@@ -150,13 +154,12 @@ def download_bfcl():
             })
 
     full_path = DATA_DIR / "bfcl_full.json"
-    with open(full_path, "w", encoding="utf-8") as f:
-        json.dump(unified, f, indent=2, ensure_ascii=False)
+    # Atomic: a killed download must never clobber an existing good dataset.
+    atomic_write_json(full_path, unified, indent=2, ensure_ascii=False)
     print(f"\nSaved {len(unified)} samples to {full_path}")
 
     mini_path = DATA_DIR / "bfcl_mini.json"
-    with open(mini_path, "w", encoding="utf-8") as f:
-        json.dump(unified[:5], f, indent=2, ensure_ascii=False)
+    atomic_write_json(mini_path, unified[:5], indent=2, ensure_ascii=False)
     print(f"Saved {min(5, len(unified))} samples to {mini_path}")
     return len(unified)
 

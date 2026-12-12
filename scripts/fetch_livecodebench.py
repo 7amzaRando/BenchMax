@@ -1,4 +1,8 @@
-"""Download the LiveCodeBench test6.jsonl dataset from HuggingFace.
+"""Download the LiveCodeBench v6 slice (test6.jsonl) from HuggingFace.
+
+test6.jsonl holds only the 175 problems added in LiveCodeBench v6 (contest
+dates 2025-01-04 to 2025-04-06). It is NOT the cumulative release_v6 set of
+1,055 problems published between May 2023 and Apr 2025.
 
 Security: the upstream file historically stores test cases as base64(zlib(
 pickle(json-bytes))). Unpickling attacker-controlled bytes is RCE, so this
@@ -17,6 +21,9 @@ import zlib
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
+sys.path.insert(0, str(Path(__file__).parent))
+
+from _atomic_io import atomic_write_json  # noqa: E402
 
 try:
     import httpx
@@ -112,7 +119,7 @@ def _download_pinned() -> str:
 
 
 def main():
-    print("Downloading pinned LiveCodeBench test6.jsonl...")
+    print("Downloading pinned LiveCodeBench v6 slice (test6.jsonl)...")
     text = _download_pinned()
 
     problems = []
@@ -137,8 +144,8 @@ def main():
             problems.append(raw)
 
     output_path = DATA_DIR / "livecodebench_full.json"
-    with open(output_path, "w", encoding="utf-8") as f:
-        json.dump(problems, f, indent=2)
+    # Atomic: a killed download must never clobber an existing good dataset.
+    atomic_write_json(output_path, problems, indent=2)
     print(f"Wrote {len(problems)} problems to {output_path}")
 
 

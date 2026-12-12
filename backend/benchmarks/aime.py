@@ -18,19 +18,22 @@ def extract_aime_answer(text: str) -> int:
     matches = re.findall(r'[Aa]nswer\s*:\s*(\d+)', text)
     if matches:
         val = int(matches[-1])
-        return val if 0 <= val <= 999 else -1
+        if 0 <= val <= 999:
+            return val
 
     # Pattern 2: \boxed{N} or boxed{N}
     matches = re.findall(r'\\{0,2}boxed\{(\d+)\}', text)
     if matches:
         val = int(matches[-1])
-        return val if 0 <= val <= 999 else -1
+        if 0 <= val <= 999:
+            return val
 
     # Pattern 3: "The answer is N" or "N is the answer"
     matches = re.findall(r'(?:answer|result|value)\s+is\s+(\d+)', text, re.IGNORECASE)
     if matches:
         val = int(matches[-1])
-        return val if 0 <= val <= 999 else -1
+        if 0 <= val <= 999:
+            return val
 
     # Pattern 4: Last integer 0-999 in the response
     all_nums = re.findall(r'(?<!\d)(\d+)(?!\d)', text)
@@ -45,6 +48,13 @@ def extract_aime_answer(text: str) -> int:
 
 
 class AIMEBenchmark(BaseBenchmark):
+    """AIME 2026 (AIME I & II) math reasoning, 30 problems.
+
+    The dataset is specifically the 2026 edition (both exams), not a
+    multi-year AIME set: task ids are ``2026-AIME-I/1..15`` and
+    ``2026-AIME-II/1..15``.
+    """
+
     def __init__(self, db, client, quick_test=False):
         super().__init__(db, client, quick_test)
 

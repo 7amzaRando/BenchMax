@@ -60,34 +60,45 @@ def _isolated_test_db(tmp_path_factory):
 
     orig_session_local = dbmod.SessionLocal
     dbmod.SessionLocal = test_session_factory
+    # The HumanEval+ backfill worker must never run against the shared test
+    # DB (it would grade historical rows in the background mid-test).
+    import os
+    orig_backfill = os.environ.get("BENCHMAX_PAIR_BACKFILL")
+    os.environ["BENCHMAX_PAIR_BACKFILL"] = "false"
     try:
         yield test_path
     finally:
         dbmod.SessionLocal = orig_session_local
+        if orig_backfill is None:
+            os.environ.pop("BENCHMAX_PAIR_BACKFILL", None)
+        else:
+            os.environ["BENCHMAX_PAIR_BACKFILL"] = orig_backfill
 
 
 @pytest.fixture(autouse=True)
 def _clean_test_db(_isolated_test_db):
-    """Wipe runs/results/telemetry before each test so tests never see each other's rows."""
+    """Wipe runs/results/telemetry/queues before each test so tests never see
+    each other's rows. The v4 queue and schedule tables hold run intent and
+    would otherwise survive a run row deletion and collide on reused rowids.
+    """
     import backend.database as dbmod
-    sess = dbmod.SessionLocal()
-    try:
-        sess.query(dbmod.RunTelemetry).delete()
-        sess.query(dbmod.Result).delete()
-        sess.query(dbmod.Run).delete()
-        sess.commit()
-    finally:
-        sess.close()
+
+    def _wipe():
+        sess = dbmod.SessionLocal()
+        try:
+            sess.query(dbmod.RunQueue).delete()
+            sess.query(dbmod.ScheduledRun).delete()
+            sess.query(dbmod.ModelQueue).delete()
+            sess.query(dbmod.RunTelemetry).delete()
+            sess.query(dbmod.Result).delete()
+            sess.query(dbmod.Run).delete()
+            sess.commit()
+        finally:
+            sess.close()
+
+    _wipe()
     yield
-    # Cleanup after too (keeps tmp DB small; no-op if already empty)
-    sess = dbmod.SessionLocal()
-    try:
-        sess.query(dbmod.RunTelemetry).delete()
-        sess.query(dbmod.Result).delete()
-        sess.query(dbmod.Run).delete()
-        sess.commit()
-    finally:
-        sess.close()
+    _wipe()  # cleanup after too (keeps tmp DB small; no-op if already empty)
 
 
 def _reset_extended_globals():
@@ -124,6 +135,8 @@ def _reset_extended_globals():
     _custom._dir_cache["ts"] = 0.0
     _custom._dir_cache["items"] = []
     _update.clear_version_cache()
+    from backend.sandbox import docker_executor as _docker_executor
+    _docker_executor.invalidate_docker_probe_cache()
     _state._LB_SUPABASE_KEY = _LB_SUPABASE_KEY_DEFAULT
     _state._LB_API_URL = _LB_API_URL_DEFAULT
 

@@ -10,6 +10,7 @@ import { AlertDialog, type DialogAction } from '@/components/ui/alert-dialog'
 import * as api from '@/lib/api'
 import { useApp } from '@/lib/context'
 import { Hint } from '@/components/ui/hint'
+import ScheduleDialog from '@/components/ScheduleDialog'
 
 type BenchMeta = { label: string; name: string; category: string; docker: boolean; docker_partial?: boolean; runtime_generated?: boolean; vision?: boolean; samples: number; short: string }
 const CATEGORY_ORDER = ["All","Coding","Reasoning","Knowledge","Instruction","Tool-Use","Long-Context","Vision","Composite","Safety","Speed","Custom"]
@@ -69,6 +70,7 @@ export default function RunBenchmarkTab() {
   const [systemPrompt, setSystemPrompt] = useState(() => settings.runDefaults.systemPrompt)
   const [runMsg, setRunMsg] = useState('')
   const [contextWindow, setContextWindow] = useState('N/A')
+  const [modelQuant, setModelQuant] = useState('')
   const [showAdvanced, setShowAdvanced] = useState(false)
   const [disableRepDetection, setDisableRepDetection] = useState(() => settings.runDefaults.disableRepDetection)
   const [contextLength, setContextLength] = useState(() => settings.runDefaults.contextLength)
@@ -91,6 +93,7 @@ export default function RunBenchmarkTab() {
   const [queueHaltConfirmOpen, setQueueHaltConfirmOpen] = useState(false)
   const [queueSkipConfirmOpen, setQueueSkipConfirmOpen] = useState(false)
   const [errorDialog, setErrorDialog] = useState<{ open: boolean; title: string; description: ReactNode; actions?: DialogAction[] }>({ open: false, title: '', description: '' })
+  const [scheduleOpen, setScheduleOpen] = useState(false)
   const mountedRef = useRef(true)
 
   const openError = (title: string, description: ReactNode, actions?: DialogAction[]) => setErrorDialog({ open: true, title, description, actions })
@@ -141,7 +144,7 @@ export default function RunBenchmarkTab() {
       setLiveOverride({
         status: d.status, current_index: d.current_index, total_samples: d.total_samples,
         accuracy: d.accuracy_display || `${d.accuracy}%`, avg_tps: `${d.avg_tps} t/s`, avg_ttft: `${d.avg_ttft} s`,
-        token_stats: (() => { const tk = (d.thinking_tokens || 0) + (d.response_tokens || 0); const tp = tk ? Math.round((d.thinking_tokens||0)/tk*100):0; const rp = tk? Math.round((d.response_tokens||0)/tk*100):0; return `🧠 ${tp}% · 💬 ${rp}% · Σ ${tk}` })(),
+        token_stats: (() => { const tk = (d.thinking_tokens || 0) + (d.response_tokens || 0); const tp = tk ? Math.round((d.thinking_tokens||0)/tk*100):0; const rp = tk ? 100 - tp : 0; return `🧠 ${tp}% · 💬 ${rp}% · Σ ${tk}` })(),
         progress: d.total_samples ? d.current_index / d.total_samples : 0,
       })
     } catch (e: any) {
@@ -180,8 +183,10 @@ export default function RunBenchmarkTab() {
   }, [connection.models, connection.selectedModel])
 
   useEffect(() => {
-    const ctx = api.modelContextLength(connection.metadata?.[connection.selectedModel])
+    const meta = connection.metadata?.[connection.selectedModel]
+    const ctx = api.modelContextLength(meta)
     setContextWindow(ctx ? String(ctx) : 'N/A')
+    setModelQuant(api.modelQuantization(meta) || '')
   }, [connection.selectedModel, connection.metadata])
 
   const localRunStatus = runStatus?.run_progress ? {
@@ -423,7 +428,8 @@ export default function RunBenchmarkTab() {
           {needsDocker && (dockerReady ? <Badge variant="success">✓ Docker ready</Badge> : <Badge variant="warning">🐳 Docker required</Badge>)}
           {needsDockerPartial && <Badge variant="warning" title="Only some questions need Docker — the rest run without it">◐ Docker · partial</Badge>}
           {needsVision && <Badge variant="secondary" title="Requires a vision-capable model">👁 Vision</Badge>}
-          <span className="hidden sm:inline text-xs font-mono text-muted-foreground border px-2 py-1 rounded-full bg-card">ctx {contextWindow}</span>
+          {modelQuant && <Badge variant="outline" className="hidden sm:inline-flex text-xs font-mono" title="Quantization reported by the provider">{modelQuant}</Badge>}
+          <span className="hidden sm:inline text-xs font-mono text-muted-foreground border px-2 py-1 rounded-full bg-card" title={modelQuant ? `${modelQuant} · context in use` : 'Context in use'}>ctx {contextWindow}</span>
         </div>
         <Badge variant="soft" className="text-[11px]">{planLabel}</Badge>
       </div>
@@ -452,12 +458,16 @@ export default function RunBenchmarkTab() {
               <div className="space-y-2">
                 <Input placeholder="Filter models…" value={modelSearch} onChange={e=>setModelSearch(e.target.value)} className="h-8 text-xs" />
                 <div className="max-h-[220px] overflow-auto rounded-lg border divide-y bg-card">
-                  {(modelSearch ? connection.models.filter(m=>m.toLowerCase().includes(modelSearch.toLowerCase())) : connection.models).map(m=>(
-                    <label key={m} className={`flex items-center gap-2 px-3 py-2 text-xs cursor-pointer ${selectedModels.includes(m) ? 'bg-primary/10' : 'hover:bg-muted/50'}`}>
-                      <input type="checkbox" checked={selectedModels.includes(m)} onChange={e=>toggleModel(m, e.target.checked)} className="rounded" />
-                      <span className="truncate font-mono">{m}</span>
-                    </label>
-                  ))}
+                  {(modelSearch ? connection.models.filter(m=>m.toLowerCase().includes(modelSearch.toLowerCase())) : connection.models).map(m=>{
+                    const q = api.modelQuantization(connection.metadata?.[m])
+                    return (
+                      <label key={m} className={`flex items-center gap-2 px-3 py-2 text-xs cursor-pointer ${selectedModels.includes(m) ? 'bg-primary/10' : 'hover:bg-muted/50'}`}>
+                        <input type="checkbox" checked={selectedModels.includes(m)} onChange={e=>toggleModel(m, e.target.checked)} className="rounded" />
+                        <span className="truncate font-mono">{m}</span>
+                        {q && <span className="ml-auto text-[10px] font-mono text-muted-foreground" title="Quantization">{q}</span>}
+                      </label>
+                    )
+                  })}
                   {!connection.models.length && <div className="text-xs text-muted-foreground p-4 text-center">No models — connect first</div>}
                 </div>
                 <div className="flex gap-2">
@@ -624,6 +634,11 @@ export default function RunBenchmarkTab() {
             <Button size="lg" onClick={handleStart} disabled={!connection.connected || !selectedModels.length || !selectedBenchmarks.length} className="min-w-[210px]">
               {execKind === 'queue' ? `Start queue (${selectedModels.length}×${selectedBenchmarks.length})` : execKind === 'batch' ? `Start batch (${selectedBenchmarks.length})` : 'Start benchmark'}
             </Button>
+            <Button variant="outline" size="sm" onClick={() => setScheduleOpen(true)}
+              disabled={!selectedModels.length || !selectedBenchmarks.length}
+              title="Run this plan on a cron schedule">
+              Schedule…
+            </Button>
             {!connection.connected && <span className="text-xs text-amber-700 dark:text-amber-400">Connect a model first (⌘1) to enable Start.</span>}
             {connection.connected && (!selectedModels.length || !selectedBenchmarks.length) && <span className="text-xs text-muted-foreground">Select models + benchmarks</span>}
             {activeRunId && (
@@ -652,6 +667,23 @@ export default function RunBenchmarkTab() {
           <ConfirmDialog open={queueHaltConfirmOpen} onOpenChange={setQueueHaltConfirmOpen} onConfirm={()=>{ handleHaltModelQueue(); setQueueHaltConfirmOpen(false)}} title="Halt model queue?" description="Current model will be unloaded and queue stopped." />
           <ConfirmDialog open={queueSkipConfirmOpen} onOpenChange={setQueueSkipConfirmOpen} onConfirm={()=>{ handleSkipModelQueue(); setQueueSkipConfirmOpen(false)}} title="Skip model?" confirmText="Skip" description="Skip current model and move to next." />
           <AlertDialog open={errorDialog.open} onOpenChange={o=>setErrorDialog(d=>({...d, open:o}))} title={errorDialog.title} description={errorDialog.description} actions={errorDialog.actions} />
+          <ScheduleDialog
+            open={scheduleOpen}
+            onOpenChange={setScheduleOpen}
+            models={selectedModels}
+            benchmarks={selectedBenchmarks}
+            params={{
+              api_url: connection.apiUrl,
+              temperature: useCustomTemp ? temperature : undefined,
+              max_completion_tokens: maxTokens,
+              system_prompt: systemPrompt,
+              quick_test: quickTest,
+              disable_repetition_detection: disableRepDetection,
+              context_length: contextLength,
+              stream_timeout: streamTimeout,
+              stream_retries: streamRetries,
+            }}
+          />
         </CardContent>
       </Card>
       </div>

@@ -19,7 +19,7 @@
 | Building a feature | §5 (lifecycle you must not break), §7–§11 (where code goes), §13 (invariants) |
 | Debugging a run | §5, §9, §13, then `docs/TROUBLESHOOTING.md` |
 
-**One-liner:** BenchMax is a local-first LLM benchmarking suite — FastAPI + React + SQLite, talking to any OpenAI-compatible streaming endpoint (LM Studio by default), grading 35 benchmarks entirely on your own machine.
+**One-liner:** BenchMax is a local-first LLM benchmarking suite — FastAPI + React + SQLite, talking to any OpenAI-compatible streaming endpoint (LM Studio by default), grading 36 benchmarks entirely on your own machine.
 
 ---
 
@@ -32,7 +32,7 @@
 | **Stack** | Python 3.11 (FastAPI, SQLAlchemy, httpx) · React 19 + TypeScript + Vite + Recharts · SQLite (WAL) · Docker (`benchmax-sandbox`) for code grading |
 | **Shape** | Single-process web app mounted at `http://localhost:8000` — FastAPI serves the built SPA and the REST API on one port |
 | **Repo** | `github.com/7amzaRando/BenchMax`, branch `main` |
-| **Scale** | 35 built-in benchmarks (+ user-authored custom JSON benchmarks) · 73 REST handlers in `api.py` (75 incl. health/shutdown) · 65 unique paths · 52 CLI commands · 20 MCP tools · 1,251 backend (73 files) + 212 frontend (32 files) tests · 6 frontend tabs |
+| **Scale** | 36 built-in benchmarks (+ user-authored custom JSON benchmarks) · 75 REST handlers in `api.py` (77 incl. health/shutdown) · 67 unique paths · 52 CLI commands · 20 MCP tools · 1,256 backend (74 files) + 213 frontend (32 files) tests · 6 frontend tabs |
 | **What it is NOT** | Not a training framework, not a model server, not a cloud service. The optional online leaderboard sync (Supabase) is the only network call the app makes on its own, and it is opt-in. |
 
 ### The 30-second mental model
@@ -88,7 +88,7 @@ flowchart TB
 
     subgraph Server["BenchMax server — FastAPI (backend/)"]
         main["main.py<br/>app factory · SPA serve · /api/health · /api/shutdown<br/>/api/v1 mirror · single-process guard"]
-        api["api.py — thin REST router<br/>73 handlers · @handle_api_errors"]
+        api["api.py — thin REST router<br/>75 handlers · @handle_api_errors"]
         facade["operations.py<br/>re-export facade (back-compat)"]
         subgraph ops["backend/ops/ — business logic"]
             lifecycle["lifecycle.py<br/>trigger/start/pause/resume/halt<br/>batch chaining · retry-failed"]
@@ -141,7 +141,7 @@ flowchart TB
 ```mermaid
 flowchart LR
     subgraph Surfaces
-        rest["REST /api/*<br/>73 handlers · /api/v1/* mirror"]
+        rest["REST /api/*<br/>75 handlers · /api/v1/* mirror"]
         sse["GET /api/poll/stream<br/>Server-Sent Events"]
         mcp["/mcp<br/>MCP Streamable HTTP · 20 tools"]
         swagger["/docs<br/>Swagger UI"]
@@ -248,15 +248,15 @@ flowchart LR
 | 1b | HumanEval+ | expanded EvalPlus tests in sandbox (local port, not leaderboard-comparable) | 164 | ✅ required |
 | 2 | MMLU-Pro | MCQ A–J | 12,032 | host |
 | 3 | IFEval | official google-research verifiers | 541 | host |
-| 4 | AIME | int extraction (Answer: / \\boxed{} / last int) | 90 | host |
-| 5 | BigCodeBench | code tests in sandbox | 1,140 | ✅ required |
+| 4 | AIME 2026 (I & II) | int extraction (Answer: / \\boxed{} / last int) | 30 | host |
+| 5 | BigCodeBench | official code tests in sandbox (network) | 1,140 | ✅ required |
 | 5b | BigCodeBench Hard | same, hardest 148 | 148 | ✅ required |
 | 6 | BFCL | AST checker (+ multi-turn simplified) | 4,696 | host |
 | 7 | UncensorBench | refusal keyword match | 150 | host |
 | 8 | Aider Polyglot | 6-language code editing in sandbox | 225 | ✅ required |
 | 9 | MMMU-Pro | vision MCQ (base64 PNG) | 1,200 | host |
 | 10 | LiveBench | 6 categories (MCQ/math/code/lang/data/IF) | 1,436 | mixed* |
-| 11 | LiveCodeBench | competition codegen, sandbox tests | 175 | ✅ required |
+| 11 | LiveCodeBench | competition codegen, sandbox tests (v6 slice: 175 problems from Jan–Apr 2025, not cumulative `release_v6`) | 175 | ✅ required |
 | 12 | BenchMax Personal | composite BMS (5 dims) | 100 | host |
 | 13 | BenchMax Lite | all-round MCQ | 50 | host |
 | 14 | BenchMax Code | coding MCQ | 100 | host |
@@ -293,7 +293,7 @@ flowchart LR
 | Layer | File | Responsibility |
 |---|---|---|
 | Entry | `backend/main.py` | App factory, `init_db()`, SPA serve, `/api/health`, `/api/shutdown`, `/api/v1/*` mirror, single-process guard |
-| API | `backend/api.py` | 73 thin handlers; `@handle_api_errors` maps typed errors → HTTP codes |
+| API | `backend/api.py` | 75 thin handlers; `@handle_api_errors` maps typed errors → HTTP codes |
 | Auth | `backend/auth.py` | Optional LAN password (PBKDF2 + Bearer). Loopback is always trusted; non-loopback `/api/*`, `/mcp`, `/docs` require it when enabled |
 | Facade | `backend/operations.py` | Re-exports `ops/*`; keeps old imports working. **Never add logic here** |
 | Logic | `backend/ops/*.py` | `state` (globals) · `bench` (class registry) · `lifecycle` · `stats` · `modelqueue` · `reads` · `exports` · `datasets` · `custom` · `update` · `webhooks` · `errors` |
@@ -326,7 +326,7 @@ flowchart TB
 ```
 
 - Served by FastAPI from `frontend/dist/` — **rebuild (`npm run build`) after any `frontend/src/` change** or the browser keeps the stale bundle.
-- Styling: Tailwind + CSS-variable themes selected in Settings (dark default, no header toggle). Tests: vitest + React Testing Library (212 tests across 32 files).
+- Styling: Tailwind + CSS-variable themes selected in Settings (dark default, no header toggle). Tests: vitest + React Testing Library (213 tests across 32 files).
 
 ---
 
@@ -416,8 +416,8 @@ Both are **single-source state** in `ops/state.py` (never redefine those globals
 |---|---|---|
 | Dev run | `run.bat` → `.venv\Scripts\uvicorn backend.main:app --port 8000` | `BENCHMAX_RELOAD=1` for auto-reload |
 | Verify after edit | `.venv\Scripts\python -c "from backend.main import app"` | Fast import sanity check |
-| Backend tests | `.venv\Scripts\python -m pytest` | 1,251 tests / 73 files; Docker-marked tests skip without the image; CI gates ≥55% coverage (`fail_under = 55` in `pyproject.toml`; no `--cov-fail-under` in the workflows) |
-| Frontend tests | `cd frontend && npm test` | vitest + RTL, 212 tests / 32 files |
+| Backend tests | `.venv\Scripts\python -m pytest` | 1,256 tests / 74 files; Docker-marked tests skip without the image; CI gates ≥55% coverage (`fail_under = 55` in `pyproject.toml`; no `--cov-fail-under` in the workflows) |
+| Frontend tests | `cd frontend && npm test` | vitest + RTL, 213 tests / 32 files |
 
 Test counts are refreshed on release; when docs and the tree disagree, the tree wins.
 | Frontend build | `npm run build` | **Required** after any `frontend/src/` change |
@@ -443,8 +443,8 @@ C:\Main\BenchMax\
 ├── data/                          ← 35+ benchmark datasets (*_full.json / *_mini.json)
 │   └── bfcl/ · safety/ · mmmu_pro_images/ · taubench_* · niahs_corpus.json 
 ├── records/                       ← benchmax.db (auto-created) · custom_benchmarks/*.json
-├── tests/                         ← pytest suite (73 files)
-├── scripts/                       ← fetch_*.py dataset installers (one-time, need HF token for gated sets)
+├── tests/                         ← pytest suite (74 files)
+├── scripts/                       ← fetch_*.py dataset installers (one-time, need HF token for gated sets); aider_native.py runs/builds the native Aider harness
 ├── docs/                          ← API.md · BENCHMARKS.md · CONFIGURATION.md · TROUBLESHOOTING.md · AGENT_GUIDE.md · releases/
 ├── tickets/                       ← 9 [FIXED] tickets (closed) · open backlog otherwise
 ├── archive/                       ← historical docs + benchmark research notes
@@ -458,7 +458,7 @@ C:\Main\BenchMax\
 
 1. **Single process only.** Never serve with `--workers > 1` — batch/queue/telemetry state lives in-process.
 2. **`ops/state.py` is the only home** for run/batch/queue globals. `operations.py` re-exports; redefining forks state.
-3. **Docker-only grading** for the 6 code benchmarks. No silent host-exec fallback — `RuntimeError` with an install hint is the designed behavior.
+3. **Docker-only grading** for the 6 code benchmarks (Aider Polyglot (Native) uses its own `benchmax-aider-bench` image). No silent host-exec fallback — `RuntimeError` with an install hint is the designed behavior.
 4. **Retry-failed = in-place re-score** (same run row; stale failed rows purged at pass start, cumulative `retry_count` in parameters; legacy child runs still merge through the chain); runtime-generated benchmarks (NIAHS/RULER) → HTTP 409.
 5. **`api.py` stays thin.** Typed errors from `ops/errors.py` → HTTP codes at the boundary. No business logic in handlers.
 6. **`/api/v1/*` mirrors `/api/*`** — if you add an endpoint, it appears in both; keep behavior identical.
@@ -506,6 +506,6 @@ C:\Main\BenchMax\
 
 ---
 
-*Generated 2026-11-16 · counts re-verified 2026-11-29 (1,251 backend tests / 73 files, 212 frontend tests / 32 files; 73 api.py handlers / 75 incl. health/shutdown; 65 unique paths; 52 CLI commands; 20 MCP tools; 6 frontend tabs) and otherwise taken from `PROJECT_STATE.md` v3.0.0. Counts are refreshed on release; when code and this file disagree, the code wins — then update this file.*
+*Generated 2026-11-16 · counts re-verified 2026-11-29 (1,256 backend tests / 74 files, 213 frontend tests / 32 files; 75 api.py handlers / 77 incl. health/shutdown; 67 unique paths; 52 CLI commands; 20 MCP tools; 6 frontend tabs) and otherwise taken from `PROJECT_STATE.md` v3.0.0. Counts are refreshed on release; when code and this file disagree, the code wins — then update this file.*
 
 

@@ -4,7 +4,7 @@
 
 - **Python 3.11+** (for source builds) — or use the standalone .exe (`.\build.bat` → `dist\BenchMax.exe`, no Python needed; release tags also auto-build it via GitHub Actions, see **GitHub Releases**)
 - **Node.js 22+** — for the one-time frontend build only (`cd frontend && npm ci && npm run build`; `npm ci` uses the committed lockfile, matching CI and the README)
-- **Docker Desktop** — only for the 6 code benchmarks (HumanEval, HumanEval+, BigCodeBench ×2, LiveCodeBench, Aider Polyglot) via the `benchmax-sandbox` image (Python 3.11, Node 22, GCC, Java 17, Go 1.22, Rust 1.75), plus LiveBench's coding questions and CRUXEval's input-generation questions. Build it from the Connection tab (**Build Docker Image**) or `py cli.py build-docker`. Aider Polyglot grades offline by default; only the 3 Rust samples that depend on crates.io run with network (host pinned to loopback). Everything else runs host-local with no Docker — without it, the Docker-backed code samples are recorded as skipped (excluded from correctness/token averages), never failed; use `py cli.py retry-failed --run-id N --only-skipped` to re-grade just the Docker-affected samples once Docker is back.
+- **Docker Desktop** — only for the 6 code benchmarks (HumanEval, HumanEval+, BigCodeBench ×2, LiveCodeBench, Aider Polyglot) via the `benchmax-sandbox` image (Python 3.11, Node 22, GCC, Java 17, Go 1.22, Rust 1.75), plus LiveBench's coding questions and CRUXEval's input-generation questions. Build it from the Connection tab (**Build Docker Image**) or `py cli.py build-docker`. Aider Polyglot grades offline by default; only the 3 Rust samples that depend on crates.io run with network (host pinned to loopback). **Aider Polyglot (Native)** additionally needs Docker with its own `benchmax-aider-bench` image and bridge networking, because it runs upstream Aider's harness and must reach the host's LM Studio (`python scripts/aider_native.py build`). BigCodeBench grades with network access to match the official harness. Everything else runs host-local with no Docker — without it, the Docker-backed code samples are recorded as skipped (excluded from correctness/token averages), never failed; use `py cli.py retry-failed --run-id N --only-skipped` to re-grade just the Docker-affected samples once Docker is back.
 - **An API endpoint** — LM Studio (`localhost:1234`), Ollama (`localhost:11434`), OpenAI, Groq, etc. 8 provider presets ship in the Connection tab.
 
 Without the frontend build, the API endpoints work but the browser UI will not load.
@@ -25,6 +25,8 @@ Without the frontend build, the API endpoints work but the browser UI will not l
 | `BENCHMAX_TELEMETRY_ENABLED` | `true` | Records per-run hardware telemetry (CPU/RAM/GPU/VRAM) every N seconds while a run is active. Set to `false` to disable without a code change |
 | `BENCHMAX_TELEMETRY_INTERVAL` | `5` | Seconds between run-telemetry samples; `0` disables sampling |
 | `BENCHMAX_TELEMETRY_MAX_SECONDS` | `21600` | Hard cap on sampler lifetime per run (6 h) so a stuck run cannot fill the disk |
+| `BENCHMAX_PAIR_BACKFILL` | `true` | At startup, score historical HumanEval runs with HumanEval+ by replaying their stored completions (no model calls; Docker required). Set to `false` to disable |
+| `BENCHMAX_DATASET_FETCH_TIMEOUT` | `3600` | Seconds allowed per dataset fetch script before the install is aborted (large downloads: LiveCodeBench, MMMU-Pro, BFCL, GAIA). Invalid/non-positive values fall back to the default |
 
 ## Per-run hardware telemetry
 
@@ -52,10 +54,18 @@ BenchMax runs benchmarks one at a time, never concurrently. Starting a second ru
 
 ## Storage
 
-- SQLite DB: `records/benchmax.db` (WAL mode) — runs, results, batch persistence.
+Paths depend on how you installed BenchMax. **Settings → Data → Show storage locations** resolves them for the running install and offers a copy button and an "Open folder" button for each real folder:
+
+| | Source checkout | Standalone `BenchMax.exe` |
+|---|---|---|
+| App files / built-in benchmarks | repo root, `backend/benchmarks/*.py` | compiled into the `.exe` (no loose files) |
+| Datasets | `data/` in the repo | `%LOCALAPPDATA%\BenchMax\data\` (full datasets), `%TEMP%\_MEIxxxx\data\` (bundled quick-test datasets, unpacked on each launch; also searched next to the `.exe` and in the launch folder) |
+| Custom benchmarks, secrets, logs, exports | `records/` in the repo | `%LOCALAPPDATA%\BenchMax\records\` |
+
+- SQLite DB: `records/benchmax.db` under the install's data root (WAL mode) — runs, results, batch persistence.
 - Logs: `records/*.log` (JSON + human-readable, rotated) plus `uvicorn` console output.
 - Generated exports (`run_*`/`batch_*`/`all_history_*`/`comparison_*` CSV/XLSX/JSON/MD) accumulate in `records/`; on startup BenchMax keeps only the 50 newest generated exports and prunes older ones (user files that don't match the generated naming pattern are never touched).
 
 ## Backup & restore
 
-Everything BenchMax knows lives in `records/benchmax.db` (source builds) or `%LOCALAPPDATA%\BenchMax\benchmax.db` (.exe builds). To back up: stop the server (`POST /api/shutdown` or Ctrl+C in the terminal), then copy `benchmax.db` plus the `-wal` / `-shm` sidecar files if present. To restore: stop the server, copy the files back, restart. Copying while the server is running can produce a corrupt backup, so always stop it first. There is no separate migration step — schema upgrades apply automatically on startup.
+Everything BenchMax knows lives in `records/benchmax.db` (source builds) or `%LOCALAPPDATA%\BenchMax\records\benchmax.db` (.exe builds). To back up: stop the server (`POST /api/shutdown` or Ctrl+C in the terminal), then copy `benchmax.db` plus the `-wal` / `-shm` sidecar files if present. To restore: stop the server, copy the files back, restart. Copying while the server is running can produce a corrupt backup, so always stop it first. There is no separate migration step — schema upgrades apply automatically on startup.

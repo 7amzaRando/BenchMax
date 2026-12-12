@@ -398,8 +398,18 @@ def save_custom_benchmark(doc) -> dict:
         if len(blob) > MAX_BYTES:
             raise ValidationError([f"serialized definition is {len(blob):,} bytes — maximum is {MAX_BYTES:,}"])
         tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-        tmp.write_bytes(blob)
-        os.replace(tmp, path)
+        try:
+            tmp.write_bytes(blob)
+            os.replace(tmp, path)
+        except BaseException:
+            # A failed write/replace (disk full, permissions, interrupt) must
+            # not leave a hidden .tmp file behind; on success os.replace has
+            # already consumed it, so this cleanup only runs on failure.
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+            raise
         _dir_cache["ts"] = 0.0  # force rescan so the save is visible immediately
     logger.info("Saved custom benchmark '%s' (%d samples)", normalized["name"], len(normalized["samples"]))
     return normalized

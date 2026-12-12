@@ -171,3 +171,6 @@ records/queue_status_updates.txt
 # GAIA validation attachments (license-gated, not redistributable)
 data/gaia_attachments/
 
+
+# Aider-native benchmark checkouts (vendored upstream repos, not source)
+.aider-bench/

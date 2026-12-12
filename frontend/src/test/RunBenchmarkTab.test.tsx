@@ -6,6 +6,7 @@ import { BenchMaxProvider, useApp } from '@/lib/context'
 import {
   getBenchmarks, getRunStatus, startRun, startBatch, startModelQueue,
   checkRunReadiness, installAllDatasets, downloadRuntimes, type PollResponse,
+  type ModelMetadata,
 } from '@/lib/api'
 
 // Partial mock: keep the real typed accessors used by the page, mock only I/O.
@@ -41,12 +42,12 @@ function renderWithProvider(ui: React.ReactElement) { return render(<BenchMaxPro
 
 // Start is disabled until connected; tests that click Start render inside a
 // wrapper that marks the connection live on mount.
-function renderConnected(ui: React.ReactElement, models = ['test-model']) {
+function renderConnected(ui: React.ReactElement, models = ['test-model'], metadata: Record<string, ModelMetadata> = {}) {
   function Boot() {
     const { dispatch } = useApp()
     useEffect(() => {
-      dispatch({ type: 'SET_CONNECTION', payload: { connected: true, models, selectedModel: models[0] } })
-    }, [dispatch, models])
+      dispatch({ type: 'SET_CONNECTION', payload: { connected: true, models, selectedModel: models[0], metadata } })
+    }, [dispatch, models, metadata])
     return <>{ui}</>
   }
   return render(<BenchMaxProvider><Boot /></BenchMaxProvider>)
@@ -90,6 +91,15 @@ describe('RunBenchmarkTab — unified composer', () => {
   it('shows Not connected when not connected', () => {
     renderWithProvider(<RunBenchmarkTab />)
     expect(screen.getByText('Not connected')).toBeInTheDocument()
+  })
+
+  it('shows quantization and loaded context from provider metadata', async () => {
+    renderConnected(<RunBenchmarkTab />, ['test-model'], {
+      'test-model': { quantization: 'Q5_K_M', loaded_context_length: 65536, max_context_length: 262144 },
+    })
+    expect((await screen.findAllByText('Q5_K_M')).length).toBeGreaterThan(0)
+    expect(screen.getByText('ctx 65536')).toBeInTheDocument()
+    expect(screen.getAllByTitle('Quantization reported by the provider').length).toBeGreaterThan(0)
   })
 
   it('shows a partial-Docker badge for the selected benchmark', async () => {

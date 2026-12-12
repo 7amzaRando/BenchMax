@@ -31,6 +31,15 @@ from backend.config import SANDBOX_USE_DOCKER
 
 logger = logging.getLogger(__name__)
 
+
+class SandboxUnavailableError(RuntimeError):
+    """Docker/sandbox infrastructure is unavailable.
+
+    Only this error means a sample should be SKIPPED. Any other RuntimeError
+    from the sandbox is a grading/execution failure and must count as an
+    incorrect sample, never be excluded from the accuracy denominator.
+    """
+
 # Last sandbox execution's metadata, threaded through to the benchmark's
 # scoring_details without changing every exported check_*() signature.
 _sandbox_meta_local = threading.local()
@@ -91,14 +100,14 @@ def _run_child_in_sandbox(target_func, args, timeout, block_network):
 
     if not (SANDBOX_USE_DOCKER and DOCKER_AVAILABLE):
         _cleanup_dir(tmpdir)
-        raise RuntimeError(
+        raise SandboxUnavailableError(
             "Docker is required for code execution but SANDBOX_USE_DOCKER is disabled "
             "or Docker is not installed. Enable Docker or set SANDBOX_USE_DOCKER=True in config.py."
         )
 
     if not docker_daemon_running():
         _cleanup_dir(tmpdir)
-        raise RuntimeError(
+        raise SandboxUnavailableError(
             "Docker daemon is not running. Start Docker Desktop or the Docker Engine "
             "before running code-execution benchmarks (HumanEval, BigCodeBench, LiveCodeBench)."
         )
@@ -141,6 +150,15 @@ def _run_child_in_sandbox(target_func, args, timeout, block_network):
         result = run_in_container(config, tmpdir, timeout, block_network, meta_out=meta)
         return result
     except Exception as e:
+        msg = str(e)
+        # Mid-run infrastructure loss (image/daemon/engine gone) still means
+        # "never graded" → skip. Grading/result errors stay regular failures.
+        if ("docker image not available" in msg.lower()
+                or "daemon" in msg.lower()
+                or "cannot start containers" in msg.lower()
+                or "engine" in msg.lower()):
+            raise SandboxUnavailableError(
+                f"Docker execution failed for {executor_name}: {e}") from e
         raise RuntimeError(f"Docker execution failed for {executor_name}: {e}") from e
     finally:
         _sandbox_meta_local.meta = meta
@@ -204,14 +222,14 @@ def check_correctness_humaneval_plus(
     skipped, never as a wrong answer).
     """
     if not (SANDBOX_USE_DOCKER and DOCKER_AVAILABLE):
-        raise RuntimeError(
+        raise SandboxUnavailableError(
             "Docker is required for HumanEval+ grading but SANDBOX_USE_DOCKER is disabled "
             "or Docker is not installed."
         )
     if not docker_daemon_running():
-        raise RuntimeError("Docker daemon is not running; HumanEval+ cannot be graded.")
+        raise SandboxUnavailableError("Docker daemon is not running; HumanEval+ cannot be graded.")
     if not ensure_image():
-        raise RuntimeError("benchmax-sandbox image is not available; rebuild with build.bat.")
+        raise SandboxUnavailableError("benchmax-sandbox image is not available; rebuild with build.bat.")
 
     # Expected outputs are computed from trusted code on the host and may
     # contain tuples/dicts/floats — pickle preserves types exactly.
@@ -399,14 +417,14 @@ def check_correctness_aider(sample, edited_code, timeout=300) -> Dict[str, Any]:
 
     if not (SANDBOX_USE_DOCKER and DOCKER_AVAILABLE):
         _cleanup_dir(tmpdir)
-        raise RuntimeError(
+        raise SandboxUnavailableError(
             "Docker is required for Aider Polyglot but SANDBOX_USE_DOCKER is disabled "
             "or Docker is not installed. Enable Docker or set SANDBOX_USE_DOCKER=True in config.py."
         )
 
     if not docker_daemon_running():
         _cleanup_dir(tmpdir)
-        raise RuntimeError(
+        raise SandboxUnavailableError(
             "Docker daemon is not running. Start Docker Desktop or the Docker Engine "
             "before running Aider Polyglot."
         )

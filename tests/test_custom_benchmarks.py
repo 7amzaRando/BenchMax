@@ -172,6 +172,18 @@ class TestSaveListGetDelete:
         assert exc.value.errors
         assert list(custom_root.glob("*.json")) == []
 
+    def test_save_failure_leaves_no_temp_file(self, custom_root, monkeypatch):
+        from backend.ops import custom as cmod
+
+        def broken_replace(_src, _dst):
+            raise OSError("disk full")
+
+        monkeypatch.setattr(cmod.os, "replace", broken_replace)
+        with pytest.raises(OSError, match="disk full"):
+            _save()
+        # Neither the definition nor its hidden .tmp scratch may survive.
+        assert list(custom_root.iterdir()) == []
+
     def test_delete(self, custom_root):
         _save()
         from backend.ops.custom import delete_custom_benchmark, get_custom_benchmark

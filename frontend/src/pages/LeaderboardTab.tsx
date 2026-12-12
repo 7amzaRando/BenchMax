@@ -188,7 +188,7 @@ export default function LeaderboardTab({ onDelete }: { onDelete?: () => void }) 
               const models=[...new Set(entries.filter(e=> e.Benchmark===trendBenchmark && e.Date && (!hideQuickTests || !e.QuickTest)).map(e=>e.Model))]
               if(!models.length) return <div className="text-sm text-muted-foreground text-center pt-10">No data for this benchmark.</div>
               const grouped:Record<string,number[]>={}; entries.filter(e=> e.Benchmark===trendBenchmark && e.Date && (!hideQuickTests || !e.QuickTest)).forEach(e=>{ const acc=parseFloat(String(e.Accuracy).replace(/[^0-9.-]/g,'')); if(!isNaN(acc)){ if(!grouped[e.Model]) grouped[e.Model]=[]; grouped[e.Model].push(acc)}})
-              const barData=Object.entries(grouped).map(([model,vals])=>({ Model: model.length>18? model.slice(0,18)+'…': model, AccuracyNum: Math.round((vals.reduce((a,b)=>a+b,0)/vals.length)*10)/10}))
+              const barData=Object.entries(grouped).map(([model,vals])=>({ Model: model.length>18? model.slice(0,18)+'…': model, AccuracyNum: Math.round((vals.reduce((a,b)=>a+b,0)/vals.length)*100)/100}))
               return <ResponsiveContainer width="100%" height="100%"><BarChart data={barData}><CartesianGrid strokeDasharray="3 3" stroke="var(--chart-grid)" /><XAxis dataKey="Model" stroke="var(--chart-axis)" fontSize={11} /><YAxis stroke="var(--chart-axis)" fontSize={11} domain={[0,100]} /><Tooltip /><Legend /><Bar isAnimationActive={!REDUCED_MOTION} dataKey="AccuracyNum" name="Accuracy %" fill="var(--chart-category)" /></BarChart></ResponsiveContainer>
             })() : <div className="text-sm text-muted-foreground text-center pt-10">Select a model to see accuracy over time, or a benchmark to compare models.</div>}
           </CardContent>

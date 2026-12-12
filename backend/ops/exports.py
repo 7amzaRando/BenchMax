@@ -1,5 +1,6 @@
 """File exports (CSV/JSON/XLSX/markdown), Trusted Cards, and diffs."""
 
+import csv
 import html as html_mod
 import json
 import logging
@@ -7,8 +8,10 @@ import os
 import re
 import statistics
 import time
+from contextlib import contextmanager
 
 import pandas as pd
+from sqlalchemy import or_
 
 from backend.config import AGGREGATE_TASK_IDS, ROOT
 from backend.database import Run, Result, get_db
@@ -20,6 +23,7 @@ from backend.ops.stats import (
     _add_scoring_columns,
     _compute_result_stats,
     _compute_run_stats_sql,
+    _scoring_details_of,
     get_anti_loop,
 )
 from backend.ops.reads import load_cross_comparison, load_history, load_leaderboard
@@ -122,6 +126,26 @@ def _run_params_for_export(run) -> dict:
 _AGGREGATE_TASK_IDS = AGGREGATE_TASK_IDS
 
 
+def _export_sample_meta(r) -> str:
+    """sample_meta JSON for exports, without the duplicated request payload.
+
+    ``request_messages`` repeats the prompt/response text that already has its
+    own columns and dominates the blob's size (an agentic run embeds its whole
+    tool history), so it is replaced by an explicit marker; the full value
+    stays in ``results.sample_meta_json`` and the Sample Inspector.
+    """
+    meta = getattr(r, "get_meta", lambda: {})()
+    if isinstance(meta, dict):
+        meta = dict(meta)
+        messages = meta.get("request_messages")
+        if messages:
+            meta["request_messages"] = (
+                f"[omitted from export: {len(messages)} message(s); "
+                "see results.sample_meta_json or the Sample Inspector]"
+            )
+    return json.dumps(meta, default=str)
+
+
 def _result_to_export_dict(r, run=None) -> dict:
     row = {
         "run_id": r.run_id,
@@ -140,7 +164,7 @@ def _result_to_export_dict(r, run=None) -> dict:
         "finish_reason": getattr(r, "finish_reason", None) or "",
         "error_category": getattr(r, "error_category", None) or "",
         "attempt_index": getattr(r, "attempt_index", 0) or 0,
-        "sample_meta": json.dumps(getattr(r, "get_meta", lambda: {})(), default=str),
+        "sample_meta": _export_sample_meta(r),
     }
     if run is not None:
         row.update(_run_params_for_export(run))
@@ -182,22 +206,95 @@ def prune_old_exports(keep: int = _EXPORT_KEEP) -> int:
     return removed
 
 
+def _prune_after_write() -> None:
+    """Reap old exports after every write, not only at startup.
+
+    A long-lived server would otherwise accumulate files without bound.
+    Pruning must never fail the export that triggered it.
+    """
+    try:
+        prune_old_exports()
+    except Exception:
+        logger.debug("Post-export prune failed", exc_info=True)
+
+
+@contextmanager
+def _atomic_write(path):
+    """Write ``path`` atomically through a sibling ``.part`` file.
+
+    The ``.part`` suffix deliberately does not match ``_EXPORT_FILE_RE``, so a
+    crash or a disk-full failure mid-write can never leave a truncated file
+    that the pruner or the storage overview mistakes for a finished export.
+    """
+    tmp = path.with_name(path.name + ".part")
+    try:
+        yield tmp
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
+
+
+def _xlsx_cell_value(value):
+    """Convert one cell to a type openpyxl can write (native Python scalars).
+
+    Row-by-row conversion avoids the second full DataFrame the old
+    ``df.map(_xlsx_safe_cell)`` built. NumPy/pandas scalars are unwrapped to
+    their Python equivalents; missing values become empty cells (None).
+    """
+    value = _xlsx_safe_cell(value)
+    if value is None or value is pd.NaT:
+        return None
+    if isinstance(value, pd.Timestamp):
+        return value.to_pydatetime()
+    item = getattr(value, "item", None)  # NumPy scalar -> Python scalar
+    if callable(item) and not isinstance(value, (str, bytes)):
+        try:
+            value = item()
+        except (ValueError, AttributeError):
+            pass
+    if isinstance(value, float) and pd.isna(value):
+        return None
+    return value
+
+
+def _write_xlsx(path, df: pd.DataFrame) -> None:
+    """Stream ``df`` into ``path`` in openpyxl write-only mode.
+
+    Write-only mode keeps only the current row in memory, so very large
+    exports do not pay for a full sanitized copy of the frame plus the whole
+    workbook at once.
+    """
+    from openpyxl import Workbook
+
+    wb = Workbook(write_only=True)
+    ws = wb.create_sheet()
+    ws.append([_xlsx_safe_cell(str(col)) for col in df.columns])
+    for row in df.itertuples(index=False, name=None):
+        ws.append([_xlsx_cell_value(cell) for cell in row])
+    wb.save(path)
+
+
 def _export_dataframe(df: pd.DataFrame, prefix: str, fmt: str) -> tuple[str | None, str]:
-    os.makedirs(ROOT / "records", exist_ok=True)
+    records = ROOT / "records"
+    os.makedirs(records, exist_ok=True)
     ts = time.strftime("%Y%m%d_%H%M%S")
     if fmt == "CSV":
-        path = ROOT / "records" / f"{prefix}_{ts}.csv"
-        df.map(_csv_safe_cell).to_csv(path, index=False)
-        return str(path), f"Exported to {path.name}"
+        path = records / f"{prefix}_{ts}.csv"
+        with _atomic_write(path) as tmp:
+            df.map(_csv_safe_cell).to_csv(tmp, index=False)
     elif fmt == "JSON":
-        path = ROOT / "records" / f"{prefix}_{ts}.json"
-        df.to_json(path, orient="records", indent=2)
-        return str(path), f"Exported to {path.name}"
+        path = records / f"{prefix}_{ts}.json"
+        with _atomic_write(path) as tmp:
+            df.to_json(tmp, orient="records", indent=2)
     elif fmt == "XLSX":
-        path = ROOT / "records" / f"{prefix}_{ts}.xlsx"
-        safe_df = df.map(_xlsx_safe_cell)
+        path = records / f"{prefix}_{ts}.xlsx"
         try:
-            safe_df.to_excel(path, index=False, engine="openpyxl")
+            with _atomic_write(path) as tmp:
+                _write_xlsx(tmp, df)
         except Exception as e:
             from openpyxl.utils.exceptions import IllegalCharacterError
             if not isinstance(e, IllegalCharacterError):
@@ -205,11 +302,127 @@ def _export_dataframe(df: pd.DataFrame, prefix: str, fmt: str) -> tuple[str | No
             # Pre-strip should make this unreachable — degrade to CSV rather
             # than 500 the export.
             logger.warning("XLSX export hit an illegal character after sanitizing; falling back to CSV", exc_info=True)
-            csv_path = ROOT / "records" / f"{prefix}_{ts}.csv"
-            safe_df.map(_csv_safe_cell).to_csv(csv_path, index=False)
-            return str(csv_path), f"XLSX failed (illegal characters) — exported CSV as {csv_path.name}"
-        return str(path), f"Exported to {path.name}"
-    return None, f"Unsupported format: {fmt}"
+            path = records / f"{prefix}_{ts}.csv"
+            with _atomic_write(path) as tmp:
+                df.map(_csv_safe_cell).to_csv(tmp, index=False)
+            _prune_after_write()
+            return str(path), f"XLSX failed (illegal characters) — exported CSV as {path.name}"
+    else:
+        return None, f"Unsupported format: {fmt}"
+    _prune_after_write()
+    return str(path), f"Exported to {path.name}"
+
+
+_EXPORT_PAGE = 200  # rows fetched per batch while streaming an export
+
+
+def _export_result_query(db, run_ids):
+    """Result rows for export in stored order, aggregate rows excluded.
+
+    NULL task ids are kept (the old in-Python filter did), so the SQL filter
+    is the exact equivalent of ``r.task_id not in _AGGREGATE_TASK_IDS``.
+    """
+    query = db.query(Result).filter(Result.run_id.in_(run_ids))
+    query = (query.order_by(Result.id) if len(run_ids) == 1
+             else query.order_by(Result.run_id, Result.id))
+    return query.filter(
+        or_(Result.task_id.is_(None), Result.task_id.notin_(_AGGREGATE_TASK_IDS))
+    )
+
+
+# Fixed row shape of _result_to_export_dict (before run-level and scoring
+# columns). Kept adjacent to that function; a regression test pins the order.
+_RESULT_EXPORT_BASE_COLUMNS = (
+    "run_id", "task_id", "correct", "elapsed_time", "tps", "ttft",
+    "prompt_tokens", "thinking_tokens", "response_tokens", "error_message",
+    "prompt", "raw_response", "extracted_code", "finish_reason",
+    "error_category", "attempt_index", "sample_meta",
+)
+_RUN_EXPORT_PARAM_COLUMNS = (
+    "model", "benchmark", "run_status", "temperature", "max_tokens",
+    "system_prompt", "quick_test", "repetition_detection_off",
+    "context_length", "api_url", "batch_id", "detection_off", "queued_at",
+    "started_at", "ended_at", "termination_reason", "failed_at_index",
+    "error_class", "run_meta",
+)
+
+
+def _scoring_keys(details) -> tuple:
+    """Keys of a stored scoring_details value (JSON text or dict)."""
+    if isinstance(details, str):
+        try:
+            details = json.loads(details)
+        except ValueError:
+            return ()
+    return tuple(details) if isinstance(details, dict) else ()
+
+
+def _result_export_columns(query) -> list[str]:
+    """Header order for a streamed result export.
+
+    Mirrors what ``pd.DataFrame(rows)`` produced: the fixed row shape first,
+    then each scoring_details key on first appearance. Only the small
+    scoring_details column is read here, never prompt/response text.
+    """
+    columns = list(_RESULT_EXPORT_BASE_COLUMNS) + list(_RUN_EXPORT_PARAM_COLUMNS)
+    seen = set(columns)
+    for (details,) in query.with_entities(Result.scoring_details).yield_per(1000):
+        for key in _scoring_keys(details):
+            if key not in seen:
+                seen.add(key)
+                columns.append(key)
+    return columns
+
+
+def _write_csv_rows(fh, columns, rows) -> int:
+    writer = csv.DictWriter(fh, fieldnames=columns, extrasaction="ignore")
+    writer.writeheader()
+    count = 0
+    for row in rows:
+        writer.writerow({c: _csv_safe_cell(row.get(c)) for c in columns})
+        count += 1
+    return count
+
+
+def _write_json_rows(fh, rows) -> int:
+    fh.write("[\n")
+    count = 0
+    for row in rows:
+        if count:
+            fh.write(",\n")
+        fh.write("  " + json.dumps(row, default=str, ensure_ascii=False))
+        count += 1
+    fh.write("\n]\n")
+    return count
+
+
+def _export_result_stream(db, run_ids, run_by_id, prefix, fmt) -> tuple[str | None, str]:
+    """Stream one run's/batch's result rows straight to disk (CSV/JSON).
+
+    A full Result row can carry a megabyte of prompt/response text; loading
+    every row into a list and then a DataFrame held the whole run in memory.
+    Here only one row (plus the discovered header) is alive at a time.
+    """
+    if fmt not in ("CSV", "JSON"):
+        return None, f"Unsupported format: {fmt}"
+    query = _export_result_query(db, run_ids)
+    if query.count() == 0:
+        return None, "No results to export."
+    columns = _result_export_columns(query)
+    records = ROOT / "records"
+    os.makedirs(records, exist_ok=True)
+    ts = time.strftime("%Y%m%d_%H%M%S")
+    path = records / f"{prefix}_{ts}.{fmt.lower()}"
+    rows = (_result_to_export_dict(r, run_by_id.get(r.run_id))
+            for r in query.yield_per(_EXPORT_PAGE))
+    with _atomic_write(path) as tmp:
+        with open(tmp, "w", encoding="utf-8", newline="") as fh:
+            if fmt == "CSV":
+                _write_csv_rows(fh, columns, rows)
+            else:
+                _write_json_rows(fh, rows)
+    _prune_after_write()
+    return str(path), f"Exported to {path.name}"
 
 
 def export_results(run_id_str: str, format_type: str) -> tuple[str | None, str]:
@@ -222,13 +435,7 @@ def export_results(run_id_str: str, format_type: str) -> tuple[str | None, str]:
         run = db.query(Run).filter(Run.id == run_id).first()
         if not run:
             return None, "Run not found."
-        results = [r for r in db.query(Result).filter(Result.run_id == run_id).order_by(Result.id).all()
-                   if r.task_id not in _AGGREGATE_TASK_IDS]
-        rows = [_result_to_export_dict(r, run) for r in results]
-        if not rows:
-            return None, "No results to export."
-        df = pd.DataFrame(rows)
-        return _export_dataframe(df, f"run_{run_id}", format_type)
+        return _export_result_stream(db, [run_id], {run_id: run}, f"run_{run_id}", format_type)
 
 
 def export_batch_results(batch_id: str, format_type: str) -> tuple[str | None, str]:
@@ -240,15 +447,8 @@ def export_batch_results(batch_id: str, format_type: str) -> tuple[str | None, s
         if not runs:
             return None, "Batch not found."
         run_by_id = {r.id: r for r in runs}
-        results = [r for r in db.query(Result).filter(
-            Result.run_id.in_([r.id for r in runs])
-        ).order_by(Result.run_id, Result.id).all() if r.task_id not in _AGGREGATE_TASK_IDS]
-        rows = [_result_to_export_dict(r, run_by_id.get(r.run_id)) for r in results]
-        if not rows:
-            return None, "No results to export."
-        df = pd.DataFrame(rows)
         safe_bid = "".join(ch for ch in batch_id[:8] if ch.isalnum() or ch in ("-", "_")) or "batch"
-        return _export_dataframe(df, f"batch_{safe_bid}", format_type)
+        return _export_result_stream(db, list(run_by_id), run_by_id, f"batch_{safe_bid}", format_type)
 
 
 def export_all_history(format_type: str = "CSV") -> tuple[str | None, str]:
@@ -423,7 +623,9 @@ def export_run_markdown(run_id_str: str) -> tuple[str | None, str]:
         os.makedirs(ROOT / "records", exist_ok=True)
         ts = time.strftime("%Y%m%d_%H%M%S")
         path = ROOT / "records" / f"run_{run_id}_{ts}.md"
-        path.write_text(md_content, encoding="utf-8")
+        with _atomic_write(path) as tmp:
+            tmp.write_text(md_content, encoding="utf-8")
+        _prune_after_write()
         return str(path), f"Exported to {path.name}"
 
 
@@ -469,61 +671,64 @@ def export_all_history_markdown() -> tuple[str | None, str]:
             f"{resp} | {duration} | {date} | {notes} |"
         )
 
-    lines.append("")
-    with get_db() as db:
-        for _, row in df.iterrows():
-            try:
-                rid = int(row.get("Run ID"))
-            except (TypeError, ValueError):
-                continue
-            run = db.query(Run).filter(Run.id == rid).first()
-            if not run:
-                continue
-            cfg = _run_params_for_export(run)
-            results = [r for r in db.query(Result).filter(Result.run_id == rid).order_by(Result.id).all()
-                       if r.task_id not in _AGGREGATE_TASK_IDS]
-            stats = _compute_result_stats(results)
-            failed = [r for r in results if not r.correct]
-            lines.append(f"## Run #{_md_line(rid)} — {_md_line(run.model_name)} / {_md_line(run.benchmark_name)}")
-            lines.append("")
-            lines.append(
-                f"Status `{run.status}` · Accuracy **{stats['accuracy']}%** "
-                f"({stats['correct']}/{stats['total']}) · Avg TPS {stats['avg_tps']} · "
-                f"Avg TTFT {stats['avg_ttft']}s · Avg Prompt TPS {stats['avg_prompt_tps']} · "
-                f"Tokens {stats['total_tk']:,} (think {stats['think_tk']:,}, "
-                f"resp {stats['resp_tk']:,})"
-            )
-            lines.append("")
-            lines.append(
-                f"Temperature `{_md_line(cfg['temperature']) if cfg['temperature'] != '' else 'default'}` · "
-                f"Max tokens `{_md_line(cfg['max_tokens']) if cfg['max_tokens'] != '' else 'default'}` · "
-                f"Quick test `{_md_line(cfg['quick_test'])}` · "
-                f"Repetition detection off `{_md_line(cfg['repetition_detection_off'])}` · "
-                f"Context `{_md_line(cfg['context_length']) if cfg['context_length'] != '' else '—'}` · "
-                f"Batch `{_md_line(cfg['batch_id'] or '—')}`"
-            )
-            lines.append("")
-            if cfg["system_prompt"]:
-                lines.append(f"System prompt: {_md_line(cfg['system_prompt'])}")
-                lines.append("")
-            if run.notes:
-                lines.append(f"Notes: {_md_line(run.notes)}")
-                lines.append("")
-            if failed:
-                lines.append(f"Failed samples ({len(failed)}):")
-                lines.append("")
-                for r in failed:
-                    err = _md_line((r.error_message or "wrong answer")[:200])
-                    lines.append(f"- **{_md_line(r.task_id or 'unknown')}**: {err}")
-                lines.append("")
-
-    lines.extend(["---", "*Generated by BenchMax*"])
-
-    md_content = "\n".join(lines)
     os.makedirs(ROOT / "records", exist_ok=True)
     ts = time.strftime("%Y%m%d_%H%M%S")
     path = ROOT / "records" / f"all_history_{ts}.md"
-    path.write_text(md_content, encoding="utf-8")
+    with _atomic_write(path) as tmp:
+        with open(tmp, "w", encoding="utf-8") as fh:
+            fh.write("\n".join(lines) + "\n\n")
+            with get_db() as db:
+                for _, row in df.iterrows():
+                    try:
+                        rid = int(row.get("Run ID"))
+                    except (TypeError, ValueError):
+                        continue
+                    run = db.query(Run).filter(Run.id == rid).first()
+                    if not run:
+                        continue
+                    cfg = _run_params_for_export(run)
+                    results = [r for r in db.query(Result).filter(Result.run_id == rid).order_by(Result.id).all()
+                               if r.task_id not in _AGGREGATE_TASK_IDS]
+                    stats = _compute_result_stats(results)
+                    failed = [r for r in results if not r.correct]
+                    # One run's section at a time -- never the whole history.
+                    section = [
+                        f"## Run #{_md_line(rid)} — {_md_line(run.model_name)} / {_md_line(run.benchmark_name)}",
+                        "",
+                        (
+                            f"Status `{run.status}` · Accuracy **{stats['accuracy']}%** "
+                            f"({stats['correct']}/{stats['total']}) · Avg TPS {stats['avg_tps']} · "
+                            f"Avg TTFT {stats['avg_ttft']}s · Avg Prompt TPS {stats['avg_prompt_tps']} · "
+                            f"Tokens {stats['total_tk']:,} (think {stats['think_tk']:,}, "
+                            f"resp {stats['resp_tk']:,})"
+                        ),
+                        "",
+                        (
+                            f"Temperature `{_md_line(cfg['temperature']) if cfg['temperature'] != '' else 'default'}` · "
+                            f"Max tokens `{_md_line(cfg['max_tokens']) if cfg['max_tokens'] != '' else 'default'}` · "
+                            f"Quick test `{_md_line(cfg['quick_test'])}` · "
+                            f"Repetition detection off `{_md_line(cfg['repetition_detection_off'])}` · "
+                            f"Context `{_md_line(cfg['context_length']) if cfg['context_length'] != '' else '—'}` · "
+                            f"Batch `{_md_line(cfg['batch_id'] or '—')}`"
+                        ),
+                        "",
+                    ]
+                    if cfg["system_prompt"]:
+                        section.append(f"System prompt: {_md_line(cfg['system_prompt'])}")
+                        section.append("")
+                    if run.notes:
+                        section.append(f"Notes: {_md_line(run.notes)}")
+                        section.append("")
+                    if failed:
+                        section.append(f"Failed samples ({len(failed)}):")
+                        section.append("")
+                        for r in failed:
+                            err = _md_line((r.error_message or "wrong answer")[:200])
+                            section.append(f"- **{_md_line(r.task_id or 'unknown')}**: {err}")
+                        section.append("")
+                    fh.write("\n".join(section) + "\n")
+            fh.write("---\n*Generated by BenchMax*\n")
+    _prune_after_write()
     return str(path), f"Exported to {path.name}"
 
 
@@ -533,6 +738,15 @@ def _fmt_ctx_k(n) -> str:
         return f"{int(round(int(n) / 1000))}k"
     except Exception:
         return "?"
+
+
+def _card_quant(value) -> str:
+    """Normalize LM Studio quantization: v0 string or v1 {name, bits} object."""
+    if isinstance(value, dict):
+        value = value.get("name")
+    if isinstance(value, str) and value.strip():
+        return value.strip()
+    return ""
 
 
 async def _query_card_model_info(client, model_id: str) -> tuple[dict, dict]:
@@ -564,8 +778,10 @@ def build_trusted_card(run_id: int) -> dict:
     """Build a copy-paste Trusted Card block for a single run.
 
     Model specs are queried live from LM Studio (best effort — falls back
-    to '?' when offline); score/timing come from stored results; hardware
-    is this machine's current telemetry + OS string.
+    to '?' when offline), except quantization: the value captured at run
+    start wins so a historical card stays accurate after a model is
+    unloaded or re-quantized. Score/timing come from stored results;
+    hardware is this machine's current telemetry + OS string.
     """
     from backend.ops.errors import RunNotFoundError
 
@@ -574,6 +790,7 @@ def build_trusted_card(run_id: int) -> dict:
         if not run:
             raise RunNotFoundError(run_id)
         stats = _compute_run_stats_sql(db, run_id)
+        stored_meta = run.get_meta() or {}
         params = run.get_parameters()
         api_url = params.get("api_url") or "http://127.0.0.1:1234/v1"
         api_key = params.get("api_key") or ""
@@ -601,7 +818,7 @@ def build_trusted_card(run_id: int) -> dict:
 
     # Live model specs (best effort)
     display_name, publisher, arch = model_id, "?", "?"
-    quant, size_gb, max_ctx, loaded_ctx = "?", "?", None, None
+    size_gb, max_ctx, loaded_ctx = "?", None, None
     v0, v1e = {}, None
     try:
         client = _make_client(api_url, api_key)
@@ -617,8 +834,6 @@ def build_trusted_card(run_id: int) -> dict:
             display_name = v1e.get("display_name") or model_id
             publisher = v1e.get("publisher") or v0.get("publisher", "?") or "?"
             arch = v1e.get("architecture") or v0.get("arch", "?") or "?"
-            q = v1e.get("quantization") or {}
-            quant = q.get("name") or v0.get("quantization", "?") or "?"
             sb = v1e.get("size_bytes")
             if sb:
                 try:
@@ -634,12 +849,16 @@ def build_trusted_card(run_id: int) -> dict:
         elif v0:
             publisher = v0.get("publisher", "?") or "?"
             arch = v0.get("arch", "?") or "?"
-            quant = v0.get("quantization", "?") or "?"
             max_ctx = v0.get("max_context_length")
     except Exception as e:
         logger.debug(f"card model lookup failed: {e}")
+    # Stored value first: it describes the file actually used by this run.
+    quant = (_card_quant(stored_meta.get("model_quantization"))
+             or _card_quant((v1e or {}).get("quantization"))
+             or _card_quant(v0.get("quantization")) or "?")
     if loaded_ctx is None:
-        loaded_ctx = v0.get("loaded_context_length") or max_ctx
+        loaded_ctx = (v0.get("loaded_context_length")
+                      or stored_meta.get("context_length_loaded") or max_ctx)
 
     # Hardware (current machine)
     try:

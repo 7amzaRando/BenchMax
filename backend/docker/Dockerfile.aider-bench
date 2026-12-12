@@ -1,0 +1,86 @@
+# Aider-native benchmark image.
+#
+# Runs Aider's OWN polyglot benchmark harness (aider/benchmark/benchmark.py)
+# instead of BenchMax's reimplementation, so the score is directly comparable
+# to a standalone Aider Polyglot run.
+#
+# Built on top of the BenchMax sandbox image, which already provides all six
+# language toolchains (g++, JDK, Node 22, Go 1.22, Rust 1.75, Python 3.11), so
+# this layer only adds what upstream's harness needs on top:
+#   - cmake / boost / tbb      (the C++ exercises' CMakeLists.txt)
+#   - pytest                  (upstream's Python test command)
+#   - /npm-install            (node_modules + package-lock.json that
+#                              benchmark/npm-test.sh symlinks into exercises)
+#   - an isolated aider venv   (keeps the sandbox's pinned packages intact)
+#   - a writable GRADLE_HOME   (the Java exercises run ./gradlew test)
+#
+# Build (from the repo root, context = repo root):
+#   docker build -t benchmax-aider-bench -f backend/docker/Dockerfile.aider-bench .
+#
+# The vendored checkouts under .aider-bench/ are mounted at run time by
+# scripts/aider_native.py; the aider source is also baked here so the venv can
+# be installed at build time (a run-time mount shadows it with the same tree).
+
+FROM benchmax-sandbox:latest
+
+USER root
+
+# ── C++ exercise dependencies (upstream benchmark/Dockerfile installs these) ──
+# Only the Boost pieces the exercises actually use: header-only components
+# (libboost-dev) plus the one linked library (date_time) and TBB. Dropping
+# libboost-all-dev saves ~700 MB of compiled libraries nothing links.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    cmake \
+    libboost-dev \
+    libboost-date-time-dev \
+    libtbb-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+# ── pytest: upstream runs the Python exercises with plain `pytest` ───────────
+RUN pip install --no-cache-dir pytest
+
+# ── JS dependencies: benchmark/npm-test.sh symlinks these into the exercise ──
+# Mirrors upstream's /npm-install (Node 22 here vs 20 upstream).
+RUN mkdir -p /npm-install && cd /npm-install && npm init -y >/dev/null && \
+    npm install \
+        jest@29.7.0 \
+        @babel/core@7.25.2 \
+        @exercism/babel-preset-javascript@0.2.1 \
+        babel-jest@29.6.4 \
+        core-js@3.37.1 \
+    && npm cache clean --force
+
+# ── aider in its own venv (never touch the sandbox's pinned packages) ────────
+# The source is baked for the build-time install; at run time the same
+# checkout is mounted over /aider, and the editable install resolves to it.
+COPY .aider-bench/aider /aider
+RUN python -m venv /opt/aider-venv && \
+    /opt/aider-venv/bin/pip install --no-cache-dir --upgrade pip && \
+    SETUPTOOLS_SCM_PRETEND_VERSION=0.0.0 \
+    /opt/aider-venv/bin/pip install --no-cache-dir -e "/aider" \
+        pandas lox gitpython importlib-resources typer python-dotenv rich matplotlib imgcat
+
+# Gradle home must be writable by the unprivileged runtime user.
+ENV GRADLE_USER_HOME=/opt/gradle
+RUN mkdir -p /opt/gradle && \
+    chown -R appuser:appuser /opt/gradle /npm-install && \
+    git config --system --add safe.directory /aider
+
+# Prewarm Gradle (distribution + JUnit/AssertJ deps) so the first Java exercise
+# in a run doesn't spend its 180s test timeout downloading. The cache lives in
+# /opt/gradle, shared by every exercise.
+COPY --chown=appuser:appuser .aider-bench/polyglot-benchmark/java/exercises/practice/affine-cipher /opt/prewarm/affine-cipher
+RUN chmod +x /opt/prewarm/affine-cipher/gradlew
+USER appuser
+# Prewarm against the exercise's own example solution so the Gradle test task
+# (and its JUnit runtime deps) actually run and populate the cache.
+RUN cd /opt/prewarm/affine-cipher && \
+    python -c "import json,shutil;c=json.load(open('.meta/config.json'));[shutil.copy(e,s) for s,e in zip(c['files']['solution'],c['files']['example'])]" && \
+    (./gradlew --no-daemon test || true)
+USER root
+RUN rm -rf /opt/prewarm
+
+ENV PATH="/opt/aider-venv/bin:${PATH}"
+
+USER appuser
+WORKDIR /aider
