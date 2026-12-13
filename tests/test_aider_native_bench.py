@@ -154,6 +154,7 @@ class TestRunExercise:
             (testdir / ".aider.results.json").write_text(json.dumps({
                 "tests_outcomes": [False, True], "duration": 2.0,
                 "completion_tokens": 10, "prompt_tokens": 5, "cost": 0.0,
+                "reasoning_tokens": 4,
             }))
             return Done()
 
@@ -165,6 +166,36 @@ class TestRunExercise:
         assert r["tests_outcomes"] == [False, True]
         assert "final code" in r["final_code"]
         assert r["tps"] == 5.0
+        assert r["reasoning_tokens"] == 4
         assert "max_tokens: 1000" in seen["settings"]
         assert "--add-host host.docker.internal:host-gateway" in " ".join(seen["cmd"])
         assert "--user 0:0" in " ".join(seen["cmd"])
+
+
+class TestReasoningSplit:
+    """The native path must split reasoning out of Aider's completion total."""
+
+    def _run(self, monkeypatch, reasoning):
+        from backend.ops.bench import _run_async
+
+        bench = AiderNativeBenchmark(db=None, client=None)
+        monkeypatch.setattr(R, "run_exercise", lambda *a, **k: {
+            "tests_outcomes": [True], "correct": True, "error": None,
+            "duration": 1.0, "prompt_tokens": 100, "completion_tokens": 50,
+            "reasoning_tokens": reasoning, "cost": 0.0, "tps": 50.0,
+            "final_code": "code",
+        })
+        return _run_async(bench.evaluate_sample(
+            {"task_id": "python/x", "language": "python", "exercise": "x"}, {}, "m"))
+
+    def test_thinking_split_from_completion_total(self, monkeypatch):
+        res = self._run(monkeypatch, reasoning=30)
+        assert res["thinking_tokens"] == 30
+        assert res["response_tokens"] == 20
+        # Totals are unchanged by the split.
+        assert res["thinking_tokens"] + res["response_tokens"] == 50
+
+    def test_reasoning_clamped_to_completion(self, monkeypatch):
+        res = self._run(monkeypatch, reasoning=80)  # broken backend over-report
+        assert res["thinking_tokens"] == 50
+        assert res["response_tokens"] == 0

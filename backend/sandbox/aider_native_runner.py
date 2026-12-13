@@ -53,6 +53,7 @@ from pathlib import Path
 sys.path.insert(0, "/aider/benchmark")
 os.chdir("/aider/benchmark")
 import benchmark  # noqa: E402
+from aider.coders import base_coder  # noqa: E402
 
 testdir = Path(sys.argv[1])
 model = sys.argv[2]
@@ -61,11 +62,48 @@ tries = int(sys.argv[4])
 settings = sys.argv[5] or None
 num_ctx = int(sys.argv[6]) or None
 
+# Reasoning-token capture: upstream only aggregates completion_tokens, and
+# LM Studio counts reasoning INSIDE completion_tokens. Every completion passes
+# through calculate_and_show_tokens_and_cost with its usage object, so wrap it
+# and sum completion_tokens_details.reasoning_tokens across the whole session
+# (Aider retries create fresh Coder instances - the class-level patch persists).
+_reasoning_total = {"n": 0}
+_orig_calc = base_coder.Coder.calculate_and_show_tokens_and_cost
+
+
+def _calc_with_reasoning(self, messages, completion=None):
+    try:
+        usage = getattr(completion, "usage", None)
+        details = getattr(usage, "completion_tokens_details", None)
+        rt = None
+        if details is not None:
+            rt = details.get("reasoning_tokens") if isinstance(details, dict) else getattr(details, "reasoning_tokens", None)
+        if rt:
+            _reasoning_total["n"] += int(rt)
+    except Exception:
+        pass
+    return _orig_calc(self, messages, completion)
+
+
+base_coder.Coder.calculate_and_show_tokens_and_cost = _calc_with_reasoning
+
 res = benchmark.run_test_real(
     Path("/polyglot-benchmark"), testdir, model, edit_format, tries,
     False, False, False, "native", None, None, None,
     num_ctx=num_ctx, read_model_settings=settings,
 )
+
+# run_test_real already wrote .aider.results.json - merge the reasoning total
+# in so the host-side runner can split thinking from answer tokens.
+try:
+    fname = testdir / ".aider.results.json"
+    data = json.loads(fname.read_text())
+    data["reasoning_tokens"] = _reasoning_total["n"]
+    fname.write_text(json.dumps(data, indent=4))
+    if isinstance(res, dict):
+        res["reasoning_tokens"] = _reasoning_total["n"]
+except Exception:
+    pass
 sys.stdout.write("NATIVE_RESULT " + json.dumps(res or {}) + "\n")
 '''
 
@@ -241,6 +279,7 @@ def run_exercise(sample: Dict[str, Any], params: Dict[str, Any],
 
         duration = float(data.get("duration") or elapsed)
         completion = int(data.get("completion_tokens") or 0)
+        reasoning = min(int(data.get("reasoning_tokens") or 0), completion)
         return {
             "tests_outcomes": outcomes,
             "correct": correct,
@@ -248,6 +287,7 @@ def run_exercise(sample: Dict[str, Any], params: Dict[str, Any],
             "duration": duration,
             "prompt_tokens": int(data.get("prompt_tokens") or 0),
             "completion_tokens": completion,
+            "reasoning_tokens": reasoning,
             "cost": float(data.get("cost") or 0.0),
             "tps": (completion / duration) if duration > 0 and completion else 0.0,
             "final_code": _final_code(testdir),
