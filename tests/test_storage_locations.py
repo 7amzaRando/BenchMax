@@ -14,6 +14,7 @@ from fastapi import HTTPException
 # alias fires at import time and this repo runs with filterwarnings=error
 with warnings.catch_warnings():
     warnings.filterwarnings("ignore", message=".*BlockingPortal.*", category=DeprecationWarning)
+    warnings.filterwarnings("ignore", message=".*httpx2.*", category=DeprecationWarning)
     from fastapi.testclient import TestClient
 
 import backend.paths as paths
