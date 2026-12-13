@@ -314,6 +314,8 @@ class TestBackfill:
         with patch("backend.benchmarks.humaneval_plus.grade",
                    return_value=_verdict()) as grader, \
              patch("backend.sandbox.docker_executor.is_sandbox_usable",
+                   return_value=True), \
+             patch("backend.sandbox.docker_executor.is_sandbox_usable_cached",
                    return_value=True):
             assert pair_backfill._backfill_one(source_id, None) is True
 
