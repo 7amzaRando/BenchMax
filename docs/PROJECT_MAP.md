@@ -32,7 +32,7 @@
 | **Stack** | Python 3.11 (FastAPI, SQLAlchemy, httpx) · React 19 + TypeScript + Vite + Recharts · SQLite (WAL) · Docker (`benchmax-sandbox`) for code grading |
 | **Shape** | Single-process web app mounted at `http://localhost:8000` — FastAPI serves the built SPA and the REST API on one port |
 | **Repo** | `github.com/7amzaRando/BenchMax`, branch `main` |
-| **Scale** | 36 built-in benchmarks (+ user-authored custom JSON benchmarks) · 75 REST handlers in `api.py` (77 incl. health/shutdown) · 67 unique paths · 52 CLI commands · 20 MCP tools · 1,256 backend (74 files) + 213 frontend (32 files) tests · 6 frontend tabs |
+| **Scale** | 36 built-in benchmarks (+ user-authored custom JSON benchmarks) · 87 REST handlers in `api.py` (89 incl. health/shutdown) · 76 unique paths · 61 CLI commands · 31 MCP tools · 1,548 backend (89 files) + 240 frontend (35 files) tests · 6 frontend tabs |
 | **What it is NOT** | Not a training framework, not a model server, not a cloud service. |
 
 ### The 30-second mental model
@@ -466,7 +466,7 @@ C:\Main\BenchMax\
 10. **Anti-loop detection is load-bearing.** 5 strategies, reasoning/answer buffers split (A whitespace-normalized tail-substring; B adjacent SequenceMatcher ≥ 0.95 reasoning-only; C 150-char fragment ×3; D exact 8-word shingle ×5; P ≥3 consecutive 300–800-char near-identical blocks) + per-phase consecutive-event confirmation (3 reasoning / 4 answer). Don't weaken thresholds without a reason.
 11. **`BenchMax_AI_Briefing.md` is stale** (v1.x era, Sep 2026) — do not cite it for counts; `PROJECT_STATE.md` wins.
 12. **Journal after edits** — `JOURNAL.md`, one indented line under today's date heading. Docs-only changes stay out of `CHANGELOG.md`.
-13. **No linting/type-checking** — review discipline is the safety net.
+13. **No local lint/type config** — CI runs `ruff check backend/ --select E,F --ignore E501,E741` plus the frontend typecheck; review discipline is still the safety net.
 14. **Token counting is approximate** (ratio-based / 4-chars-per-token) — don't build exact-accounting features on it.
 
 ---
