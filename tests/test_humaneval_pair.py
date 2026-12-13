@@ -239,7 +239,9 @@ class TestPairedRunIntegration:
 
         with patch("backend.benchmarks.humaneval.check_correctness_humaneval",
                    return_value={"passed": True, "result": "passed"}), \
-             patch("backend.benchmarks.humaneval_plus.grade", return_value=_verdict()):
+             patch("backend.benchmarks.humaneval_plus.grade", return_value=_verdict()), \
+             patch("backend.sandbox.docker_executor.is_sandbox_usable_cached",
+                   return_value=True):
             with get_db() as db:
                 primary = HumanEvalBenchmark(db, primary_client, quick_test=True)
                 asyncio.run(primary.run_evaluation(primary_id, {
@@ -310,7 +312,9 @@ class TestBackfill:
         assert jobs == [(source_id, None)]
 
         with patch("backend.benchmarks.humaneval_plus.grade",
-                   return_value=_verdict()) as grader:
+                   return_value=_verdict()) as grader, \
+             patch("backend.sandbox.docker_executor.is_sandbox_usable",
+                   return_value=True):
             assert pair_backfill._backfill_one(source_id, None) is True
 
         with get_db() as db:

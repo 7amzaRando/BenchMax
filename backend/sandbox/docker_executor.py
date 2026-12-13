@@ -298,6 +298,15 @@ def _build_docker_cmd(
     extra_env: Dict[str, str] | None = None,
 ) -> List[str]:
     """Build a docker run command with standard security hardening."""
+    # The sandbox runs as appuser (uid 1000), but the host temp dir comes from
+    # mkdtemp (0700, owned by the runner user). On POSIX the container cannot
+    # even traverse /workspace to read the config or write the result. Widen
+    # only this ephemeral per-run directory; Windows has no POSIX mode bits.
+    if os.name != "nt":
+        try:
+            os.chmod(tmpdir, 0o777)
+        except OSError:
+            pass
     cmd = [
         "docker", "run", "--rm",
         "-v", f"{tmpdir}:/workspace",
