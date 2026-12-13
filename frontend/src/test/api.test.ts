@@ -101,7 +101,7 @@ describe('downloadAuthorized', () => {
 
   it('sends the LAN Bearer token and honours the server filename', async () => {
     localStorage.setItem('bm_lan_token', 'tok-123')
-    fetchMock.mockResolvedValue(new Response(new Blob(['a,b\n1,2']), {
+    fetchMock.mockResolvedValue(new Response('a,b\n1,2', {
       status: 200,
       headers: { 'Content-Disposition': 'attachment; filename="history.csv"' },
     }))
@@ -118,7 +118,7 @@ describe('downloadAuthorized', () => {
   })
 
   it('falls back to the provided filename when the server sends none', async () => {
-    fetchMock.mockResolvedValue(new Response(new Blob(['{}']), { status: 200 }))
+    fetchMock.mockResolvedValue(new Response('{}', { status: 200 }))
     await downloadAuthorized('/export/leaderboard?format=JSON', 'leaderboard.json')
     expect(clicked).toHaveLength(1)
     expect(clicked[0].download).toBe('leaderboard.json')
