@@ -40,6 +40,10 @@ class TestMiniDatasets:
     @pytest.mark.parametrize("name", _all_names())
     def test_mini_loads_nonempty_with_ids(self, name):
         from backend.operations import _instantiate_benchmark
+        if name == "Aider Polyglot (Native)":
+            from backend.sandbox.aider_native_runner import POLYGLOT_DIR
+            if not POLYGLOT_DIR.is_dir():
+                pytest.skip("Aider Polyglot (Native) exercises are not installed")
         bench = _instantiate_benchmark(name, MagicMock(), MagicMock(), quick_test=True)
         ds = bench.load_dataset()
         assert isinstance(ds, list) and len(ds) > 0
