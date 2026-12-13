@@ -180,6 +180,9 @@ _MAX_CONSECUTIVE_FAILURES = 10
 # docker_unavailable" samples even when the cached probe still says the daemon
 # is up (e.g. the image vanished mid-run).
 _MAX_DOCKER_SKIPS = 3
+# One full Docker-restart wait per run: a second daemon loss after a recovered
+# restart aborts (the daemon is flapping, not restarting).
+_MAX_DOCKER_WAITS = 1
 # DB status refresh cadence: every N samples (cheap for huge suites) ...
 _STATUS_CHECK_INTERVAL = 50
 # ... or when the last check is older than this (slow long-context samples
@@ -471,6 +474,12 @@ class BaseBenchmark(ABC):
         from backend.config import benchmark_requires_docker
         if benchmark_requires_docker(run.benchmark_name):
             from backend.sandbox.docker_executor import is_sandbox_usable_cached
+            if not is_sandbox_usable_cached():
+                # The daemon may just be restarting (Docker Desktop update, WSL
+                # hiccup): wait out a bounded schedule before giving up.
+                halt_ev = params.get("_halt_event")
+                self._wait_for_docker_restart(
+                    run_id, lambda: bool(halt_ev and halt_ev.is_set()))
             if not is_sandbox_usable_cached():
                 run_logger.error(
                     "Docker is unavailable (daemon down or %s image missing) — "
@@ -901,6 +910,23 @@ class BaseBenchmark(ABC):
             except Exception:
                 pass
 
+    def _wait_for_docker_restart(self, run_id: int, stop_check) -> bool:
+        """Wait out a Docker daemon restart mid-run; True when it is back.
+
+        Publishes the wait in the poll payload so the UI can show
+        "Waiting for Docker (retry N/M)" instead of appearing hung.
+        """
+        from backend.sandbox.docker_executor import wait_for_docker
+        from backend.ops.state import clear_docker_wait, set_docker_wait
+
+        def _on_wait(attempt, total, delay):
+            set_docker_wait(run_id, attempt, total, delay)
+
+        try:
+            return wait_for_docker(stop_check=stop_check, on_wait=_on_wait)
+        finally:
+            clear_docker_wait(run_id)
+
     async def run_evaluation(self, run_id: int, params: Dict[str, Any]) -> None:
         """
         Main runner loop. Executes the benchmark sequentially, handles
@@ -924,6 +950,7 @@ class BaseBenchmark(ABC):
         from backend.config import benchmark_requires_docker
         docker_required = benchmark_requires_docker(run.benchmark_name)
         docker_skip_streak = 0
+        docker_waits_used = 0
 
         _batch_count = 0
         result_buffer = []
@@ -1053,126 +1080,155 @@ class BaseBenchmark(ABC):
 
                 sample = dataset[i]
 
-                try:
-                    result_data = await self.evaluate_sample(sample, params, model_name)
+                # One sample can be retried after a Docker daemon restart:
+                # this loop re-runs the same sample when the wait succeeds,
+                # instead of recording a skip/failure for it.
+                while True:
+                    try:
+                        result_data = await self.evaluate_sample(sample, params, model_name)
 
-                    task_id = sample.get("task_id", f"sample_{i}")
-                    run_logger.debug(
-                        "[%d/%d] %s correct=%s tps=%.1f ttft=%.3f tokens=%d%s",
-                        i + 1, len(dataset), task_id,
-                        result_data.get("correct", False),
-                        result_data.get("tps", 0.0),
-                        result_data.get("ttft", 0.0),
-                        result_data.get("response_tokens", 0),
-                        f" error={result_data.get('error_message', '')[:80]}" if result_data.get("error_message") else "",
-                    )
+                        task_id = sample.get("task_id", f"sample_{i}")
+                        run_logger.debug(
+                            "[%d/%d] %s correct=%s tps=%.1f ttft=%.3f tokens=%d%s",
+                            i + 1, len(dataset), task_id,
+                            result_data.get("correct", False),
+                            result_data.get("tps", 0.0),
+                            result_data.get("ttft", 0.0),
+                            result_data.get("response_tokens", 0),
+                            f" error={result_data.get('error_message', '')[:80]}" if result_data.get("error_message") else "",
+                        )
 
-                    if _is_halted():
-                        run_logger.info("Halted mid-sample at index %d — discarding result.", i)
-                        _flush_batch(i)
-                        if _abort_if_flush_failed():
+                        if _is_halted():
+                            run_logger.info("Halted mid-sample at index %d — discarding result.", i)
+                            _flush_batch(i)
+                            if _abort_if_flush_failed():
+                                return
+                            run.status = "HALTED"
+                            self.db.commit()
                             return
-                        run.status = "HALTED"
-                        self.db.commit()
-                        return
 
-                    rep_detected = not getattr(self.client, '_rep_disabled', False) and getattr(self.client, '_repetition_detected', False)
-                    if rep_detected:
-                        self._store_repetition(run_id, run, sample, i, result_data,
-                                               run_logger, params)
-                        continue
+                        rep_detected = not getattr(self.client, '_rep_disabled', False) and getattr(self.client, '_repetition_detected', False)
+                        if rep_detected:
+                            self._store_repetition(run_id, run, sample, i, result_data,
+                                                   run_logger, params)
+                            break
 
-                    result_record = self._result_to_record(run_id, sample, i, result_data, params)
-                    result_buffer.append(result_record)
-                    _batch_count += 1
-                    consecutive_failures = 0
-                    run.current_index = i + 1
-                    set_live_progress(run_id, i + 1)
-                    update_live_stats(run_id, result_data)
+                        # Docker-loss detection BEFORE recording: a skipped
+                        # sample is not progress, and after a successful wait
+                        # the same sample is re-run rather than left skipped.
+                        # The probe is 30s-cached, so this never pays docker
+                        # info per sample; the streak threshold catches image
+                        # loss when the daemon itself still answers.
+                        skip_reason = None
+                        sd = result_data.get("scoring_details")
+                        if isinstance(sd, str):
+                            try:
+                                sd = json.loads(sd)
+                            except Exception:
+                                sd = None
+                        if isinstance(sd, dict):
+                            skip_reason = sd.get("skip_reason")
+                        docker_give_up = False
+                        if docker_required and skip_reason == "docker_unavailable":
+                            docker_skip_streak += 1
+                            from backend.sandbox.docker_executor import is_docker_available_cached
+                            if (docker_skip_streak >= _MAX_DOCKER_SKIPS
+                                    or not is_docker_available_cached()):
+                                if (docker_waits_used < _MAX_DOCKER_WAITS
+                                        and self._wait_for_docker_restart(run_id, _is_halted)):
+                                    docker_waits_used += 1
+                                    docker_skip_streak = 0
+                                    run_logger.info(
+                                        "Docker recovered at sample %d/%d — re-running it.",
+                                        i + 1, len(dataset))
+                                    continue
+                                docker_give_up = True
+                        else:
+                            docker_skip_streak = 0
 
-                    # Docker-loss detection. A Docker-required benchmark whose
-                    # samples come back "skipped: docker_unavailable" is not
-                    # making progress: abort the run so the batch can move on.
-                    # The probe is 30s-cached, so this never pays docker info
-                    # per sample; the streak threshold catches image loss when
-                    # the daemon itself still answers.
-                    skip_reason = None
-                    sd = result_data.get("scoring_details")
-                    if isinstance(sd, str):
+                        result_record = self._result_to_record(run_id, sample, i, result_data, params)
+                        result_buffer.append(result_record)
+                        _batch_count += 1
+                        consecutive_failures = 0
+                        run.current_index = i + 1
+                        set_live_progress(run_id, i + 1)
+                        update_live_stats(run_id, result_data)
+
+                        # Push progress to opted-in webhooks. The callee throttles
+                        # (10s minimum per run) and never raises — a broken hook
+                        # must not stall or fail a benchmark sample.
                         try:
-                            sd = json.loads(sd)
+                            from backend.ops.webhooks import fire_run_progress
+                            fire_run_progress(
+                                run_id, "RUNNING", model_name=model_name,
+                                benchmark_name=run.benchmark_name,
+                                samples_done=i + 1,
+                                total_samples=run.total_samples or len(dataset),
+                                batch_id=run.batch_id or "",
+                            )
                         except Exception:
-                            sd = None
-                    if isinstance(sd, dict):
-                        skip_reason = sd.get("skip_reason")
-                    if docker_required and skip_reason == "docker_unavailable":
-                        docker_skip_streak += 1
-                        from backend.sandbox.docker_executor import is_docker_available_cached
-                        if (docker_skip_streak >= _MAX_DOCKER_SKIPS
-                                or not is_docker_available_cached()):
+                            run_logger.debug("Progress webhook skipped.", exc_info=True)
+
+                        # Adaptive flush: NIAHS (3 samples) and other tiny suites need
+                        # per-sample visibility (otherwise RUNNING stays 0/3 until the end).
+                        if len(dataset) <= 10:
+                            effective_bs = 1
+                        else:
+                            effective_bs = _BATCH_SIZE_LARGE if len(dataset) > _BATCH_SIZE_LARGE_THRESHOLD else _BATCH_SIZE
+                        if _batch_count >= effective_bs:
+                            _flush_batch(i + 1)
+                            if _abort_if_flush_failed():
+                                return
+                        if docker_give_up:
+                            # The skipped sample stays recorded (retry-failed
+                            # --only-skipped can recover it) before aborting.
                             _abort_docker_unavailable(i + 1)
                             return
-                    else:
-                        docker_skip_streak = 0
+                        break
 
-                    # Push progress to opted-in webhooks. The callee throttles
-                    # (10s minimum per run) and never raises — a broken hook
-                    # must not stall or fail a benchmark sample.
-                    try:
-                        from backend.ops.webhooks import fire_run_progress
-                        fire_run_progress(
-                            run_id, "RUNNING", model_name=model_name,
-                            benchmark_name=run.benchmark_name,
-                            samples_done=i + 1,
-                            total_samples=run.total_samples or len(dataset),
-                            batch_id=run.batch_id or "",
-                        )
-                    except Exception:
-                        run_logger.debug("Progress webhook skipped.", exc_info=True)
-
-                    # Adaptive flush: NIAHS (3 samples) and other tiny suites need
-                    # per-sample visibility (otherwise RUNNING stays 0/3 until the end).
-                    if len(dataset) <= 10:
-                        effective_bs = 1
-                    else:
-                        effective_bs = _BATCH_SIZE_LARGE if len(dataset) > _BATCH_SIZE_LARGE_THRESHOLD else _BATCH_SIZE
-                    if _batch_count >= effective_bs:
-                        _flush_batch(i + 1)
-                        if _abort_if_flush_failed():
+                    except (SystemExit, KeyboardInterrupt):
+                        raise
+                    except Exception as exc:
+                        # A sandbox infrastructure error is not the model's fault:
+                        # wait out a daemon restart and retry the same sample once
+                        # before storing a failure and stopping the run.
+                        try:
+                            from backend.sandbox.safe_executor import SandboxUnavailableError
+                            sandbox_lost = isinstance(exc, SandboxUnavailableError)
+                        except Exception:
+                            sandbox_lost = False
+                        if docker_required and sandbox_lost:
+                            if (docker_waits_used < _MAX_DOCKER_WAITS
+                                    and self._wait_for_docker_restart(run_id, _is_halted)):
+                                docker_waits_used += 1
+                                run_logger.info(
+                                    "Docker recovered at sample %d/%d — re-running it.",
+                                    i + 1, len(dataset))
+                                continue
+                            outcome = self._store_sample_failure(
+                                run_id, run, sample, i, exc, run_logger, _flush_batch, params)
+                            if outcome == "aborted":
+                                return
+                            _abort_docker_unavailable(i + 1)
                             return
-
-                except (SystemExit, KeyboardInterrupt):
-                    raise
-                except Exception as exc:
-                    outcome = self._store_sample_failure(
-                        run_id, run, sample, i, exc, run_logger, _flush_batch, params)
-                    if outcome == "aborted":
-                        return
-                    # A sandbox infrastructure error is not the model's fault:
-                    # stop the run instead of letting 10 of them pile up as
-                    # generic sample failures.
-                    try:
-                        from backend.sandbox.safe_executor import SandboxUnavailableError
-                        sandbox_lost = isinstance(exc, SandboxUnavailableError)
-                    except Exception:
-                        sandbox_lost = False
-                    if docker_required and sandbox_lost:
-                        _abort_docker_unavailable(i + 1)
-                        return
-                    consecutive_failures += 1
-                    if consecutive_failures >= _MAX_CONSECUTIVE_FAILURES:
-                        run_logger.error("Aborted — %d consecutive sample failures.", consecutive_failures)
-                        _flush_batch(i + 1)
-                        if _abort_if_flush_failed():
+                        outcome = self._store_sample_failure(
+                            run_id, run, sample, i, exc, run_logger, _flush_batch, params)
+                        if outcome == "aborted":
                             return
-                        run.status = "FAILED"
-                        params["_failure_class"] = "ConsecutiveSampleFailures"
-                        params["_failed_at_index"] = i + 1
-                        run.set_parameters({k: v for k, v in params.items()
-                                            if k != "_halt_event"})
-                        self.db.commit()
-                        return
-                    continue
+                        consecutive_failures += 1
+                        if consecutive_failures >= _MAX_CONSECUTIVE_FAILURES:
+                            run_logger.error("Aborted — %d consecutive sample failures.", consecutive_failures)
+                            _flush_batch(i + 1)
+                            if _abort_if_flush_failed():
+                                return
+                            run.status = "FAILED"
+                            params["_failure_class"] = "ConsecutiveSampleFailures"
+                            params["_failed_at_index"] = i + 1
+                            run.set_parameters({k: v for k, v in params.items()
+                                                if k != "_halt_event"})
+                            self.db.commit()
+                            return
+                        break
 
             _flush_batch(len(dataset))
             if _abort_if_flush_failed():

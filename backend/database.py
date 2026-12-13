@@ -498,6 +498,9 @@ def init_db():
             )
             changed = False
             for table, column, ddl in legacy_columns:
+                # table/column/ddl come from the constant tuple above (never
+                # from user input or the database file) — this is the only
+                # interpolated SQL in the backend, so keep it that way.
                 exists = conn.execute(sa_text(
                     f"SELECT COUNT(*) FROM pragma_table_info('{table}') WHERE name='{column}'"
                 )).fetchone()

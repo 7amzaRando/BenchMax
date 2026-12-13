@@ -15,12 +15,15 @@ _active_batch_id: str | None = None
 _batch_start_time: float | None = None
 
 def _docker_daemon_running() -> bool:
-    """Check if Docker daemon is available and running."""
-    try:
-        from backend.sandbox.docker_executor import is_docker_available
-        return is_docker_available()
-    except Exception:
-        return False
+    """Patchable Docker-daemon seam for dataset readiness (see ops/datasets).
+
+    Delegates to the sandbox layer's public probe, which already reports
+    "unavailable" for a missing CLI, a wedged daemon or an OS error instead
+    of raising. Kept as a named function so tests can replace this seam
+    without touching the sandbox layer.
+    """
+    from backend.sandbox.docker_executor import is_docker_available
+    return bool(is_docker_available())
 
 _halt_events: dict[int, threading.Event] = {}
 # Unlike halt, a pause inside a model queue must keep the benchmark thread
@@ -145,7 +148,38 @@ def get_live_start(run_id: int):
 
 
 def clear_live_start(run_id: int) -> None:
-    _live_started.pop(run_id, None)
+    with _live_started_lock:
+        _live_started.pop(run_id, None)
+
+
+# --- Docker-loss wait (mid-run recovery) -----------------------------------
+# Set while a run is waiting for the Docker daemon to restart; poll() reads
+# it so the UI explains the pause instead of looking hung.
+_docker_wait: Dict[int, dict] = {}
+_docker_wait_lock = threading.Lock()
+
+
+def set_docker_wait(run_id: int, retry: int, max_retries: int, next_in_s: float) -> None:
+    with _docker_wait_lock:
+        _docker_wait[run_id] = {
+            "retry": int(retry),
+            "max_retries": int(max_retries),
+            "next_in_s": int(next_in_s),
+            "message": (f"Waiting for Docker to restart "
+                        f"(retry {int(retry)}/{int(max_retries)}, "
+                        f"next check in {int(next_in_s)}s)"),
+        }
+
+
+def get_docker_wait(run_id: int) -> dict | None:
+    with _docker_wait_lock:
+        entry = _docker_wait.get(run_id)
+        return dict(entry) if entry is not None else None
+
+
+def clear_docker_wait(run_id: int) -> None:
+    with _docker_wait_lock:
+        _docker_wait.pop(run_id, None)
 
 
 # Rolling display stats; display-only, DB stays the source of truth.

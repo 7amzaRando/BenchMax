@@ -103,7 +103,7 @@ export default function LeaderboardTab({ onDelete }: { onDelete?: () => void }) 
         <label className="flex items-center gap-1.5 text-xs cursor-pointer"><input type="checkbox" checked={hideQuickTests} onChange={e=>setHideQuickTests(e.target.checked)} className="rounded" /> Hide quick tests</label>
         <div className="ml-auto flex gap-2 items-center">
           <div className="flex items-stretch rounded-lg border border-border bg-card overflow-hidden">
-            <select aria-label="Export format" className="h-8 text-xs border-0 bg-transparent px-2 focus:outline-none" value={exportFormat} onChange={e=>setExportFormat(e.target.value as any)}><option value="CSV">CSV</option><option value="JSON">JSON</option><option value="XLSX">Excel</option></select>
+            <select aria-label="Export format" className="h-8 text-xs border-0 bg-transparent px-2 focus:outline-none" value={exportFormat} onChange={e=>setExportFormat(e.target.value as 'CSV'|'JSON'|'XLSX')}><option value="CSV">CSV</option><option value="JSON">JSON</option><option value="XLSX">Excel</option></select>
             <div className="w-px bg-border" />
             <details className="relative group">
               <summary className="h-8 flex items-center gap-1.5 px-3 text-xs font-medium cursor-pointer select-none hover:bg-muted list-none [&::-webkit-details-marker]:hidden">
@@ -156,7 +156,7 @@ export default function LeaderboardTab({ onDelete }: { onDelete?: () => void }) 
               <tr>
                 <th className="p-2.5 text-left w-14">Rank</th>
                 {COLS.map(c=>(
-                  <th key={String(c.key)} className={`p-2.5 text-left font-semibold text-muted-foreground whitespace-nowrap ${c.sortable?'cursor-pointer hover:text-foreground':''}`} onClick={()=>c.sortable && toggleSort(c.key as any)}>
+                  <th key={String(c.key)} className={`p-2.5 text-left font-semibold text-muted-foreground whitespace-nowrap ${c.sortable?'cursor-pointer hover:text-foreground':''}`} onClick={()=>c.sortable && toggleSort(c.key)}>
                     {c.label}{c.sortable && sortCol===c.key && <span className="ml-1 text-primary">{sortDir==='asc'?'▲':'▼'}</span>}
                   </th>
                 ))}

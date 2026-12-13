@@ -1238,6 +1238,7 @@ def build_poll_payload(result: dict):
         "resume_queue": result.get("resume_queue", []),
         "anti_loop": result.get("anti_loop", {"rejected": 0, "tokens_saved": 0, "time_saved_s": 0.0}),
         "docker_notice": result.get("docker_notice"),
+        "docker_wait": result.get("docker_wait"),
     }
 
 
@@ -1252,6 +1253,7 @@ def poll(active_run_id: int | None = None) -> dict:
         "avg_tps": 0.0, "avg_ttft": 0.0, "accuracy": "", "token_stats": "",
         "run_eta_str": "", "run_eta_seconds": None,
         "anti_loop": {"rejected": 0, "tokens_saved": 0, "time_saved_s": 0.0},
+        "docker_wait": None,
     }
 
     def _apply_run(run, db) -> None:
@@ -1266,6 +1268,18 @@ def poll(active_run_id: int | None = None) -> dict:
             "run_eta_seconds": rp.get("eta_seconds"),
         })
         run_prog["anti_loop"] = _anti_loop_for_poll(run, db)
+        # Mid-run Docker-loss wait: surface it in the structured payload and
+        # in the status line the UI already renders, so the pause is visible.
+        docker_wait = None
+        try:
+            from backend.ops.state import get_docker_wait
+            docker_wait = get_docker_wait(run.id)
+        except Exception:
+            docker_wait = None
+        run_prog["docker_wait"] = docker_wait
+        if docker_wait:
+            msg = docker_wait.get("message", "Waiting for Docker")
+            run_prog["status_md"] = f"{run_prog['status_md']} · {msg}" if run_prog["status_md"] else msg
 
     batch_prog_val = 0.0
     batch_status_md = ""

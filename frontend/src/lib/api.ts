@@ -336,6 +336,18 @@ export function getRunStatus(runId: number) {
   return fetchJson<RunStatus>(`/run/${runId}/status`);
 }
 
+/** Shape rendered by the Run tab's live-progress card. Both a manual status
+ *  refresh (`getRunStatus`) and the poll payload's `run_progress` fold into
+ *  this, so keep the fields in sync with both producers. */
+export interface DisplayStatus {
+  status: string;
+  progress: number;
+  accuracy: string | number;
+  avg_tps: string | number;
+  avg_ttft: string | number;
+  token_stats: string;
+}
+
 /** Hardware metrics from `GET /api/telemetry` and the poll payload's
  *  `telemetry` key — the backend builds both from the same sampled dict. */
 export interface HardwareMetrics {
@@ -393,6 +405,13 @@ export interface PollResponse {
     model: string;
     message: string;
     at?: string | null;
+  } | null;
+  /** Present while a run is waiting for the Docker daemon to restart. */
+  docker_wait?: {
+    retry: number;
+    max_retries: number;
+    next_in_s: number;
+    message: string;
   } | null;
 }
 

@@ -77,18 +77,20 @@ def read_container_result(path: str) -> Any:
         raise ValueError(f"Container result is not valid JSON: {e}") from e
 
 
-def _docker_available() -> bool:
+def _docker_available(timeout: float = 20) -> bool:
     """Check if Docker CLI is available and daemon is running.
 
     ``docker info`` can hang past 10s when the host is busy (LM Studio +
     Docker Desktop + a large image), so a single 10s shot produces false
     negatives. 20s timeout + one retry before declaring the daemon down.
+    ``timeout`` is shortened by the mid-run retry loop, which must not spend
+    more time probing than the retry schedule allows.
     """
     for _attempt in range(2):
         try:
             result = subprocess.run(
                 ["docker", "info"],
-                capture_output=True, timeout=20,
+                capture_output=True, timeout=timeout,
             )
             return result.returncode == 0
         except FileNotFoundError:
@@ -167,6 +169,77 @@ def invalidate_docker_probe_cache() -> None:
     with _probe_lock:
         for entry in _probe_cache.values():
             entry["at"] = float("-inf")
+
+
+# --- Daemon-loss recovery ----------------------------------------------------
+# A Docker Desktop/WSL hiccup can drop the daemon mid-run. Instead of aborting
+# the whole benchmark, wait for it to come back with a bounded, front-loaded
+# backoff: short waits catch a quick restart, the long tail covers a full
+# daemon restart without hanging the run forever.
+DOCKER_RETRY_SCHEDULE = (5, 5, 5, 10, 30, 60, 120, 240)
+# `docker info` can take 40s when the host is wedged; during retries we probe
+# with a short timeout so the schedule means what it says.
+_RETRY_PROBE_TIMEOUT = 5.0
+# After a full schedule is exhausted, remember it briefly so the next
+# Docker-only benchmark in a batch doesn't burn another ~8 minutes.
+_DOCKER_COOLDOWN_SEC = 300.0
+_docker_down_until = 0.0
+_docker_down_lock = threading.Lock()
+
+
+def mark_docker_exhausted(cooldown: float = _DOCKER_COOLDOWN_SEC) -> None:
+    """Remember that Docker just failed a full retry schedule."""
+    global _docker_down_until
+    with _docker_down_lock:
+        _docker_down_until = time.monotonic() + cooldown
+
+
+def docker_cooldown_remaining() -> float:
+    """Seconds left on the post-exhaustion cool-down (0 when none)."""
+    with _docker_down_lock:
+        return max(0.0, _docker_down_until - time.monotonic())
+
+
+def wait_for_docker(schedule=DOCKER_RETRY_SCHEDULE, stop_check=None,
+                    on_wait=None, probe=None, sleep=None) -> bool:
+    """Wait for the Docker daemon to come back after a mid-run loss.
+
+    Probes first, then sleeps each delay and re-probes. Sleeps are sliced
+    (0.5s) so a halt stays responsive. Returns True when the daemon answers,
+    False when the schedule is exhausted (which arms the shared cool-down),
+    a halt arrives, or a recent exhaustion is still cooling down.
+
+    ``probe``/``sleep``/``on_wait`` are injectable for tests: ``probe`` is a
+    zero-arg callable, ``sleep`` takes seconds, ``on_wait(attempt, total,
+    delay)`` is called before each sleep (the UI's "waiting for Docker").
+    """
+    if docker_cooldown_remaining() > 0:
+        return False
+    check = probe or (lambda: _docker_available(timeout=_RETRY_PROBE_TIMEOUT))
+    sleeper = sleep or time.sleep
+    for attempt, delay in enumerate(schedule, 1):
+        if stop_check is not None and stop_check():
+            return False
+        if check():
+            invalidate_docker_probe_cache()
+            return True
+        if on_wait is not None:
+            try:
+                on_wait(attempt, len(schedule), delay)
+            except Exception:
+                pass
+        remaining = float(delay)
+        while remaining > 0:
+            if stop_check is not None and stop_check():
+                return False
+            step = min(0.5, remaining)
+            sleeper(step)
+            remaining -= step
+    if check():
+        invalidate_docker_probe_cache()
+        return True
+    mark_docker_exhausted()
+    return False
 
 
 # --- Engine-wedge detection --------------------------------------------------
