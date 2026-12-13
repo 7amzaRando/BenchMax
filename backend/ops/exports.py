@@ -16,6 +16,7 @@ from sqlalchemy import or_
 from backend.config import AGGREGATE_TASK_IDS, ROOT
 from backend.database import Run, Result, get_db
 from backend.telemetry.monitor import get_system_metrics
+from backend.version import __version__
 
 
 from backend.ops.bench import _instantiate_benchmark, _make_client, _run_async
@@ -29,7 +30,9 @@ from backend.ops.reads import load_cross_comparison, load_history, load_leaderbo
 
 logger = logging.getLogger(__name__)
 
-CARD_VERSION = "2.0"
+# The card is stamped with the app version that produced it, so it can never
+# go stale after a release (it used to be a hardcoded "2.0").
+CARD_VERSION = __version__
 
 # Spreadsheet formula-injection prefixes — cells starting with these are
 # evaluated as formulas by Excel/LibreOffice when a CSV is opened.
