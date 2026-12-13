@@ -45,6 +45,12 @@ class AiderNativeBenchmark(BaseBenchmark):
             }
 
         outcomes = r["tests_outcomes"]
+        # Split the session's completion total into reasoning vs answer tokens.
+        # reasoning_tokens is a subset of completion_tokens (LM Studio counts it
+        # inside), so the answer share is the remainder. Totals stay identical
+        # to before - only the split becomes real instead of a hardcoded 0.
+        completion = int(r["completion_tokens"])
+        thinking = min(int(r.get("reasoning_tokens") or 0), completion)
         return {
             "prompt": f"Aider-native {sample.get('task_id', '')}",
             "raw_response": "",
@@ -54,8 +60,8 @@ class AiderNativeBenchmark(BaseBenchmark):
             "elapsed_time": r["duration"],
             "tps": r["tps"],
             "ttft": 0.0,
-            "thinking_tokens": 0,
-            "response_tokens": r["completion_tokens"],
+            "thinking_tokens": thinking,
+            "response_tokens": completion - thinking,
             "prompt_tokens": r["prompt_tokens"],
             "scoring_details": {
                 "category": sample.get("language", "unknown"),
