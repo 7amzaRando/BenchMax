@@ -204,16 +204,6 @@ export const commandCategories: CommandCategory[] = [
         example: 'py cli.py leaderboard',
       },
       {
-        name: 'leaderboard-sync',
-        description: 'Sync the leaderboard to Supabase.',
-        example: 'py cli.py leaderboard-sync',
-      },
-      {
-        name: 'leaderboard-settings',
-        description: 'View or update leaderboard sync settings.',
-        example: 'py cli.py leaderboard-settings --api-key sk-xxx',
-      },
-      {
         name: 'leaderboard-delete',
         description: 'Remove an entry from the leaderboard.',
         example: 'py cli.py leaderboard-delete --run-id 42 --yes',

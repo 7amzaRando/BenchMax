@@ -6,9 +6,6 @@ import { BenchMaxProvider } from '@/lib/context'
 vi.mock('@/lib/api', () => ({
   loadLeaderboard: vi.fn(() => Promise.resolve({ leaderboard: [] })),
   deleteLeaderboardEntry: vi.fn(() => Promise.resolve({ leaderboard: [], status: 'deleted' })),
-  getLeaderboardSettings: vi.fn(() => Promise.resolve({ api_key: '' })),
-  saveLeaderboardSettings: vi.fn(() => Promise.resolve({ status: 'ok' })),
-  syncLeaderboard: vi.fn(() => Promise.resolve({ status: 'ok' })),
 }))
 
 function renderWithProvider(ui: React.ReactElement) { return render(<BenchMaxProvider>{ui}</BenchMaxProvider>) }

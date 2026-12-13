@@ -28,16 +28,6 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-# Capture pristine module defaults at import time, before any test mutates
-# them — restored by _reset_process_globals so leaderboard credentials never
-# leak between tests. Only backend.ops.state is safe to import this early
-# (it pulls in nothing but threading).
-from backend.ops import state as _ops_state_defaults
-
-_LB_SUPABASE_KEY_DEFAULT = _ops_state_defaults._LB_SUPABASE_KEY
-_LB_API_URL_DEFAULT = _ops_state_defaults._LB_API_URL
-
-
 @pytest.fixture(scope="session", autouse=True)
 def _isolated_test_db(tmp_path_factory):
     """Redirect backend.database.SessionLocal to a tmp SQLite file.
@@ -106,15 +96,13 @@ def _reset_extended_globals():
 
     Covers the caches/registries the audit flagged as leaking between tests:
     live-start stamps, telemetry GPU/cache state, run-sampler threads,
-    the custom-benchmark dir cache, the update-check TTL cache and the
-    leaderboard Supabase credentials.
+    the custom-benchmark dir cache and the update-check TTL cache.
     """
     from backend.benchmarks import base as _base
     from backend.telemetry import monitor as _monitor
     from backend.telemetry import run_sampler as _sampler
     from backend.ops import custom as _custom
     from backend.ops import update as _update
-    from backend.ops import state as _state
 
     with _base._live_started_lock:
         _base._live_started.clear()
@@ -137,8 +125,6 @@ def _reset_extended_globals():
     _update.clear_version_cache()
     from backend.sandbox import docker_executor as _docker_executor
     _docker_executor.invalidate_docker_probe_cache()
-    _state._LB_SUPABASE_KEY = _LB_SUPABASE_KEY_DEFAULT
-    _state._LB_API_URL = _LB_API_URL_DEFAULT
 
 
 @pytest.fixture(autouse=True)

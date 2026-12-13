@@ -103,9 +103,9 @@ const SECTIONS = [
   {
     icon: Trophy,
     title: 'Leaderboard and exports',
-    description: 'Keep your best scores, share them online if you like, and export any result for reports or spreadsheets.',
+    description: 'Keep your best scores and export any result for reports or spreadsheets.',
     highlights: [
-      'Local leaderboard, with optional online sync',
+      'Local leaderboard for every completed run',
       'Export runs, batches, or history as CSV, JSON, Excel, or Markdown',
       'Compare two runs question by question',
       'Add your own notes to any run',
