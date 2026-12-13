@@ -6,7 +6,7 @@ Works with LM Studio, Ollama, OpenAI, and any OpenAI-compatible endpoint.
 
 **[Official Site](https://7amzarando.github.io/BenchMax/)** · **[Docs](https://7amzarando.github.io/BenchMax/docs/)** · **[Releases](https://github.com/7amzaRando/BenchMax/releases)** · **[Issues](https://github.com/7amzaRando/BenchMax/issues)**
 
-[![Python 3.11+](https://img.shields.io/badge/Python_3.11+-3776AB?style=flat&logo=python&logoColor=white)](https://www.python.org/)
+[![Python 3.11](https://img.shields.io/badge/Python_3.11-3776AB?style=flat&logo=python&logoColor=white)](https://www.python.org/)
 [![FastAPI](https://img.shields.io/badge/FastAPI-009688?style=flat&logo=fastapi&logoColor=white)](https://fastapi.tiangolo.com/)
 [![React 19](https://img.shields.io/badge/React_19-61DAFB?style=flat&logo=react&logoColor=black)](https://react.dev/)
 [![License: AGPL v3](https://img.shields.io/badge/License-AGPL%20v3-blue.svg)](LICENSE)
@@ -59,18 +59,43 @@ BenchMax has been quiet since v2.0.3. **Project Phoenix** is the comeback releas
 
 ## Quick Start
 
-Requires **Python 3.11+** and **Node.js 22+** (Node is only needed for the one-time frontend build).
+Requires **Python 3.11** and **Node.js 22+** (Node is only needed for the one-time frontend build). The dependency lock is compiled for Python 3.11.
 
-```powershell
+```bash
 git clone https://github.com/7amzaRando/BenchMax.git
 cd BenchMax
 python -m venv .venv
-.venv\Scripts\pip install -r backend\requirements.lock
+```
+
+Then install with the interpreter from the venv you just created:
+
+```powershell
+# Windows PowerShell
+.venv\Scripts\python -m pip install --require-hashes -r backend\requirements.lock
+```
+
+```bash
+# macOS / Linux
+.venv/bin/python -m pip install --require-hashes -r backend/requirements.lock
+```
+
+Build the frontend once, then start the server:
+
+```bash
 cd frontend
 npm ci
 npm run build
 cd ..
+```
+
+```powershell
+# Windows
 .\run.bat
+```
+
+```bash
+# macOS / Linux
+.venv/bin/uvicorn backend.main:app --host 127.0.0.1 --port 8000
 ```
 
 Open **http://localhost:8000**, connect to your provider (LM Studio, Ollama, OpenAI, OpenRouter, Groq, DeepSeek, AIMLAPI, or SiliconFlow), pick a benchmark, and press **Start**.
