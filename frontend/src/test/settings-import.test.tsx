@@ -11,8 +11,6 @@ vi.mock('@/lib/api', () => ({
   authSetup: vi.fn(() => Promise.resolve({ status: 'ok' })),
   getHfToken: vi.fn(() => Promise.resolve({ token: '', set: false })),
   setHfToken: vi.fn(() => Promise.resolve({ status: 'saved' })),
-  getLeaderboardSettings: vi.fn(() => Promise.resolve({ api_key: '', supabase_url: '', auto_sync: false })),
-  saveLeaderboardSettings: vi.fn(() => Promise.resolve({ status: 'saved' })),
   downloadAuthorized: vi.fn(() => Promise.resolve()),
   getMcpInfo: vi.fn(() => Promise.resolve({
     mounted: true, endpoint: '/mcp', tools: [],

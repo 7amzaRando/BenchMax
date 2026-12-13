@@ -57,14 +57,11 @@ opencode.json
 !.env.example
 # Tokens / secrets (all locations)
 data/.hf_token
-data/.lb_settings
 records/.hf_token
-records/.lb_settings
 records/.lan_password
 records/.lan_enabled
 .lan_password
 .hf_token
-.lb_settings
 .cli_config.json
 Token-Stuff.md
 secrets.txt

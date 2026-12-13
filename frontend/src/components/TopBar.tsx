@@ -6,7 +6,7 @@ const TITLES: Record<string, { title: string; desc: string }> = {
   run: { title: 'Run', desc: 'Start single, batch or model-queue benchmarks' },
   hardware: { title: 'Hardware', desc: 'Live CPU · RAM · GPU · VRAM at 3s intervals' },
   history: { title: 'History & Results', desc: 'Runs, per-sample analysis, diffs & exports' },
-  leaderboard: { title: 'Leaderboard', desc: 'Rankings, trends & online sync' },
+  leaderboard: { title: 'Leaderboard', desc: 'Rankings and trends' },
   settings: { title: 'Settings', desc: 'Run defaults, live updates, access & data' },
 }
 

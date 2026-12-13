@@ -834,24 +834,6 @@ export function clearAllHistory(confirmText: string) {
   });
 }
 
-export function getLeaderboardSettings() {
-  return fetchJson<{ api_key: string }>('/leaderboard/settings');
-}
-
-export function saveLeaderboardSettings(apiKey: string) {
-  return fetchJson<{ status: string }>('/leaderboard/settings', {
-    method: 'POST',
-    body: JSON.stringify({ api_key: apiKey }),
-  });
-}
-
-export function syncLeaderboard(apiKey?: string) {
-  return fetchJson<{ status: string }>('/leaderboard/sync', {
-    method: 'POST',
-    body: JSON.stringify({ api_key: apiKey || '' }),
-  });
-}
-
 /** Back-compat alias: HardwareMetrics is the shared poll/REST telemetry shape. */
 export type TelemetryData = HardwareMetrics;
 

@@ -19,7 +19,6 @@ vi.mock('@/lib/api', () => {
     loadHistory: fn({ runs: [] }),
     loadLeaderboard: fn({ leaderboard: [] }),
     getBenchmarks: fn({ benchmarks: [] }),
-    getLeaderboardSettings: fn({ api_key: '' }),
     scanDatasets: fn({ datasets: [] }),
   }
 })

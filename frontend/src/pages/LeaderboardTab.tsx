@@ -4,20 +4,12 @@ import { Input } from '@/components/ui/input'
 import { Card, CardContent, CardHeader, CardTitle, CardDescription } from '@/components/ui/card'
 import { Badge } from '@/components/ui/badge'
 import { CopyButton } from '@/components/ui/copy-button'
-import { Hint } from '@/components/ui/hint'
 import { LineChart, Line, BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer, Legend } from 'recharts'
 import * as api from '@/lib/api'
 import { BENCHMARK_COUNT } from '@/lib/version'
 import { useApp } from '@/lib/context'
 import { REDUCED_MOTION } from '@/lib/motion'
 
-function getSyncStyle(status: string): string {
-  const isError = status.includes('Error') || status.includes('failed') || status.includes('❌') || status.includes('first') || status.includes('enter') || status.includes('masked') || status.includes('Synced 0/')
-  const isSuccess = status.includes('✅')
-  if (isError) return 'text-xs px-3 py-2 rounded-lg border bg-red-50 text-red-700 border-red-200 dark:bg-red-950/30 dark:text-red-300 dark:border-red-900'
-  if (isSuccess) return 'text-xs px-3 py-2 rounded-lg border bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950/30 dark:text-emerald-300 dark:border-emerald-900'
-  return 'text-xs px-3 py-2 rounded-lg border bg-muted text-muted-foreground'
-}
 function Medal({ rank }: { rank: number }) {
   if (rank === 1) return <span className="inline-flex items-center justify-center w-7 h-7 rounded-full bg-amber-400 text-slate-900 text-xs font-bold">1</span>
   if (rank === 2) return <span className="inline-flex items-center justify-center w-7 h-7 rounded-full bg-zinc-400 text-slate-900 text-xs font-bold">2</span>
@@ -43,9 +35,7 @@ export default function LeaderboardTab({ onDelete }: { onDelete?: () => void }) 
   const [sortCol, setSortCol] = useState<keyof api.LeaderboardEntry>('Accuracy')
   const [sortDir, setSortDir] = useState<'asc'|'desc'>('desc')
   const [filter, setFilter] = useState('')
-  const [apiKey, setApiKey] = useState('')
-  const [keyExists, setKeyExists] = useState(false)
-  const [syncStatus, setSyncStatus] = useState('')
+  const [statusMsg, setStatusMsg] = useState('')
   const [exportFormat, setExportFormat] = useState<'CSV'|'JSON'|'XLSX'>('CSV')
   const [showTrend, setShowTrend] = useState(false)
   const [trendModel, setTrendModel] = useState('')
@@ -53,31 +43,8 @@ export default function LeaderboardTab({ onDelete }: { onDelete?: () => void }) 
   const [hideQuickTests, setHideQuickTests] = useState(false)
 
   useEffect(()=>{ loadLeaderboard()}, [historyRefreshKey])
-  useEffect(()=>{
-    // Older builds persisted the raw key here. The backend already stores it,
-    // so delete the legacy copy on load instead of carrying it past logout.
-    try { localStorage.removeItem('lbApiKey') } catch { /* storage unavailable */ }
-    let mounted = true
-    api.getLeaderboardSettings().then(d=>{
-      if (!mounted) return
-      const k = d.api_key || ''
-      setKeyExists(!!k)
-      // The settings endpoint masks stored keys. Any plaintext key lives only
-      // in this component's memory for the session — never in localStorage,
-      // where it would survive logout and be readable by XSS/extensions.
-      if (k && !k.includes('*')) setApiKey(k)
-    }).catch(()=>{})
-    return ()=>{ mounted = false }
-  },[])
-  // LanLoginGate broadcasts when LAN auth is dropped (including Settings'
-  // "Log out of this browser"). Drop the in-memory key with the session.
-  useEffect(()=>{
-    const onLogout = () => setApiKey('')
-    window.addEventListener('benchmax:lan-logout', onLogout)
-    return ()=> window.removeEventListener('benchmax:lan-logout', onLogout)
-  },[])
 
-  async function loadLeaderboard(){ try{ const d=await api.loadLeaderboard(); setEntries(d.leaderboard||[])}catch{ setSyncStatus('Failed to load leaderboard')} }
+  async function loadLeaderboard(){ try{ const d=await api.loadLeaderboard(); setEntries(d.leaderboard||[])}catch{ setStatusMsg('Failed to load leaderboard')} }
 
   const filtered = useMemo(()=>{
     let list=entries
@@ -99,28 +66,14 @@ export default function LeaderboardTab({ onDelete }: { onDelete?: () => void }) 
   },[filtered, sortCol, sortDir])
 
   function toggleSort(col: keyof api.LeaderboardEntry){ if(sortCol===col) setSortDir(d=>d==='asc'?'desc':'asc'); else { setSortCol(col); setSortDir('desc') } }
-  async function handleDelete(runId:number){ try{ const d=await api.deleteLeaderboardEntry(runId); setEntries(d.leaderboard||[]); onDelete?.(); dispatch({ type:'INCREMENT_HISTORY_REFRESH'}) }catch{ setSyncStatus('Failed to delete entry') } }
+  async function handleDelete(runId:number){ try{ const d=await api.deleteLeaderboardEntry(runId); setEntries(d.leaderboard||[]); onDelete?.(); dispatch({ type:'INCREMENT_HISTORY_REFRESH'}) }catch{ setStatusMsg('Failed to delete entry') } }
   function handleViewInHistory(runId:number){ dispatch({ type:'SET_ACTIVE_TAB', payload:'history'}); setTimeout(()=>{ document.querySelector(`[data-run-id="${runId}"]`)?.scrollIntoView({ behavior:'smooth', block:'center'})},300)}
-  async function handleSaveKey(){
-    const v=apiKey.trim()
-    if(!v){ setSyncStatus('❌ Enter an API key before saving.'); return }
-    if(v.includes('*')){ setSyncStatus('❌ That key is masked — paste the real key to replace it.'); return }
-    try{ const d=await api.saveLeaderboardSettings(v); setSyncStatus(d.status); setKeyExists(true)}catch(e:any){ setSyncStatus(e.message)}
-  }
-  async function handleSync(){
-    const key=apiKey.trim()
-    if(key.includes('*')){ setSyncStatus('❌ That key is masked — paste the real key to sync with it.'); return }
-    if(!key && !keyExists){ setSyncStatus('❌ Enter your leaderboard API key first (contact the project author).'); return }
-    // Fresh key from memory wins; otherwise an empty value tells the backend
-    // to use its stored key (the settings endpoint only returns a mask).
-    try{ const d=await api.syncLeaderboard(key || ''); setSyncStatus(d.status)}catch(e:any){ setSyncStatus(e.message)}
-  }
   function handleExportLB(){
     // Browser-side for CSV (properly escaped) and JSON; Excel goes through
     // the server export (a real .xlsx writer is not bundled client-side).
     if (exportFormat === 'XLSX') {
       api.downloadAuthorized('/export/leaderboard?format=XLSX', 'leaderboard.xlsx')
-        .catch(err => setSyncStatus(`Server export failed: ${String(err?.message || err)}`))
+        .catch(err => setStatusMsg(`Server export failed: ${String(err?.message || err)}`))
       return
     }
     const csvCell = (v: unknown) => `"${String(v ?? '').replace(/"/g, '""')}"`
@@ -137,7 +90,7 @@ export default function LeaderboardTab({ onDelete }: { onDelete?: () => void }) 
         <div className="w-9 h-9 rounded-xl bg-gradient-to-br from-amber-400 to-orange-500 flex items-center justify-center text-white shadow-sm">🏆</div>
         <div>
           <h2 className="text-sm font-bold tracking-tight font-display">Leaderboard</h2>
-          <p className="text-xs text-muted-foreground">Completed runs ranked by accuracy. Compare models, track trends, and sync to the community board.</p>
+          <p className="text-xs text-muted-foreground">Completed runs ranked by accuracy. Compare models and track trends.</p>
         </div>
         <div className="ml-auto flex items-center gap-2">
           <Badge variant="soft">{entries.length} entries</Badge>
@@ -158,7 +111,7 @@ export default function LeaderboardTab({ onDelete }: { onDelete?: () => void }) 
               </summary>
               <div className="absolute right-0 mt-1 z-20 w-56 rounded-lg border border-border bg-card shadow-lg p-1.5">
                 <button onClick={handleExportLB} className="w-full text-left px-2.5 py-2 rounded-md text-xs hover:bg-muted">Download (browser-side)</button>
-                <button onClick={() => api.downloadAuthorized(`/export/leaderboard?format=${exportFormat}`, `leaderboard.${exportFormat === 'XLSX' ? 'xlsx' : exportFormat.toLowerCase()}`).catch(err => setSyncStatus(`Server export failed: ${String(err?.message || err)}`))} className="w-full text-left px-2.5 py-2 rounded-md text-xs hover:bg-muted">Server export</button>
+                <button onClick={() => api.downloadAuthorized(`/export/leaderboard?format=${exportFormat}`, `leaderboard.${exportFormat === 'XLSX' ? 'xlsx' : exportFormat.toLowerCase()}`).catch(err => setStatusMsg(`Server export failed: ${String(err?.message || err)}`))} className="w-full text-left px-2.5 py-2 rounded-md text-xs hover:bg-muted">Server export</button>
               </div>
             </details>
           </div>
@@ -166,6 +119,7 @@ export default function LeaderboardTab({ onDelete }: { onDelete?: () => void }) 
           <Button variant={showTrend?'default':'outline'} size="sm" onClick={()=>setShowTrend(!showTrend)}>{showTrend?'Hide trend':'Trend'}</Button>
         </div>
         <span className="text-xs text-muted-foreground font-mono w-full sm:w-auto">{sorted.length} / {entries.length}</span>
+        {statusMsg && <span className="text-xs text-muted-foreground w-full">{statusMsg}</span>}
       </div>
 
       {showTrend && (
@@ -228,22 +182,6 @@ export default function LeaderboardTab({ onDelete }: { onDelete?: () => void }) 
               {!sorted.length && <tr><td colSpan={11} className="p-8 text-center text-sm text-muted-foreground">{filter? 'No entries match filter.' : 'No completed runs yet. Complete a benchmark to appear here.'}</td></tr>}
             </tbody>
           </table>
-        </CardContent>
-      </Card>
-
-      <Card>
-        <CardHeader>
-          <CardTitle className="text-sm">Online sync<Hint text="Runs are private until you sync. Sync is idempotent — re-syncing updates existing entries." /></CardTitle>
-          <CardDescription>Sync completed runs to the community Supabase leaderboard. Needs an API key from the project author.</CardDescription>
-        </CardHeader>
-        <CardContent className="space-y-3">
-          <div className="flex gap-2">
-            <Input type="password" placeholder={keyExists ? 'Key saved — type to replace' : 'Leaderboard API key'} value={apiKey} onChange={e=>setApiKey(e.target.value)} className="font-mono text-xs" />
-            {keyExists && <span className="text-xs text-emerald-600 dark:text-emerald-400 self-center hidden sm:inline">✓ Saved</span>}
-            <Button variant="outline" size="sm" onClick={handleSaveKey}>Save</Button>
-            <Button size="sm" onClick={handleSync} disabled={!apiKey.trim() && !keyExists}>Sync</Button>
-          </div>
-          {syncStatus && <div className={getSyncStyle(syncStatus)}>{syncStatus}</div>}
         </CardContent>
       </Card>
     </div>

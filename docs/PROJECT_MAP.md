@@ -27,13 +27,13 @@
 
 | | |
 |---|---|
-| **Name / version** | BenchMax v3.0.0 - `backend/version.py` is the single source of truth |
+| **Name / version** | BenchMax v3.0.1 - `backend/version.py` is the single source of truth |
 | **License** | AGPL v3 |
 | **Stack** | Python 3.11 (FastAPI, SQLAlchemy, httpx) · React 19 + TypeScript + Vite + Recharts · SQLite (WAL) · Docker (`benchmax-sandbox`) for code grading |
 | **Shape** | Single-process web app mounted at `http://localhost:8000` — FastAPI serves the built SPA and the REST API on one port |
 | **Repo** | `github.com/7amzaRando/BenchMax`, branch `main` |
 | **Scale** | 36 built-in benchmarks (+ user-authored custom JSON benchmarks) · 75 REST handlers in `api.py` (77 incl. health/shutdown) · 67 unique paths · 52 CLI commands · 20 MCP tools · 1,256 backend (74 files) + 213 frontend (32 files) tests · 6 frontend tabs |
-| **What it is NOT** | Not a training framework, not a model server, not a cloud service. The optional online leaderboard sync (Supabase) is the only network call the app makes on its own, and it is opt-in. |
+| **What it is NOT** | Not a training framework, not a model server, not a cloud service. |
 
 ### The 30-second mental model
 
@@ -60,18 +60,16 @@ flowchart LR
     lms["LM Studio<br/>OpenAI-compatible API<br/>:1234/v1"]
     docker["benchmax-sandbox<br/>Docker container<br/>no network, cap-drop ALL"]
     db[("records/benchmax.db<br/>SQLite + WAL<br/>runs · results · run_telemetry")]
-    supa["Supabase leaderboard<br/><i>optional, opt-in sync</i>"]
     hf["Hugging Face<br/><i>one-time dataset fetches<br/>via scripts/fetch_*.py</i>"]
 
     user --> ui --> api
     api -->|"streaming SSE<br/>/v1/chat/completions"| lms
     api -->|"code grading<br/>(6 benchmarks)"| docker
     api --> db
-    api -.->|"leaderboard push<br/>(if configured)"| supa
     hf -.->|"offline dataset staging"| db
 ```
 
-**Boundary of the system:** the `BenchMax server` box and everything right of it that it calls *during* a run. HF is **not** contacted at runtime (datasets are fetched once by scripts). The Supabase leaderboard is the only optional outbound call.
+**Boundary of the system:** the `BenchMax server` box and everything right of it that it calls *during* a run. HF is **not** contacted at runtime (datasets are fetched once by scripts).
 
 **Endpoint-agnostic by design:** the client speaks to any `/v1/chat/completions` streaming endpoint — LM Studio (default), Ollama, OpenAI, OpenRouter, Groq, DeepSeek, AIMLAPI, SiliconFlow. 8 presets in `config.py::PROVIDER_PRESETS`.
 
@@ -318,8 +316,8 @@ flowchart TB
     app --> run["RunBenchmarkTab<br/>benchmark picker · params · Start · live progress<br/>batch chips · ETA · per-benchmark checklist"]
     app --> hw["HardwareTab<br/>live CPU/RAM/GPU/VRAM · per-run telemetry charts"]
     app --> hist["HistoryResultsTab<br/>runs table · details · diffs · retry failed · telemetry charts"]
-    app --> lead["LeaderboardTab<br/>local leaderboard · optional Supabase sync · sparklines"]
-    app --> set["SettingsTab<br/>LAN password · leaderboard · HF token · notifications<br/>custom benchmark builder · NIAHS/RULER context slider"]
+    app --> lead["LeaderboardTab<br/>local leaderboard · sparklines"]
+    app --> set["SettingsTab<br/>LAN password · HF token · notifications<br/>custom benchmark builder · NIAHS/RULER context slider"]
     lib["lib/api.ts — typed REST client"] --- pages["pages/*"]
     ctx["lib/context.tsx — global state"] --- app
     hooks["lib/hooks.ts — useRunPolling (3s)"] --- app

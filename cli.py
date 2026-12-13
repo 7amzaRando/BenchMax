@@ -932,17 +932,6 @@ def cmd_leaderboard_clear(args):
         _out(_post(c, "/api/leaderboard/clear", {"confirm_text": "CONFIRM"}))
 
 
-def cmd_leaderboard_sync(args):
-    with _client(args.server) as c:
-        _out(_post(c, "/api/leaderboard/sync", {"api_key": args.api_key or ""}))
-
-
-def cmd_leaderboard_settings(args):
-    with _client(args.server) as c:
-        d = _post(c, "/api/leaderboard/settings", {"api_key": args.api_key}) if args.api_key else _get(c, "/api/leaderboard/settings")
-        _out(d)
-
-
 def cmd_telemetry(args):
     with _client(args.server) as c:
         d = _get(c, "/api/telemetry")
@@ -1174,8 +1163,6 @@ commands (65):
   batch-status --batch-id ID    Check batch status
   leaderboard                   View leaderboard
   leaderboard-delete / leaderboard-clear  Delete entries
-  leaderboard-sync              Sync leaderboard online
-  leaderboard-settings          Get/set leaderboard settings
   telemetry                     Show CPU/RAM/GPU stats
   build-docker                  Build Docker sandbox image
   docker-status                 Check Docker availability
@@ -1429,10 +1416,6 @@ examples:
     ld = sub.add_parser("leaderboard-delete", parents=[common], help="Delete from leaderboard")
     ld.add_argument("--run-id", type=int, required=True)
     sub.add_parser("leaderboard-clear", parents=[common], help="Clear leaderboard")
-    ls = sub.add_parser("leaderboard-sync", parents=[common], help="Sync leaderboard online")
-    ls.add_argument("--api-key", default="")
-    lset = sub.add_parser("leaderboard-settings", parents=[common], help="Get/set leaderboard settings")
-    lset.add_argument("--api-key", default="")
 
     sub.add_parser("telemetry", parents=[common], help="Show system telemetry")
     sub.add_parser("build-docker", parents=[common], help="Build Docker sandbox image")
@@ -1476,8 +1459,7 @@ COMMANDS = {
     "export-history": cmd_export_history, "export-selected": cmd_export_selected,
     "batch-status": cmd_batch_status,
     "leaderboard": cmd_leaderboard, "leaderboard-delete": cmd_leaderboard_delete,
-    "leaderboard-clear": cmd_leaderboard_clear, "leaderboard-sync": cmd_leaderboard_sync,
-    "leaderboard-settings": cmd_leaderboard_settings, "telemetry": cmd_telemetry,
+    "leaderboard-clear": cmd_leaderboard_clear, "telemetry": cmd_telemetry,
     "pause": cmd_pause, "resume": cmd_resume, "halt": cmd_halt,
     "resume-queue": cmd_resume_queue, "cancel-resume": cmd_cancel_resume, "queue-move": cmd_queue_move,
     "retry-failed": cmd_retry_failed,

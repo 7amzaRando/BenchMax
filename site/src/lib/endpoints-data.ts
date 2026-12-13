@@ -387,25 +387,6 @@ export const endpointCategories: EndpointCategory[] = [
         request: '{ confirm_text }',
         response: '{ history, leaderboard, status }',
       },
-      {
-        method: 'POST',
-        path: '/api/leaderboard/sync',
-        description: 'Sync local leaderboard to Supabase.',
-        response: '{ status }',
-      },
-      {
-        method: 'GET',
-        path: '/api/leaderboard/settings',
-        description: 'Get leaderboard sync settings.',
-        response: '{ api_key }',
-      },
-      {
-        method: 'POST',
-        path: '/api/leaderboard/settings',
-        description: 'Update leaderboard sync settings.',
-        request: '{ api_key }',
-        response: '{ status }',
-      },
     ],
   },
   {

@@ -142,21 +142,6 @@ def test_legacy_hf_token_migrated_on_read(tmp_path, monkeypatch):
         assert "legacy_token_abc" not in stored
 
 
-def test_legacy_lb_key_migrated_on_read(tmp_path, monkeypatch):
-    from backend.ops import state
-
-    f = tmp_path / ".lb_settings"
-    f.write_text("legacy-lb-key", encoding="utf-8")
-    monkeypatch.setattr(ds, "LB_SETTINGS_FILE", f)
-    monkeypatch.setattr(state, "_LB_SUPABASE_KEY", "")
-    monkeypatch.setattr(ds, "_harden_secret_file", lambda *a, **k: None)
-
-    assert ds.load_lb_settings() == "legacy-lb-key"
-
-    if _dpapi_available():
-        assert f.read_text(encoding="utf-8").startswith(ds._DPAPI_PREFIX)
-
-
 def test_legacy_webhook_urls_migrated_on_read(tmp_path, monkeypatch):
     f = tmp_path / ".webhooks.json"
     wh._reset_for_tests(f)

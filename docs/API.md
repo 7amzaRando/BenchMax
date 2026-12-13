@@ -1,6 +1,6 @@
 # BenchMax REST API
 
-92 route handlers under `/api/` - 90 in `backend/api.py` plus `GET /api/health` and `POST /api/shutdown` in `backend/main.py` (78 unique paths). Interactive docs (Swagger UI) at **http://localhost:8000/docs** when the server is running. MCP lives at `POST /mcp` (Streamable HTTP, outside the `/api` router).
+89 route handlers under `/api/` - 87 in `backend/api.py` plus `GET /api/health` and `POST /api/shutdown` in `backend/main.py` (76 unique paths). Interactive docs (Swagger UI) at **http://localhost:8000/docs** when the server is running. MCP lives at `POST /mcp` (Streamable HTTP, outside the `/api` router).
 
 **Versioning:** `/api/*` is frozen for back-compat. The same router is also served under `/api/v1/*` (same paths, e.g. `GET /api/v1/poll`) so new clients can pin a versioned base path; future breaking changes go under `/api/v2`.
 
@@ -169,9 +169,6 @@ Body: `{keep?, confirm?, dry_run?}`. Invalid `keep` → 400; VACUUM during an ac
 | `DELETE` | `/api/leaderboard` | Deprecated alias of `DELETE /api/runs` (kept for back-compat) |
 | `DELETE` | `/api/leaderboard/{id}` | Deprecated alias of `DELETE /api/runs?run_ids={id}` (kept for back-compat) |
 | `POST` | `/api/leaderboard/clear` | Clear all history + leaderboard |
-| `POST` | `/api/leaderboard/sync` | Sync to online leaderboard |
-| `GET` | `/api/leaderboard/settings` | Get sync settings |
-| `POST` | `/api/leaderboard/settings` | Set sync settings |
 
 ## Datasets & System
 
@@ -282,8 +279,6 @@ py cli.py results --run-id 1 --json                        # Results as JSON
 | `leaderboard` | View leaderboard |
 | `leaderboard-delete --run-id N` | Delete from leaderboard |
 | `leaderboard-clear` | Clear leaderboard |
-| `leaderboard-sync` | Sync leaderboard online |
-| `leaderboard-settings` | Get/set leaderboard settings |
 | `telemetry` | Show CPU/RAM/GPU stats |
 | `models` | List loaded models |
 | `build-docker` | Build Docker sandbox image |

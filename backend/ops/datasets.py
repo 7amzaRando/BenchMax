@@ -10,7 +10,6 @@ import socket
 import subprocess
 import sys
 import time
-import secrets
 import asyncio
 import ipaddress
 from pathlib import Path
@@ -19,17 +18,9 @@ from urllib.parse import urlparse, urlsplit, urlunsplit
 
 import pandas as pd
 import httpx
-from sqlalchemy.orm import joinedload
 
 from backend.config import ROOT, EXE_DIR, BENCH_NAMES, DATASETS
-from backend.database import Run, get_db
-
-import backend.ops.state as _state  # noqa: E402
-from backend.ops.state import (  # noqa: E402
-    _docker_daemon_running,
-    _LB_API_URL,
-)
-from backend.ops.stats import _compute_result_stats
+from backend.ops.state import _docker_daemon_running
 
 
 logger = logging.getLogger(__name__)
@@ -51,7 +42,6 @@ _dataset_scan_cache_time: float = 0.0
 _DATASET_SCAN_CACHE_TTL = 30.0  # seconds
 
 HF_TOKEN_FILE = ROOT / "records" / ".hf_token"
-LB_SETTINGS_FILE = ROOT / "records" / ".lb_settings"
 
 
 # ── Windows DPAPI at-rest protection (stdlib + ctypes only) ──────────────────
@@ -963,8 +953,8 @@ def _load_hf_token() -> str:
 def mask_secret(secret: str) -> dict:
     """Return only a constant mask + a boolean — never a prefix or a length.
 
-    Used at the API response boundary by the token and leaderboard-settings
-    endpoints so no secret characters leak to callers.
+    Used at the API response boundary by the token endpoint so no secret
+    characters leak to callers.
     """
     return {"token": "****", "set": bool(secret)}
 
@@ -1043,101 +1033,3 @@ def _save_hf_token(token: str) -> str:
         return "Token saved."
     except Exception as e:
         return f"Failed to save token: {e}"
-
-
-def save_lb_api_key(key: str) -> str:
-    """Save the Supabase API key for online leaderboard sync.
-
-    Args:
-        key: The Supabase anon/service key.
-
-    Returns:
-        str: Status message ("Saved.").
-    """
-    try:
-        os.makedirs(LB_SETTINGS_FILE.parent, exist_ok=True)
-        stored, protected = _protect_secret(key)
-        LB_SETTINGS_FILE.write_text(stored, encoding="utf-8")
-        _harden_secret_file(LB_SETTINGS_FILE, protected=protected)
-        _state._LB_SUPABASE_KEY = key  # single-source mutation (operations.py re-exports the initial value)
-        return "API key saved."
-    except Exception as e:
-        return f"Failed to save: {e}"
-
-
-def load_lb_settings() -> str:
-    """Load the saved Supabase API key from disk.
-
-    Returns:
-        str: The API key, or empty string if not configured.
-    """
-    # Single source of truth is state._LB_SUPABASE_KEY (datasets.py mutates it
-    # via attribute write; the from-import copy is only the initial value).
-    if not _state._LB_SUPABASE_KEY:
-        if LB_SETTINGS_FILE.exists():
-            try:
-                stored = LB_SETTINGS_FILE.read_text(encoding="utf-8").strip()
-                # Legacy plaintext gets re-protected on first read, not just next save.
-                _migrate_legacy_secret(LB_SETTINGS_FILE, stored)
-                _state._LB_SUPABASE_KEY = _read_secret(stored)
-            except Exception:
-                logger.warning(f"Failed to read leaderboard settings {LB_SETTINGS_FILE}", exc_info=True)
-    return _state._LB_SUPABASE_KEY
-
-
-async def sync_to_online_leaderboard(_trigger=0, api_key: str | None = None) -> str:
-    """Sync local leaderboard entries to the online Supabase leaderboard.
-
-    Args:
-        _trigger: Unused (for Gradio event wiring).
-        api_key: Optional override for the Supabase API key.
-
-    Returns:
-        str: Status message ("Synced N entries." or error).
-    """
-    try:
-        key = api_key or load_lb_settings()
-        if not key:
-            return "No API key configured."
-        with get_db() as db:
-            runs = db.query(Run).options(joinedload(Run.results)).filter(Run.status.in_(["COMPLETED", "FAILED"])).order_by(Run.id.desc()).all()
-            if not runs:
-                return "No completed runs to sync."
-            records = []
-            for r in runs:
-                results = r.results
-                stats = _compute_result_stats(results)
-                n = stats["total"]
-                ok = stats["correct"]
-                accuracy = stats["accuracy"]
-                avg_tps = stats["avg_tps"]
-                avg_ttft = stats["avg_ttft"]
-                records.append({
-                    "id": secrets.token_hex(8),
-                    "benchmark_name": r.benchmark_name,
-                    "model_name": r.model_name,
-                    "accuracy": accuracy,
-                    "samples": n,
-                    "passed": ok,
-                    "avg_tps": avg_tps,
-                    "avg_ttft": avg_ttft,
-                    "total_tokens": stats["total_tk"],
-                    "timestamp": r.created_at.isoformat() if r.created_at else "",
-                })
-        headers = {
-            "Content-Type": "application/json",
-            "apikey": key,
-            "Authorization": f"Bearer {key}",
-        }
-        async with httpx.AsyncClient(timeout=30) as hclient:
-            res = await hclient.post(
-                _LB_API_URL,
-                json=records,
-                headers=headers,
-            )
-        if res.status_code in (200, 201):
-            return f"Synced {len(records)} entries."
-        else:
-            return f"Sync failed ({res.status_code}): {res.text[:200]}"
-    except Exception as e:
-        return f"Sync error: {e}"

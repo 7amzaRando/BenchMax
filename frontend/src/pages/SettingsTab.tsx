@@ -145,8 +145,6 @@ export default function SettingsTab() {
   const [hfToken, setHfToken] = useState('')
   const [hfSaved, setHfSaved] = useState(false)
   const [hfError, setHfError] = useState<string | null>(null)
-  const [lbKey, setLbKey] = useState('')
-  const [lbSaved, setLbSaved] = useState(false)
   const [mcp, setMcp] = useState<api.McpInfo | null>(null)
   const [mcpClient, setMcpClient] = useState('claude')
   const [mcpInstalled, setMcpInstalled] = useState<string | null>(null)
@@ -308,11 +306,6 @@ export default function SettingsTab() {
       const t = (r as { token?: string }).token || ''
       if (t.includes('*')) { setHfToken(''); setHfSaved(true) }
       else { setHfToken(t); setHfSaved(!!t) }
-    }).catch(() => {})
-    api.getLeaderboardSettings().then((d: { api_key?: string }) => {
-      const k = d.api_key || ''
-      if (k.includes('*')) { setLbKey(''); setLbSaved(true) }
-      else { setLbKey(k); setLbSaved(!!k) }
     }).catch(() => {})
     loadCustoms()
   }, [])
@@ -713,21 +706,6 @@ export default function SettingsTab() {
               </button>
             </div>
             {hfError && <p id="hf-token-error" role="alert" className="mt-1 text-[11px] text-red-600 dark:text-red-400">{hfError}</p>}
-          </div>
-          <div>
-            <span className="text-xs font-medium">Leaderboard key <Hint text="Needed for online leaderboard sync." />{lbSaved && <span className="ml-1 text-[10px] px-1.5 py-0.5 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200 dark:bg-emerald-950/30 dark:text-emerald-300 dark:border-emerald-900">saved</span>}</span>
-            <div className="mt-1.5 flex gap-2">
-              <input
-                type="password" value={lbKey} onChange={e => setLbKey(e.target.value)}
-                placeholder={lbSaved ? 'Saved — type to replace' : 'API key'} className={inputCls} aria-label="Leaderboard API key"
-              />
-              <button
-                onClick={async () => { await api.saveLeaderboardSettings(lbKey); setLbSaved(!!lbKey); toast({ title: 'Leaderboard key saved', variant: 'success' }) }}
-                className="px-4 py-2 rounded-lg bg-primary text-white text-sm font-medium hover:bg-[var(--primary-dark)] shrink-0"
-              >
-                Save
-              </button>
-            </div>
           </div>
         </div>
       </Section>

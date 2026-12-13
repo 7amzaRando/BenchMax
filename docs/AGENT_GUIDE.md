@@ -163,8 +163,6 @@ py cli.py export-selected --run-ids 1,2 -o selected.csv
 py cli.py leaderboard
 py cli.py leaderboard-delete --run-id 1           # --yes to skip prompt
 py cli.py leaderboard-clear                        # --yes to skip prompt
-py cli.py leaderboard-sync --api-key YOUR_KEY
-py cli.py leaderboard-settings --api-key YOUR_KEY
 ```
 
 ### Datasets

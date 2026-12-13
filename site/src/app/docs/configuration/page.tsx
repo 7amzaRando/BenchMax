@@ -43,7 +43,6 @@ export default function ConfigurationPage() {
           <ConfigRow name="LOCALAPPDATA" description="Windows: %LOCALAPPDATA%\\BenchMax holds DB in .exe builds." />
           <ConfigRow name="XDG_CACHE_HOME" description="Linux/macOS fallback for DB cache dir." />
           <ConfigRow name="BENCHMAX_LOG_LEVEL" default="INFO" description="Log level (DEBUG / INFO / WARNING)." />
-          <ConfigRow name="SUPABASE_URL / SUPABASE_KEY" description="Online leaderboard sync. Also available via POST /api/leaderboard/settings." />
         </div>
       </section>
 

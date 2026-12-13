@@ -25,8 +25,6 @@ from backend.ops.state import (  # noqa: E402,F401
     _docker_daemon_running,
     _halt_events,
     _EMA_ALPHA,
-    _LB_SUPABASE_KEY,
-    _LB_API_URL,
     _batch_lock,
     _halt_events_lock,
     _telemetry_lock,
@@ -148,7 +146,6 @@ from backend.ops.datasets import (  # noqa: E402,F401
     _dataset_scan_cache_time,
     _DATASET_SCAN_CACHE_TTL,
     HF_TOKEN_FILE,
-    LB_SETTINGS_FILE,
     normalize_provider_url,
     get_default_provider,
     set_default_provider,
@@ -167,9 +164,6 @@ from backend.ops.datasets import (  # noqa: E402,F401
     _load_hf_token,
     _harden_secret_file,
     _save_hf_token,
-    save_lb_api_key,
-    load_lb_settings,
-    sync_to_online_leaderboard,
 )
 
 logger = logging.getLogger(__name__)
@@ -192,7 +186,6 @@ __all__ = [
     "normalize_provider_url", "get_default_provider", "set_default_provider",
     "resolve_api_url", "check_provider_health", "list_provider_models",
     "register_webhook", "list_webhooks", "delete_webhook", "fire_run_webhook",
-    "save_lb_api_key", "load_lb_settings", "sync_to_online_leaderboard",
     "get_run_status", "get_run_meta", "update_run_notes", "get_depth_results", "build_poll_payload",
     "retry_failed_samples", "load_retry_chain", "resolve_retry_root",
     "compute_effective_stats", "get_retry_summary", "get_run_telemetry",

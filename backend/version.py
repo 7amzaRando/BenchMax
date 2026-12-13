@@ -6,4 +6,4 @@ code imports from here; the frontend reads it at runtime via GET /api/version
 (falling back to its build-time string when the server is unreachable).
 """
 
-__version__ = "3.0.0"
+__version__ = "3.0.1"

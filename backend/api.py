@@ -29,7 +29,6 @@ from backend.operations import (  # noqa: E402
     export_all_history_markdown,
     _scan_datasets, install_dataset, install_all_missing,
     _load_hf_token, _save_hf_token,
-    save_lb_api_key, load_lb_settings, sync_to_online_leaderboard,
     poll,
     start_model_queue, get_model_queue_state, halt_model_queue, skip_current_model,
     resume_model_queue,
@@ -184,9 +183,6 @@ class ScheduleUpdateRequest(BaseModel):
 class WebhookEventsRequest(BaseModel):
     events: list[str]
 
-
-class ApiKeyRequest(BaseModel):
-    api_key: str
 
 class HfTokenRequest(BaseModel):
     token: str = ""
@@ -1002,30 +998,6 @@ def api_clear_leaderboard(req: ConfirmClear):
         "leaderboard": _df_to_dict(lb_df),
         "status": status,
     }
-
-
-@router.get("/leaderboard/settings")
-@handle_api_errors
-def api_lb_settings():
-    """Get the stored online leaderboard sync API key (masked for UI display)."""
-    masked = mask_secret(load_lb_settings())
-    # Keep the historical shape: empty string when no key is stored.
-    return {"api_key": masked["token"] if masked["set"] else ""}
-
-
-@router.post("/leaderboard/settings")
-@handle_api_errors
-def api_save_lb_settings(req: ApiKeyRequest):
-    """Save the online leaderboard sync API key."""
-    return {"status": save_lb_api_key(req.api_key)}
-
-
-@router.post("/leaderboard/sync")
-@handle_api_errors
-async def api_sync_leaderboard(req: ApiKeyRequest = Body(default=ApiKeyRequest(api_key=""))):
-    """Sync the local leaderboard to the configured online endpoint."""
-    status = await sync_to_online_leaderboard(1, api_key=req.api_key)
-    return {"status": status}
 
 
 @router.get("/telemetry")
