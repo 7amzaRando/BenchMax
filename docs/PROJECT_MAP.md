@@ -27,7 +27,7 @@
 
 | | |
 |---|---|
-| **Name / version** | BenchMax v3.0.1 - `backend/version.py` is the single source of truth |
+| **Name / version** | BenchMax v3.0.2 - `backend/version.py` is the single source of truth |
 | **License** | AGPL v3 |
 | **Stack** | Python 3.11 (FastAPI, SQLAlchemy, httpx) · React 19 + TypeScript + Vite + Recharts · SQLite (WAL) · Docker (`benchmax-sandbox`) for code grading |
 | **Shape** | Single-process web app mounted at `http://localhost:8000` — FastAPI serves the built SPA and the REST API on one port |
