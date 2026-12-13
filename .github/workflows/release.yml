@@ -138,7 +138,7 @@ jobs:
       - name: Generate third-party license inventory
         run: |
           pip install pip-licenses==5.0.0
-          pip-licenses --format=json --with-license-urls --with-system > THIRD_PARTY_LICENSES.json
+          pip-licenses --format=json --with-urls --with-system > THIRD_PARTY_LICENSES.json
         shell: bash
 
       - name: Publish GitHub Release
