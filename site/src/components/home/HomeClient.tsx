@@ -335,9 +335,10 @@ export default function HomeClient() {
                 <div className="code-surface rounded-xl p-4 font-mono text-xs leading-relaxed overflow-x-auto">
                   <div className="text-muted-fg">$ git clone https://github.com/7amzaRando/BenchMax.git</div>
                   <div className="text-muted-fg">$ cd BenchMax && python -m venv .venv</div>
-                  <div className="text-muted-fg">$ .venv/Scripts/pip install -r backend/requirements.txt</div>
-                  <div className="text-muted-fg">$ cd frontend && npm install && npm run build && cd ..</div>
-                  <div className="text-primary">$ .venv/Scripts/uvicorn backend.main:app --port 8000</div>
+                  <div className="text-muted-fg">$ . .venv/bin/activate  # Windows: .venv\Scripts\activate</div>
+                  <div className="text-muted-fg">$ python -m pip install --require-hashes -r backend/requirements.lock</div>
+                  <div className="text-muted-fg">$ cd frontend && npm ci && npm run build && cd ..</div>
+                  <div className="text-primary">$ uvicorn backend.main:app --port 8000</div>
                   <div className="text-muted-fg mt-2"># → http://localhost:8000</div>
                 </div>
               </div>

@@ -42,8 +42,8 @@ export default function GettingStartedPage() {
         <h2 className="text-2xl font-bold tracking-tight mb-4">Requirements</h2>
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
           {[
-            { k: 'Python 3.11+', v: 'Backend runtime' },
-            { k: 'Node.js 18+', v: 'Frontend build' },
+            { k: 'Python 3.11', v: 'Backend runtime (the lock is compiled for 3.11)' },
+            { k: 'Node.js 22+', v: 'Frontend build' },
             { k: 'Docker Desktop', v: 'For 6 code benchmarks (benchmax-sandbox) + native Aider harness' },
             { k: 'API endpoint', v: 'LM Studio / Ollama / OpenAI / any OpenAI-compatible' },
           ].map(r => (
@@ -84,12 +84,12 @@ cd BenchMax`}</CodeBlock>
           <CodeBlock>{`python -m venv .venv
 .venv\\Scripts\\activate          # Windows
 # source .venv/bin/activate       # macOS / Linux
-.venv\\Scripts\\pip install -r backend/requirements.txt`}</CodeBlock>
+python -m pip install --require-hashes -r backend/requirements.lock`}</CodeBlock>
         </Step>
 
         <Step number={3} title="Build the frontend">
           <CodeBlock>{`cd frontend
-npm install
+npm ci
 npm run build
 cd ..`}</CodeBlock>
           <p className="text-xs text-muted-fg mt-2">Without this, the API works but the dashboard at <code className="text-foreground">/</code> shows a 404.</p>
@@ -104,8 +104,8 @@ cd ..`}</CodeBlock>
         <Step number={5} title="Optional: install datasets">
           <CodeBlock>{`# Via the dashboard: Connection tab → Datasets → Install All
 # Or individually:
-.venv\\Scripts\\python scripts/fetch_humaneval.py
-.venv\\Scripts\\python scripts/fetch_mmlu_pro.py
+python scripts/fetch_humaneval.py
+python scripts/fetch_mmlu_pro.py
 # …or:  POST /api/datasets/install-all`}</CodeBlock>
         </Step>
       </div>
@@ -119,8 +119,8 @@ cd ..`}</CodeBlock>
             </p>
           </Step>
           <Step number={7} title="Start BenchMax">
-            <CodeBlock>{`.venv\\Scripts\\uvicorn backend.main:app --port 8000
-# → http://localhost:8000  (or run.bat on Windows)`}</CodeBlock>
+            <CodeBlock>{`uvicorn backend.main:app --port 8000
+# → http://localhost:8000  (Windows: run.bat)`}</CodeBlock>
           </Step>
           <Step number={8} title="Run a benchmark">
             <p className="text-sm text-muted-fg leading-relaxed">
