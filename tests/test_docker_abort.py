@@ -61,6 +61,8 @@ class TestPreflightAbort:
         with get_db() as db:
             bench = HumanEvalBenchmark(db, MagicMock(), quick_test=True)
             with patch("backend.sandbox.docker_executor.is_sandbox_usable_cached",
+                       return_value=False), \
+                 patch("backend.sandbox.docker_executor.wait_for_docker",
                        return_value=False):
                 opened = bench._open_run(run_id, {"quick_test": True})
         assert opened is None
@@ -126,6 +128,8 @@ class TestMidRunAbort:
             with patch("backend.sandbox.docker_executor.is_sandbox_usable_cached",
                        return_value=True), \
                  patch("backend.sandbox.docker_executor.is_docker_available_cached",
+                       return_value=False), \
+                 patch("backend.sandbox.docker_executor.wait_for_docker",
                        return_value=False):
                 asyncio.run(bench.run_evaluation(run_id, {"quick_test": True}))
 
@@ -141,10 +145,59 @@ class TestMidRunAbort:
             assert db.query(Run).filter(Run.id == run_id).first().termination_reason == "docker_unavailable"
 
 
+class TestMidRunRecovery:
+    def test_wait_recovery_reruns_the_same_sample(self):
+        """A Docker loss that recovers re-runs the sample instead of skipping it."""
+        from backend.benchmarks.base import BaseBenchmark
+
+        run_id = _seed_run()
+        client = MagicMock()
+        client._rep_disabled = True
+        client._repetition_detected = False
+        calls = {"n": 0}
+
+        class FlakyDockerBench(BaseBenchmark):
+            def load_dataset(self):
+                return [{"task_id": "fake/0", "prompt": "p"}]
+
+            async def evaluate_sample(self, sample, params, model_name):
+                calls["n"] += 1
+                base = {
+                    "prompt": "p", "raw_response": "x", "extracted_code": "",
+                    "error_message": "", "elapsed_time": 0.1, "tps": 1.0,
+                    "ttft": 0.0, "thinking_tokens": 0, "response_tokens": 1,
+                }
+                if calls["n"] == 1:
+                    return {**base, "correct": False,
+                            "scoring_details": {"skipped": True,
+                                                "skip_reason": "docker_unavailable"}}
+                return {**base, "correct": True}
+
+        with get_db() as db:
+            bench = FlakyDockerBench(db, client, quick_test=True)
+            with patch("backend.sandbox.docker_executor.is_sandbox_usable_cached",
+                       return_value=True), \
+                 patch("backend.sandbox.docker_executor.is_docker_available_cached",
+                       return_value=False), \
+                 patch("backend.sandbox.docker_executor.wait_for_docker",
+                       return_value=True):
+                asyncio.run(bench.run_evaluation(run_id, {"quick_test": True}))
+
+        assert calls["n"] == 2  # skipped once, then re-run after the wait
+        with get_db() as db:
+            run = db.query(Run).filter(Run.id == run_id).first()
+            assert run.status == "COMPLETED"
+            rows = db.query(Result).filter(Result.run_id == run_id).all()
+            assert len(rows) == 1
+            assert rows[0].correct is True
+
+
 class TestBatchChainSkip:
     def _chain(self, run_id):
         from backend.ops.lifecycle import _chain_batch
         with patch("backend.sandbox.docker_executor.is_sandbox_usable_cached",
+                   return_value=False), \
+             patch("backend.sandbox.docker_executor.wait_for_docker",
                    return_value=False), \
              patch("backend.ops.lifecycle._start_benchmark_thread") as start:
             _chain_batch([run_id], "", "", 0.0, 2048, "", True)

@@ -85,7 +85,7 @@ export default function RunBenchmarkTab() {
   // a single model use the same lifecycle explicitly.
   const [loadModels, setLoadModels] = useState(false)
   const [queueState, setQueueState] = useState<Record<string, unknown> | null>(null)
-  const [liveOverride, setLiveOverride] = useState<Record<string, unknown> | null>(null)
+  const [liveOverride, setLiveOverride] = useState<api.DisplayStatus | null>(null)
   /** Run id + creation time + the payload seen at refresh time, so only a
    *  genuinely newer poll tick for that run supersedes a manual snapshot. */
   const liveOverrideMetaRef = useRef<{ runId: number; ts: number; seenStatus: api.PollResponse | null } | null>(null)
@@ -142,7 +142,7 @@ export default function RunBenchmarkTab() {
       const d = await api.getRunStatus(activeRunId)
       liveOverrideMetaRef.current = { runId: activeRunId, ts: Date.now(), seenStatus: runStatus }
       setLiveOverride({
-        status: d.status, current_index: d.current_index, total_samples: d.total_samples,
+        status: d.status,
         accuracy: d.accuracy_display || `${d.accuracy}%`, avg_tps: `${d.avg_tps} t/s`, avg_ttft: `${d.avg_ttft} s`,
         token_stats: (() => { const tk = (d.thinking_tokens || 0) + (d.response_tokens || 0); const tp = tk ? Math.round((d.thinking_tokens||0)/tk*100):0; const rp = tk ? 100 - tp : 0; return `🧠 ${tp}% · 💬 ${rp}% · Σ ${tk}` })(),
         progress: d.total_samples ? d.current_index / d.total_samples : 0,
@@ -189,7 +189,7 @@ export default function RunBenchmarkTab() {
     setModelQuant(api.modelQuantization(meta) || '')
   }, [connection.selectedModel, connection.metadata])
 
-  const localRunStatus = runStatus?.run_progress ? {
+  const localRunStatus: api.DisplayStatus | null = runStatus?.run_progress ? {
     status: runStatus.run_progress.status_md || '', accuracy: runStatus.run_progress.accuracy || '0%', avg_tps: runStatus.run_progress.avg_tps || '—', avg_ttft: runStatus.run_progress.avg_ttft || '—', token_stats: runStatus.run_progress.token_stats || '—', progress: runStatus.run_progress.progress || 0,
   } : null
   const activeBatchData = runStatus?.batch_progress?.batch_id ? {
@@ -730,14 +730,14 @@ export default function RunBenchmarkTab() {
         <Card>
           <CardHeader className="pb-3">
             <CardTitle className="text-sm flex items-center gap-2">
-              <span className={`w-2 h-2 rounded-full ${(displayStatus as any).status?.includes('RUNNING') ? 'bg-emerald-500 animate-pulse' : 'bg-zinc-400'}`} />
+              <span className={`w-2 h-2 rounded-full ${displayStatus.status?.includes('RUNNING') ? 'bg-emerald-500 animate-pulse' : 'bg-zinc-400'}`} />
               Live progress
-              <span className="text-xs font-normal text-muted-foreground truncate hidden sm:inline">{(displayStatus as any).status}</span>
+              <span className="text-xs font-normal text-muted-foreground truncate hidden sm:inline">{displayStatus.status}</span>
               <Button variant="outline" size="xs" className="ml-auto" onClick={handleRefresh}>↻ Refresh</Button>
             </CardTitle>
           </CardHeader>
           <CardContent className="space-y-3">
-            <Progress value={((displayStatus as any).progress || 0)*100} />
+            <Progress value={(displayStatus.progress || 0)*100} />
             {runStatus?.live_turn && (
               <div className="flex items-center gap-3 px-3 py-2 rounded-lg bg-primary/10 border border-primary/20 text-xs">
                 <span className="w-2 h-2 rounded-full bg-primary animate-pulse" />
@@ -746,12 +746,19 @@ export default function RunBenchmarkTab() {
                 <Progress value={(runStatus.live_turn.turn/runStatus.live_turn.max_turns)*100} className="flex-1 h-1.5 ml-2" />
               </div>
             )}
+            {runStatus?.docker_wait && (
+              <div className="flex items-center gap-3 px-3 py-2 rounded-lg bg-amber-500/10 border border-amber-500/30 text-xs">
+                <span className="w-2 h-2 rounded-full bg-amber-500 animate-pulse" />
+                <span className="font-semibold">Docker unavailable</span>
+                <span className="text-muted-foreground">{runStatus.docker_wait.message}</span>
+              </div>
+            )}
             <div className="grid grid-cols-2 gap-2">
               {[
-                { label:'Throughput', value:(displayStatus as any).avg_tps },
-                { label:'TTFT', value:(displayStatus as any).avg_ttft },
-                { label:'Accuracy', value:(displayStatus as any).accuracy },
-                { label:'Tokens', value:(displayStatus as any).token_stats || '—' },
+                { label:'Throughput', value: displayStatus.avg_tps },
+                { label:'TTFT', value: displayStatus.avg_ttft },
+                { label:'Accuracy', value: displayStatus.accuracy },
+                { label:'Tokens', value: displayStatus.token_stats || '—' },
                 { label:'ETA', value: runStatus?.run_progress?.eta || '—' },
               ].map(m=>(
                 <div key={m.label} className={`rounded-lg border bg-muted/40 px-3 py-2 ${m.label==='Tokens' ? 'col-span-2' : ''}`}>

@@ -171,7 +171,8 @@ class TestPollBuilder:
         payload = build_poll_payload(result)
         assert set(payload) == {"telemetry", "run_progress", "batch_progress",
                                 "active_run_override", "live_turn", "active_runs",
-                                "resume_queue", "anti_loop", "docker_notice"}
+                                "resume_queue", "anti_loop", "docker_notice",
+                                "docker_wait"}
         assert payload["batch_progress"]["summary"] == []
 
 

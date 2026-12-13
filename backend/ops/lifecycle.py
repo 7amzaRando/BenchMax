@@ -486,7 +486,20 @@ def _chain_batch(remaining_ids, api_url, api_key, temp, max_tokens, sys_prompt, 
         # most one docker info.
         from backend.config import benchmark_requires_docker
         if benchmark_requires_docker(run.benchmark_name):
-            from backend.sandbox.docker_executor import is_sandbox_usable_cached
+            from backend.sandbox.docker_executor import is_sandbox_usable_cached, wait_for_docker
+            if not is_sandbox_usable_cached():
+                # A daemon restart may still be in progress: wait out the
+                # bounded schedule. The shared cool-down (armed when a full
+                # schedule is exhausted) keeps a batch from paying it once per
+                # Docker-only sibling.
+                def _batch_stopped() -> bool:
+                    if _state.get_active_batch()[0] != run.batch_id:
+                        return True
+                    with _halt_events_lock:
+                        ev = _halt_events.get(next_run_id)
+                        return bool(ev and ev.is_set())
+
+                wait_for_docker(stop_check=_batch_stopped)
             if not is_sandbox_usable_cached():
                 logger.warning(
                     "Batch chaining: Docker unavailable — skipping %s (run %s).",
