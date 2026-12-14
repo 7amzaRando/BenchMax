@@ -132,6 +132,7 @@ class TestSanitizerParity:
 
 
 class TestCanonicalPassAtOne:
+    @pytest.mark.slow
     @pytest.mark.timeout(1800)
     def test_all_164_canonical_solutions_pass_base_and_plus(self):
         from backend.benchmarks.evalplus_official.eval import TIMEOUT
