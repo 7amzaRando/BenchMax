@@ -17,6 +17,7 @@ Without the frontend build, the API endpoints work but the browser UI will not l
 | `BENCHMAX_HOST` | `127.0.0.1` | Host for `run.bat` (set to `0.0.0.0` for LAN access) |
 | `BENCHMAX_PORT` | `8000` | Port for `run.bat` |
 | `BENCHMAX_RELOAD` | `0` | Set to `1` to opt into the `run.bat` dev reloader |
+| `BENCHMAX_TRUST_PROXY` | (unset) | Set to `1` only behind a reverse proxy: trusts `X-Forwarded-For` for the login limiter's client IP (otherwise the direct peer address is used) |
 | `HF_TOKEN` / `records/.hf_token` | (none) | HuggingFace token for gated datasets — set via `POST /api/hf-token` or `py cli.py hf-token --token` |
 | `LOCALAPPDATA` | (Windows) `%LOCALAPPDATA%\BenchMax` | DB/config storage in .exe builds (`records/benchmax.db`) |
 | `BENCHMAX_LOG_LEVEL` | `INFO` | Log level for `backend/logging_setup.py` (`DEBUG`/`INFO`/`WARNING`) |

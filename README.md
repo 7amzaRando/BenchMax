@@ -152,7 +152,7 @@ Full list with sample counts, scoring methods, and license notes: **[docs/BENCHM
   py cli.py run --model qwen3.5-0.8b --benchmark HumanEval --quick-test --wait
   ```
 - **MCP** — 31 tools for Claude, OpenCode, Cursor, and VS Code; register with `py cli.py install-mcp`.
-- **REST API** — 92 handlers across 78 paths (90 in `backend/api.py` plus health and shutdown), mirrored under `/api/v1/*`, with Swagger UI at `/docs`.
+- **REST API** — 90 handlers across 77 paths (88 in `backend/api.py` plus health and shutdown), mirrored under `/api/v1/*`, with Swagger UI at `/docs`.
 - **Webhooks** — subscribe to run events (completion, progress, start/pause/resume/halt/cancel/queue) and get a background POST when they fire.
 
 Details: **[docs/API.md](docs/API.md)** and **[docs/AGENT_GUIDE.md](docs/AGENT_GUIDE.md)**.
