@@ -10,22 +10,12 @@ from backend.benchmarks.ruler_tasks import (
     generate,
     string_match_all,
 )
+from tests.conftest import GEN_SHAPES, make_gen
 
 
-def _mock_gen(response=""):
-    return {
-        "model_name": "test",
-        "raw_response": response,
-        "thinking_content": "",
-        "answer_content": response,
-        "elapsed_time": 1.0,
-        "ttft": 0.2,
-        "tps": 50.0,
-        "prompt_tokens": 100,
-        "response_tokens": 20,
-        "thinking_tokens": 0,
-        "stream_timed_out": False,
-    }
+def _mock_gen(response="", shape="plain"):
+    """Legacy plain shape by default; shape='think' exercises the reasoning path."""
+    return make_gen(response, shape=shape)
 
 
 class TestGenerators:
@@ -84,9 +74,10 @@ class TestStringMatchAll:
 
 
 class TestEvaluateSample:
-    def _eval(self, task, answer, ctx=1024, refs=("alpha1", "beta2", "gamma3", "delta4"), monkeypatch=None):
+    def _eval(self, task, answer, ctx=1024, refs=("alpha1", "beta2", "gamma3", "delta4"),
+              monkeypatch=None, shape="plain"):
         db, client = MagicMock(), MagicMock()
-        client.generate_completion = AsyncMock(return_value=_mock_gen(answer))
+        client.generate_completion = AsyncMock(return_value=_mock_gen(answer, shape=shape))
         bench = RULERBenchmark(db, client, quick_test=True)
         if monkeypatch is not None:
             monkeypatch.setattr(
@@ -96,10 +87,12 @@ class TestEvaluateSample:
         sample = {"task_id": f"ruler/{task}/rep0", "task": task, "category": task, "reps": 1}
         return asyncio.run(bench.evaluate_sample(sample, {"temperature": 0.0, "context_length": ctx}, "test"))
 
-    def test_fabricated_correct_answer_scores_correct(self, monkeypatch):
+    @pytest.mark.parametrize("shape", GEN_SHAPES)
+    def test_fabricated_correct_answer_scores_correct(self, monkeypatch, shape):
         for task in TASK_NAMES:
             result = self._eval(
-                task, "Answer: ref-a, ref-b", refs=("ref-a", "ref-b"), monkeypatch=monkeypatch,
+                task, "Answer: ref-a, ref-b", refs=("ref-a", "ref-b"),
+                monkeypatch=monkeypatch, shape=shape,
             )
             assert result["correct"] is True, task
             assert result["scoring_details"]["score"] == 1.0

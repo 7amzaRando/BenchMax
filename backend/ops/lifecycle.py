@@ -32,7 +32,7 @@ from backend.ops.state import (  # noqa: E402
 
 from backend.ops.bench import (
     _build_run_params,
-    _clamp_stream_opts,
+    clamp_stream_opts,
     _instantiate_benchmark,
     _make_client,
     _run_async,
@@ -1195,7 +1195,7 @@ def resume_run(
                 stream_timeout = stored.get("stream_timeout")
             if stream_retries is None:
                 stream_retries = stored.get("stream_retries")
-            stream_timeout, stream_retries = _clamp_stream_opts(stream_timeout, stream_retries)
+            stream_timeout, stream_retries = clamp_stream_opts(stream_timeout, stream_retries)
 
             remaining_ids = None
             marker_batch_id = None

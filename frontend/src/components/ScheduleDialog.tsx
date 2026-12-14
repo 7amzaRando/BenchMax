@@ -4,6 +4,7 @@ import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Badge } from '@/components/ui/badge'
 import { useToast } from '@/components/ui/toast-provider'
+import { LoadingState } from '@/components/ui/loading-state'
 import * as api from '@/lib/api'
 
 const CRON_PRESETS = [
@@ -154,8 +155,8 @@ export default function ScheduleDialog({
               ))}
             </div>
             <div className="flex items-center gap-3">
-              <Button size="sm" disabled={busy || !models.length || !benchmarks.length} onClick={() => void create()}>
-                {busy ? 'Working…' : 'Create schedule'}
+              <Button size="sm" loading={busy} loadingText="Working…" disabled={!models.length || !benchmarks.length} onClick={() => void create()}>
+                Create schedule
               </Button>
               <span className="text-[11px] text-muted-foreground">One schedule per model × benchmark pair.</span>
             </div>
@@ -166,11 +167,13 @@ export default function ScheduleDialog({
           <div className="mt-5">
             <div className="flex items-center justify-between">
               <h3 className="text-xs font-semibold">Existing schedules ({schedules.length})</h3>
-              <Button size="xs" variant="outline" onClick={() => void reload()} disabled={loading}>
-                {loading ? 'Loading…' : 'Refresh'}
+              <Button size="xs" variant="outline" onClick={() => void reload()} loading={loading} loadingText="Loading…">
+                Refresh
               </Button>
             </div>
-            {schedules.length === 0 && !loading ? (
+            {schedules.length === 0 && loading ? (
+              <LoadingState label="Loading schedules…" className="mt-3 justify-center" />
+            ) : schedules.length === 0 ? (
               <p className="mt-3 rounded-lg border border-dashed p-4 text-center text-xs text-muted-foreground">
                 No schedules yet. Create one above.
               </p>

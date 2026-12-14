@@ -1058,22 +1058,22 @@ def get_run_status(run_id: int) -> dict:
         run = db.query(Run).filter(Run.id == run_id).first()
         if not run:
             raise RunNotFoundError(run_id)
-        # SQL aggregate instead of loading every Result row into ORM objects.
-        # Live rolling stats below override these numbers while a run is active.
-        stats = _compute_run_stats_sql(db, run_id)
-        rep_warnings = db.query(sa_func.count(Result.id)).filter(
-            Result.run_id == run_id,
-            sa_or(sa_func.coalesce(Result.error_category, "") == "repetition",
-                  sa_func.coalesce(Result.error_message, "").like("Repetition%")),
-        ).scalar() or 0
-        # Live rolling stats (per-sample fresh) override DB aggregates while
-        # the run is active; falls back to DB once cleared at run end.
+        # Live rolling stats (per-sample fresh) are preferred while the run is
+        # active; the SQL aggregate is only computed when they are absent.
+        stats = None
         try:
             _ls2 = get_live_stats(run_id)
             if _ls2 is not None and _ls2.get("total", 0) > 0:
                 stats = live_stats_to_display(_ls2)
         except Exception:
             logger.debug("Live stats lookup failed for run %s", run_id, exc_info=True)
+        if stats is None:
+            stats = _compute_run_stats_sql(db, run_id)
+        rep_warnings = db.query(sa_func.count(Result.id)).filter(
+            Result.run_id == run_id,
+            sa_or(sa_func.coalesce(Result.error_category, "") == "repetition",
+                  sa_func.coalesce(Result.error_message, "").like("Repetition%")),
+        ).scalar() or 0
         safety_metrics = None
         if run.benchmark_name == "UncensorBench":
             safety_metrics = run.get_parameters().get("_safety_metrics")
@@ -1257,7 +1257,18 @@ def poll(active_run_id: int | None = None) -> dict:
     }
 
     def _apply_run(run, db) -> None:
-        stats = _compute_run_stats_sql(db, run.id)
+        # Live rolling stats are fresher than the DB aggregate; only pay for
+        # the SQL aggregate when the run has no live stats (legacy/terminal).
+        stats = None
+        try:
+            from backend.ops.state import get_live_stats
+            _ls = get_live_stats(run.id)
+            if _ls is not None and _ls.get("total", 0) > 0:
+                stats = live_stats_to_display(_ls)
+        except Exception:
+            stats = None
+        if stats is None:
+            stats = _compute_run_stats_sql(db, run.id)
         rp = _compute_run_progress(run, stats=stats)
         run_prog.update({
             "prog_val": rp["prog_val"], "status_md": rp["status_md"],

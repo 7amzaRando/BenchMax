@@ -3,6 +3,7 @@ import {
   LineChart, Line, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer, ReferenceLine,
 } from 'recharts'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
+import { LoadingState } from '@/components/ui/loading-state'
 import * as api from '@/lib/api'
 
 interface ChartRow {
@@ -80,7 +81,7 @@ export function RunTelemetryCharts({ runId }: { runId: number }) {
     return <div className="text-xs text-muted-foreground py-2">Hardware telemetry unavailable for this run.</div>
   }
   if (!telemetry) {
-    return <div className="text-xs text-muted-foreground py-2">Loading hardware telemetry…</div>
+    return <LoadingState label="Loading hardware telemetry…" className="py-2" />
   }
   if (samples === 0) {
     return <div className="text-xs text-muted-foreground py-2">No telemetry recorded for this run.</div>

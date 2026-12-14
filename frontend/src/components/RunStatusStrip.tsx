@@ -65,7 +65,7 @@ export default memo(function RunStatusStrip({ runId }: { runId: number }) {
             size="xs"
             variant="outline"
             onClick={toggle}
-            disabled={busy}
+            loading={busy}
             title={paused ? 'Resume this run' : 'Pause this run — resume from the same sample'}
             aria-label={paused ? 'Resume run' : 'Pause run'}
           >

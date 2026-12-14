@@ -324,7 +324,7 @@ flowchart TB
 ```
 
 - Served by FastAPI from `frontend/dist/` — **rebuild (`npm run build`) after any `frontend/src/` change** or the browser keeps the stale bundle.
-- Styling: Tailwind + CSS-variable themes selected in Settings (dark default, no header toggle). Tests: vitest + React Testing Library (240 tests across 35 files).
+- Styling: Tailwind + CSS-variable themes selected in Settings (dark default, no header toggle). Tests: vitest + React Testing Library (252 tests across 37 files).
 
 ---
 
@@ -414,8 +414,8 @@ Both are **single-source state** in `ops/state.py` (never redefine those globals
 |---|---|---|
 | Dev run | `run.bat` → `.venv\Scripts\uvicorn backend.main:app --port 8000` | `BENCHMAX_RELOAD=1` for auto-reload |
 | Verify after edit | `.venv\Scripts\python -c "from backend.main import app"` | Fast import sanity check |
-| Backend tests | `.venv\Scripts\python -m pytest` | 1,555 tests / 89 files; Docker-marked tests skip without the image; CI gates ≥55% coverage (`fail_under = 55` in `pyproject.toml`; no `--cov-fail-under` in the workflows) |
-| Frontend tests | `cd frontend && npm test` | vitest + RTL, 240 tests / 35 files |
+| Backend tests | `.venv\Scripts\python -m pytest` | 1,565 tests / 90 files; Docker-marked tests skip without the image; CI gates ≥70% coverage (`fail_under = 70` in `pyproject.toml` and `--cov-fail-under=70` in the workflow) |
+| Frontend tests | `cd frontend && npm run test:coverage` | vitest + RTL, 252 tests / 37 files; coverage thresholds enforced in CI |
 
 Test counts are refreshed on release; when docs and the tree disagree, the tree wins.
 | Frontend build | `npm run build` | **Required** after any `frontend/src/` change |

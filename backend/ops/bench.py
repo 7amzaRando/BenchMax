@@ -4,7 +4,7 @@ import logging
 import asyncio
 
 from backend.config import BENCHMARKS, BENCHMARK_META, DATASETS, is_runtime_generated
-from backend.lm_studio.client import _clamp_stream_opts
+from backend.lm_studio.client import clamp_stream_opts
 
 
 
@@ -165,7 +165,7 @@ def _build_run_params(api_url, max_tokens, sys_prompt, temp, quick_test, disable
     params["disable_repetition_detection"] = disable_rep_detection
     if context_length is not None:
         params["context_length"] = context_length
-    timeout, retries = _clamp_stream_opts(stream_timeout, stream_retries)
+    timeout, retries = clamp_stream_opts(stream_timeout, stream_retries)
     params["stream_timeout"] = timeout
     params["stream_retries"] = retries
     # Staged metadata: moved into Run.run_meta_json when the thread starts,

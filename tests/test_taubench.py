@@ -11,6 +11,8 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
+from tests.conftest import GEN_SHAPES, make_gen
+
 DATA_DIR = Path(__file__).parents[1] / "data"
 DATA_PRESENT = (DATA_DIR / "taubench_airline_full.json").exists()
 needs_data = pytest.mark.skipif(not DATA_PRESENT, reason="Tau3-Airline data not installed")
@@ -20,21 +22,9 @@ def _run_async(coro):
     return asyncio.run(coro)
 
 
-def _mock_gen(response="###STOP###", tps=50.0, ttft=0.3):
-    return {
-        "model_name": "test-model",
-        "raw_response": response,
-        "thinking_content": "",
-        "answer_content": response,
-        "elapsed_time": 1.5,
-        "ttft": ttft,
-        "tps": tps,
-        "prompt_tokens": 100,
-        "response_tokens": 20,
-        "thinking_tokens": 0,
-        "answer_tokens": 20,
-        "stream_timed_out": False,
-    }
+def _mock_gen(response="###STOP###", tps=50.0, ttft=0.3, shape="plain"):
+    """Legacy plain shape by default; shape='think' exercises the reasoning path."""
+    return make_gen(response, shape=shape, tps=tps, ttft=ttft)
 
 
 def _bench(**kwargs):
@@ -223,21 +213,22 @@ class TestGoldReplay:
 
 # ── Conversation loop (mocked model) ────────────────────────────────
 
-def _router(agent_text, user_text):
+def _router(agent_text, user_text, shape="plain"):
     """Route generate_chat_completion to agent or user script by system prompt."""
     async def _route(messages, **kwargs):
         system = messages[0].get("content", "") if messages else ""
         if "<scenario>" in system:
-            return _mock_gen(user_text)
-        return _mock_gen(agent_text)
+            return _mock_gen(user_text, shape=shape)
+        return _mock_gen(agent_text, shape=shape)
     return _route
 
 
 class TestConversationLoop:
-    def test_user_stop_flow_scores_db_match(self):
+    @pytest.mark.parametrize("shape", GEN_SHAPES)
+    def test_user_stop_flow_scores_db_match(self, shape):
         bench = _bench(side_effect=_router(
             "Let me look that up for you.",
-            "Thanks, that answers it. ###STOP###"))
+            "Thanks, that answers it. ###STOP###", shape=shape))
         result = _run_async(bench.evaluate_sample(
             _sample(), {"temperature": 0.0, "max_completion_tokens": 512}, "test"))
         # No reference actions + no mutations -> DB matches gold.

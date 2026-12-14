@@ -37,6 +37,36 @@ from backend.ops.stats import (
 logger = logging.getLogger(__name__)
 
 
+def _quiesce_runs(ids, timeout: float = 10.0) -> None:
+    """Halt-signal benchmark threads and wait (bounded) for them to exit.
+
+    Deleting a run's rows while its thread is still writing can violate the
+    foreign key or resurrect deleted state. Best effort: a thread stuck in a
+    long generation must not block deletion forever.
+    """
+    import time
+    with _halt_events_lock:
+        for rid in (ids if ids is not None else list(_halt_events)):
+            ev = _halt_events.get(rid)
+            if ev is not None:
+                ev.set()
+    with _pause_events_lock:
+        for rid in (ids if ids is not None else list(_pause_events)):
+            ev = _pause_events.get(rid)
+            if ev is not None:
+                ev.set()  # release a paused run so it can observe the halt
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        with _active_threads_lock:
+            alive = [
+                t for rid, t in _active_threads.items()
+                if (ids is None or rid in ids) and getattr(t, "is_alive", lambda: False)()
+            ]
+        if not alive:
+            return
+        time.sleep(0.25)
+
+
 def _meta_dict(value) -> dict:
     return value if isinstance(value, dict) else {}
 
@@ -131,12 +161,17 @@ def load_history(offset: int = 0, limit: int = 0) -> tuple[pd.DataFrame, int]:
             avg_tokens = stats["avg_tokens"]
             median_tokens = stats.get("median_tokens", 0.0)
             duration_str = "—"
-            if r.status in ("COMPLETED", "FAILED", "HALTED") and r.updated_at and r.created_at:
-                diff_sec = int((r.updated_at - r.created_at).total_seconds())
-                if diff_sec >= 60:
-                    duration_str = f"{diff_sec // 60}m {diff_sec % 60}s"
-                else:
-                    duration_str = f"{diff_sec}s"
+            # Ended - started, never updated_at: notes/resume edits bump
+            # updated_at and would inflate an old run's duration by days.
+            if r.status in ("COMPLETED", "FAILED", "HALTED"):
+                start = r.started_at or r.created_at
+                end = r.ended_at or r.updated_at
+                if start and end:
+                    diff_sec = int((end - start).total_seconds())
+                    if diff_sec >= 60:
+                        duration_str = f"{diff_sec // 60}m {diff_sec % 60}s"
+                    else:
+                        duration_str = f"{diff_sec}s"
             elif r.status in ("RUNNING", "PAUSED"):
                 duration_str = "In Progress"
 
@@ -564,13 +599,9 @@ def delete_runs(run_ids_csv: str) -> tuple[pd.DataFrame, str]:
     ids = [int(x.strip()) for x in run_ids_csv.split(",") if x.strip().isdigit()]
     if not ids:
         return load_leaderboard(), "No valid run IDs provided."
-    # Signal any in-flight benchmark threads to stop before rows disappear
-    # underneath them; they check the event every sample iteration.
-    with _halt_events_lock:
-        for rid in ids:
-            ev = _halt_events.get(rid)
-            if ev is not None:
-                ev.set()
+    # Signal any in-flight benchmark threads and wait for them before rows
+    # disappear underneath them; they check the event every sample iteration.
+    _quiesce_runs(set(ids))
     # Drop queued intent first: the queue entry may own the rest of a batch
     # (remaining_ids), and those siblings must be parked, not stranded.
     from backend.ops.lifecycle import drop_queued_entry
@@ -633,10 +664,9 @@ def clear_all_history(confirm_text: str) -> tuple[pd.DataFrame, pd.DataFrame, st
         lb = load_leaderboard()
         return h, lb, "Type CONFIRM to clear all history."
 
-    # Stop in-flight threads so they don't write into deleted rows.
-    with _halt_events_lock:
-        for ev in _halt_events.values():
-            ev.set()
+    # Stop in-flight threads (and wait for them) so they don't write into
+    # deleted rows.
+    _quiesce_runs(None)
     with get_db() as db:
         try:
             from backend.database import RunTelemetry
@@ -739,3 +769,71 @@ def load_cross_comparison(run_ids_csv: str) -> tuple[pd.DataFrame, pd.DataFrame,
             pd.DataFrame(lat_rows) if lat_rows else pd.DataFrame(),
             pd.DataFrame(tok_rows) if tok_rows else pd.DataFrame(),
         )
+
+
+# ── Sample inspector reads (moved out of the API layer) ─────────────────────
+
+def _parse_json_or_invalid(raw) -> dict:
+    try:
+        value = json.loads(raw or "{}")
+        return value if isinstance(value, dict) else {"_invalid": True, "raw": str(raw or "")}
+    except (ValueError, TypeError):
+        return {"_invalid": True, "raw": str(raw or "")}
+
+
+def get_sample_detail(run_id: int, task_id: str) -> dict | None:
+    """Full stored detail for one sample by task id (History inspector)."""
+    with get_db() as db:
+        row = db.query(Result).filter(
+            Result.run_id == run_id, Result.task_id == task_id).first()
+        if row is None:
+            return None
+        try:
+            meta = row.get_meta()
+        except (ValueError, TypeError):
+            meta = {"_invalid": True, "raw": str(row.sample_meta_json or "")}
+        return {
+            "id": row.id,
+            "run_id": row.run_id,
+            "task_id": row.task_id,
+            "correct": bool(row.correct),
+            "prompt": row.prompt or "",
+            "raw_response": row.raw_response or "",
+            "extracted_code": row.extracted_code or "",
+            "error_message": row.error_message or "",
+            "error_category": row.error_category or "",
+            "finish_reason": row.finish_reason or "",
+            "elapsed_time": row.elapsed_time or 0.0,
+            "tps": row.tps or 0.0,
+            "ttft": row.ttft or 0.0,
+            "thinking_tokens": row.thinking_tokens or 0,
+            "response_tokens": row.response_tokens or 0,
+            "prompt_tokens": row.prompt_tokens or 0,
+            "scoring_details": _parse_json_or_invalid(row.scoring_details),
+            "sample_meta": meta,
+            "created_at": row.created_at.isoformat() if row.created_at else None,
+        }
+
+
+def get_sample_meta(run_id: int, sample_id: int) -> dict | None:
+    """Full stored detail for one sample by its Result id (inspector drawer)."""
+    with get_db() as db:
+        row = db.query(Result).filter(
+            Result.id == sample_id, Result.run_id == run_id).first()
+        if row is None:
+            return None
+        try:
+            meta = row.get_meta()
+        except (ValueError, TypeError):
+            meta = {"_invalid": True, "raw": str(row.sample_meta_json or "")}
+        return {
+            "run_id": run_id, "sample_id": row.id, "task_id": row.task_id,
+            "sample_meta": meta,
+            "scoring_details": _parse_json_or_invalid(row.scoring_details),
+            "finish_reason": row.finish_reason or "",
+            "error_category": row.error_category or "",
+            "attempt_index": row.attempt_index or 0,
+            "retried_task_ids": row.retried_task_ids or None,
+            "correct": bool(row.correct),
+            "error_message": row.error_message or "",
+        }

@@ -395,3 +395,15 @@ def test_model_queue_active_response_has_no_credentials():
         _model_queue_state.clear()
         _model_queue_state.update(saved)
 
+
+def test_sample_meta_route_is_not_shadowed_by_task_path_route():
+    """GET /runs/{id}/samples/{sample_id}/meta must match before the generic
+    {task_id:path} route (Starlette matches in registration order)."""
+    from starlette.routing import Match
+    from backend.api import router
+
+    scope = {"type": "http", "method": "GET",
+             "path": "/runs/1/samples/5/meta", "root_path": ""}
+    matching = [r.path for r in router.routes if r.matches(scope)[0] == Match.FULL]
+    assert matching[0] == "/runs/{run_id}/samples/{sample_id}/meta", matching
+

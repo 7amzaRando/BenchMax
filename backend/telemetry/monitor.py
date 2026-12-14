@@ -373,22 +373,32 @@ def get_system_metrics() -> dict:
     with _telemetry_cache_lock:
         cached = _telemetry_cache.get("last_result")
         cached_at = _telemetry_cache.get("cached_at", 0)
-        if cached and (now - cached_at) < _telemetry_cache_ttl:
-            # Return a copy to avoid mutating the cached object across callers
-            out = dict(cached)
-            out["cpu_percent"] = cpu_percent
-            out["cpu_load"] = cpu_percent
-            try:
-                vm = psutil.virtual_memory()
-                out["ram_total_gb"] = _sanitize_float(round(vm.total / (1024 ** 3), 2))
-                out["ram_used_gb"] = _sanitize_float(round(vm.used / (1024 ** 3), 2))
-                out["ram_percent"] = _sanitize_float(vm.percent)
-            except Exception:
-                logger.debug("Failed to gather fresh CPU/RAM metrics", exc_info=True)
-            return out
+        hit = dict(cached) if cached and (now - cached_at) < _telemetry_cache_ttl else None
+    if hit is not None:
+        # Return a copy to avoid mutating the cached object across callers
+        out = hit
+        out["cpu_percent"] = cpu_percent
+        out["cpu_load"] = cpu_percent
+        try:
+            vm = psutil.virtual_memory()
+            out["ram_total_gb"] = _sanitize_float(round(vm.total / (1024 ** 3), 2))
+            out["ram_used_gb"] = _sanitize_float(round(vm.used / (1024 ** 3), 2))
+            out["ram_percent"] = _sanitize_float(vm.percent)
+        except Exception:
+            logger.debug("Failed to gather fresh CPU/RAM metrics", exc_info=True)
+        return out
 
-        fresh = _gather_system_metrics_fresh(cpu_percent=cpu_percent)
-        _telemetry_cache = {"last_result": fresh, "cached_at": now}
+    # Gather OUTSIDE the lock: the GPU probe can spawn subprocesses with a
+    # multi-second timeout, and every poller would otherwise queue behind it.
+    fresh = _gather_system_metrics_fresh(cpu_percent=cpu_percent)
+    with _telemetry_cache_lock:
+        # Another caller may have refreshed while we gathered; never overwrite
+        # a newer snapshot with this one.
+        cached = _telemetry_cache.get("last_result")
+        cached_at = _telemetry_cache.get("cached_at", 0)
+        if cached and (time.time() - cached_at) < _telemetry_cache_ttl:
+            return dict(cached) | {"cpu_percent": cpu_percent, "cpu_load": cpu_percent}
+        _telemetry_cache = {"last_result": fresh, "cached_at": time.time()}
         return fresh
 
 

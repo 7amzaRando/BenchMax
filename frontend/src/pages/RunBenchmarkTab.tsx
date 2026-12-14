@@ -89,6 +89,8 @@ export default function RunBenchmarkTab() {
   /** Run id + creation time + the payload seen at refresh time, so only a
    *  genuinely newer poll tick for that run supersedes a manual snapshot. */
   const liveOverrideMetaRef = useRef<{ runId: number; ts: number; seenStatus: api.PollResponse | null } | null>(null)
+  const [starting, setStarting] = useState(false)
+  const [controlBusy, setControlBusy] = useState<'pause' | 'resume' | 'halt' | 'queue-pause' | 'queue-resume' | 'queue-halt' | 'queue-skip' | null>(null)
   const [haltConfirmOpen, setHaltConfirmOpen] = useState(false)
   const [queueHaltConfirmOpen, setQueueHaltConfirmOpen] = useState(false)
   const [queueSkipConfirmOpen, setQueueSkipConfirmOpen] = useState(false)
@@ -353,58 +355,64 @@ export default function RunBenchmarkTab() {
   const runCount = selectedModels.length * selectedBenchmarks.length
 
   async function handleStart() {
+    if (starting) return
     if (!selectedModels.length) { openError('No model selected', 'Connect and select at least one model first.'); return }
     if (!selectedBenchmarks.length) { openError('No benchmark selected', 'Select at least one benchmark.'); return }
 
+    setStarting(true)
     try {
-      const { ok, issues, warnings } = await api.checkRunReadiness({ benchmarks: selectedBenchmarks, quick_test: quickTest })
-      if (warnings?.length) {
-        toast({ title: 'Heads up', description: warnings.map(w => w.message).join(' '), variant: 'default' })
+      try {
+        const { ok, issues, warnings } = await api.checkRunReadiness({ benchmarks: selectedBenchmarks, quick_test: quickTest })
+        if (warnings?.length) {
+          toast({ title: 'Heads up', description: warnings.map(w => w.message).join(' '), variant: 'default' })
+        }
+        if (!ok) {
+          const actions: DialogAction[] = []
+          if (issues.some(i => i.action === 'install_dataset')) actions.push({ label: 'Install datasets', variant: 'soft', onClick: async () => { closeError(); try { await api.installAllDatasets(); toast({ title: 'Install started', description: 'Datasets installing in background.', variant: 'success' }) } catch (e:any){ toast({ title:'Install failed', description:e.message, variant:'error'}) } } })
+          if (issues.some(i => i.action === 'download_runtime')) actions.push({ label: 'Build Docker image', variant: 'soft', onClick: async () => { closeError(); try { const r = await api.downloadRuntimes(); toast({ title:'Docker', description:r.status, variant:'success'}) } catch(e:any){ toast({ title:'Build failed', description:e.message, variant:'error'}) } } })
+          openError('Cannot start', (<div className="space-y-2"><p className="text-sm">Resolve these first:</p><ul className="list-disc pl-5 space-y-1 text-sm">{issues.map((i,idx)=><li key={idx}>{i.message}</li>)}</ul></div>), actions.length? actions: undefined)
+          return
+        }
+      } catch (e: any) {
+        // Degraded check, not a silent pass — the start still proceeds with a
+        // visible warning so a broken readiness endpoint can't hide missing data.
+        toast({ title: 'Readiness check unavailable', description: e?.message || 'Starting without a preflight check.', variant: 'warning' })
       }
-      if (!ok) {
-        const actions: DialogAction[] = []
-        if (issues.some(i => i.action === 'install_dataset')) actions.push({ label: 'Install datasets', variant: 'soft', onClick: async () => { closeError(); try { await api.installAllDatasets(); toast({ title: 'Install started', description: 'Datasets installing in background.', variant: 'success' }) } catch (e:any){ toast({ title:'Install failed', description:e.message, variant:'error'}) } } })
-        if (issues.some(i => i.action === 'download_runtime')) actions.push({ label: 'Build Docker image', variant: 'soft', onClick: async () => { closeError(); try { const r = await api.downloadRuntimes(); toast({ title:'Docker', description:r.status, variant:'success'}) } catch(e:any){ toast({ title:'Build failed', description:e.message, variant:'error'}) } } })
-        openError('Cannot start', (<div className="space-y-2"><p className="text-sm">Resolve these first:</p><ul className="list-disc pl-5 space-y-1 text-sm">{issues.map((i,idx)=><li key={idx}>{i.message}</li>)}</ul></div>), actions.length? actions: undefined)
-        return
+      const common = {
+        api_url: connection.apiUrl, api_key: connection.apiKey,
+        temperature: useCustomTemp ? temperature : undefined,
+        max_tokens: maxTokens, system_prompt: systemPrompt, quick_test: quickTest,
+        disable_repetition_detection: disableRepDetection,
+        context_length: contextLength, stream_timeout: streamTimeout, stream_retries: streamRetries,
       }
-    } catch (e: any) {
-      // Degraded check, not a silent pass — the start still proceeds with a
-      // visible warning so a broken readiness endpoint can't hide missing data.
-      toast({ title: 'Readiness check unavailable', description: e?.message || 'Starting without a preflight check.', variant: 'warning' })
+      try {
+        if (execKind === 'queue') {
+          const r = await api.startModelQueue({ models: selectedModels, benchmarks: selectedBenchmarks, ...common })
+          // A locally started queue is a fresh completion candidate even if the
+          // previous queue ended terminal moments ago.
+          queueNotifiedRef.current = false
+          notifiedQueueIdRef.current = null
+          dispatch({ type: 'SET_ACTIVE_RUN_ID', payload: null }); dispatch({ type: 'SET_ACTIVE_BATCH_ID', payload: null }); setRunMsg(r.message)
+        } else if (execKind === 'batch') {
+          const r = await api.startBatch({ model: selectedModels[0], benchmarks: selectedBenchmarks, ...common })
+          if (r.run_id) dispatch({ type:'SET_ACTIVE_RUN_ID', payload:r.run_id}); if (r.batch_id) dispatch({ type:'SET_ACTIVE_BATCH_ID', payload:r.batch_id}); setRunMsg(r.message)
+        } else {
+          const r = await api.startRun({ model: selectedModels[0], benchmark: selectedBenchmarks[0], ...common })
+          dispatch({ type:'SET_ACTIVE_RUN_ID', payload:r.run_id}); dispatch({ type:'SET_ACTIVE_BATCH_ID', payload:null}); setRunMsg(r.message)
+        }
+      } catch (e:any) { openError('Failed to start', e.message) }
+    } finally {
+      setStarting(false)
     }
-    const common = {
-      api_url: connection.apiUrl, api_key: connection.apiKey,
-      temperature: useCustomTemp ? temperature : undefined,
-      max_tokens: maxTokens, system_prompt: systemPrompt, quick_test: quickTest,
-      disable_repetition_detection: disableRepDetection,
-      context_length: contextLength, stream_timeout: streamTimeout, stream_retries: streamRetries,
-    }
-    try {
-      if (execKind === 'queue') {
-        const r = await api.startModelQueue({ models: selectedModels, benchmarks: selectedBenchmarks, ...common })
-        // A locally started queue is a fresh completion candidate even if the
-        // previous queue ended terminal moments ago.
-        queueNotifiedRef.current = false
-        notifiedQueueIdRef.current = null
-        dispatch({ type: 'SET_ACTIVE_RUN_ID', payload: null }); dispatch({ type: 'SET_ACTIVE_BATCH_ID', payload: null }); setRunMsg(r.message)
-      } else if (execKind === 'batch') {
-        const r = await api.startBatch({ model: selectedModels[0], benchmarks: selectedBenchmarks, ...common })
-        if (r.run_id) dispatch({ type:'SET_ACTIVE_RUN_ID', payload:r.run_id}); if (r.batch_id) dispatch({ type:'SET_ACTIVE_BATCH_ID', payload:r.batch_id}); setRunMsg(r.message)
-      } else {
-        const r = await api.startRun({ model: selectedModels[0], benchmark: selectedBenchmarks[0], ...common })
-        dispatch({ type:'SET_ACTIVE_RUN_ID', payload:r.run_id}); dispatch({ type:'SET_ACTIVE_BATCH_ID', payload:null}); setRunMsg(r.message)
-      }
-    } catch (e:any) { openError('Failed to start', e.message) }
   }
 
-  async function handlePause(){ if(!activeRunId) return; try{ const r=await api.pauseRun(activeRunId); setRunMsg(r.status)}catch{ setRunMsg('Pause failed')} }
-  async function handleResume(){ if(!activeRunId) return; try{ const r=await api.resumeRun(activeRunId,{ api_url:connection.apiUrl, api_key:connection.apiKey, temperature: useCustomTemp? temperature:undefined, max_tokens:maxTokens, system_prompt:systemPrompt, quick_test:quickTest, disable_repetition_detection:disableRepDetection, context_length:contextLength, stream_timeout:streamTimeout, stream_retries:streamRetries}); setRunMsg(r.status)}catch{ setRunMsg('Resume failed')} }
-  async function handleHalt(){ if(!activeRunId) return; try{ const r=await api.haltRun(activeRunId); setRunMsg(r.status)}catch{ setRunMsg('Halt failed')} }
-  async function handleHaltModelQueue(){ try{ const r=await api.haltModelQueue(); setRunMsg(r.status)}catch{ setRunMsg('Halt queue failed')} }
-  async function handleSkipModelQueue(){ try{ const r=await api.skipModelQueue(); setRunMsg(r.status)}catch{ setRunMsg('Skip failed')} }
-  async function handleQueuePause(runId:number){ try{ const r=await api.pauseRun(runId); setRunMsg(r.status)}catch{ setRunMsg('Pause failed')} }
-  async function handleQueueResume(runId:number){ try{ const r=await api.resumeRun(runId,{}); setRunMsg(r.status)}catch{ setRunMsg('Resume failed')} }
+  async function handlePause(){ if(!activeRunId) return; setControlBusy('pause'); try{ const r=await api.pauseRun(activeRunId); setRunMsg(r.status)}catch{ setRunMsg('Pause failed')} finally{ setControlBusy(null) } }
+  async function handleResume(){ if(!activeRunId) return; setControlBusy('resume'); try{ const r=await api.resumeRun(activeRunId,{ api_url:connection.apiUrl, api_key:connection.apiKey, temperature: useCustomTemp? temperature:undefined, max_tokens:maxTokens, system_prompt:systemPrompt, quick_test:quickTest, disable_repetition_detection:disableRepDetection, context_length:contextLength, stream_timeout:streamTimeout, stream_retries:streamRetries}); setRunMsg(r.status)}catch{ setRunMsg('Resume failed')} finally{ setControlBusy(null) } }
+  async function handleHalt(){ if(!activeRunId) return; setControlBusy('halt'); try{ const r=await api.haltRun(activeRunId); setRunMsg(r.status)}catch{ setRunMsg('Halt failed')} finally{ setControlBusy(null) } }
+  async function handleHaltModelQueue(){ setControlBusy('queue-halt'); try{ const r=await api.haltModelQueue(); setRunMsg(r.status)}catch{ setRunMsg('Halt queue failed')} finally{ setControlBusy(null) } }
+  async function handleSkipModelQueue(){ setControlBusy('queue-skip'); try{ const r=await api.skipModelQueue(); setRunMsg(r.status)}catch{ setRunMsg('Skip failed')} finally{ setControlBusy(null) } }
+  async function handleQueuePause(runId:number){ setControlBusy('queue-pause'); try{ const r=await api.pauseRun(runId); setRunMsg(r.status)}catch{ setRunMsg('Pause failed')} finally{ setControlBusy(null) } }
+  async function handleQueueResume(runId:number){ setControlBusy('queue-resume'); try{ const r=await api.resumeRun(runId,{}); setRunMsg(r.status)}catch{ setRunMsg('Resume failed')} finally{ setControlBusy(null) } }
 
   const displayStatus = liveOverride || localRunStatus
   const selBenchMeta = benchmarks.find(b => b.name === selectedBenchmarks[0])
@@ -631,7 +639,7 @@ export default function RunBenchmarkTab() {
 
           {/* actions */}
           <div className="flex flex-wrap items-center gap-3 pt-1">
-            <Button size="lg" onClick={handleStart} disabled={!connection.connected || !selectedModels.length || !selectedBenchmarks.length} className="min-w-[210px]">
+            <Button size="lg" onClick={handleStart} loading={starting} loadingText="Starting…" disabled={!connection.connected || !selectedModels.length || !selectedBenchmarks.length} className="min-w-[210px]">
               {execKind === 'queue' ? `Start queue (${selectedModels.length}×${selectedBenchmarks.length})` : execKind === 'batch' ? `Start batch (${selectedBenchmarks.length})` : 'Start benchmark'}
             </Button>
             <Button variant="outline" size="sm" onClick={() => setScheduleOpen(true)}
@@ -643,21 +651,21 @@ export default function RunBenchmarkTab() {
             {connection.connected && (!selectedModels.length || !selectedBenchmarks.length) && <span className="text-xs text-muted-foreground">Select models + benchmarks</span>}
             {activeRunId && (
               <div className="flex gap-1.5">
-                <Button variant="outline" size="sm" onClick={handlePause} title="Pause this run" aria-label="Pause run">⏸</Button>
-                <Button variant="outline" size="sm" onClick={handleResume} title="Resume this run" aria-label="Resume run">▶</Button>
-                <Button variant="destructive" size="sm" onClick={()=>setHaltConfirmOpen(true)} aria-label="Halt run">⏹ Halt run</Button>
+                <Button variant="outline" size="sm" onClick={handlePause} loading={controlBusy === 'pause'} title="Pause this run" aria-label="Pause run">⏸</Button>
+                <Button variant="outline" size="sm" onClick={handleResume} loading={controlBusy === 'resume'} title="Resume this run" aria-label="Resume run">▶</Button>
+                <Button variant="destructive" size="sm" onClick={()=>setHaltConfirmOpen(true)} loading={controlBusy === 'halt'} aria-label="Halt run">⏹ Halt run</Button>
               </div>
             )}
             {queueState && !['completed','failed','idle','halted'].includes(queueState.status as string) && (
               <div className="flex gap-1.5">
                 {!!queueState.run_id && (
                   <>
-                    <Button variant="outline" size="sm" title="Pause current run (queue waits here)" aria-label="Pause current run" onClick={()=>handleQueuePause(queueState.run_id as number)}>⏸</Button>
-                    <Button variant="outline" size="sm" title="Resume current run in this queue" aria-label="Resume current run" onClick={()=>handleQueueResume(queueState.run_id as number)}>▶</Button>
+                    <Button variant="outline" size="sm" loading={controlBusy === 'queue-pause'} title="Pause current run (queue waits here)" aria-label="Pause current run" onClick={()=>handleQueuePause(queueState.run_id as number)}>⏸</Button>
+                    <Button variant="outline" size="sm" loading={controlBusy === 'queue-resume'} title="Resume current run in this queue" aria-label="Resume current run" onClick={()=>handleQueueResume(queueState.run_id as number)}>▶</Button>
                   </>
                 )}
-                <Button variant="outline" size="sm" onClick={()=>setQueueSkipConfirmOpen(true)}>⏭ Skip</Button>
-                <Button variant="destructive" size="sm" onClick={()=>setQueueHaltConfirmOpen(true)}>⏹ Halt queue</Button>
+                <Button variant="outline" size="sm" onClick={()=>setQueueSkipConfirmOpen(true)} loading={controlBusy === 'queue-skip'}>⏭ Skip</Button>
+                <Button variant="destructive" size="sm" onClick={()=>setQueueHaltConfirmOpen(true)} loading={controlBusy === 'queue-halt'}>⏹ Halt queue</Button>
               </div>
             )}
             <span className="ml-auto text-xs text-muted-foreground max-w-[260px] truncate hidden sm:inline">{runMsg}</span>

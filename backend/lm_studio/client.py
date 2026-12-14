@@ -36,7 +36,7 @@ STREAM_RETRIES_MIN, STREAM_RETRIES_MAX = 0, 5
 STREAM_RETRIES_DEFAULT = 1
 
 
-def _clamp_stream_opts(stream_timeout=None, stream_retries=None):
+def clamp_stream_opts(stream_timeout=None, stream_retries=None):
     """Validate the stream resilience options, falling back to defaults."""
     try:
         timeout = float(stream_timeout) if stream_timeout is not None else STREAM_TIMEOUT_DEFAULT
@@ -207,8 +207,8 @@ class LMStudioClient:
         # chunks: SSE chunk size varies wildly between providers, so a
         # chunk-based cadence made detection latency depend on the server.
         # Incoming text is sliced to this size, so 1-char and 1,000-char
-        # deltas produce identical checks. 20 chars ≈ 5 tokens keeps the
-        # 3/4-check confirmation windows at 60/80 chars of persistence.
+        # deltas produce identical checks. 20 chars ≈ 5 tokens: the 2/2-check
+        # confirmation window is ~40 chars of persistence.
         self._rep_check_chars = 20
         # Strategy D in the reasoning phase. Disabled 2026-11-25: reasoning
         # traces repeat enumeration phrasing while their state advances (all 77
@@ -235,8 +235,8 @@ class LMStudioClient:
         # step-by-step enumeration/case analysis ("Iteration i=3 ... i=4 ...",
         # "Try Arnold at position 3 ... position 4 ..."), where adjacent blocks
         # are 0.95+ similar because the template repeats while the values advance.
-        # A covers verbatim reasoning loops (needs 3 occurrences); C catches
-        # 150-char fragments repeated 3+ times. B is reasoning-only by design,
+        # A covers verbatim reasoning loops (f24: 1 occurrence in reasoning,
+        # 2 elsewhere); C catches 150-char fragments repeated 2+ times. B is reasoning-only by design,
         # so disabling it here means it never runs.
         self._rep_adjacent_reasoning = False
         # Deferred abort (2026-12-05, Loop Lab final test): when the detector
@@ -439,15 +439,15 @@ class LMStudioClient:
         Strategy B (adjacent similarity, reasoning phase only): last 200 chars are
             ≥95% similar to the preceding 200. Disabled for code/answer output,
             where boilerplate blocks make this the false-positive engine.
-        Strategy C (150-char fragment count): a 150-char tail fragment appears 3+ times.
-        Strategy D (shingle frequency): an exact 8-word shingle appears 5+ times —
-            high precision, catches drifting loops A/C miss.
+        Strategy C (150-char fragment count): a 150-char tail fragment appears 2+ times.
+        Strategy D (shingle frequency): an exact 8-word shingle appears 5+ times.
+            Disabled globally in the f24 config; kept for regression replay.
         Strategy P (period repeat): ≥3 consecutive near-identical 300–800 char blocks
-            anchored at the tail — catches long-period verbatim re-emissions.
+            anchored at the tail. Disabled globally in the f24 config.
 
         A single detection event is NOT enough to flag a loop — the per-phase
-        consecutive counter must reach the phase threshold (3 reasoning / 4
-        content) to confirm, eliminating transient false positives.
+        consecutive counter must reach the phase threshold (2 events in every
+        phase, the f24 config) to confirm, eliminating transient false positives.
         """
         buf = self._rep_buffers[phase]
         consecutive = self._rep_consecutive
@@ -915,7 +915,7 @@ class LMStudioClient:
         read_timeout/max_retries override the module defaults per call (used
         for per-run settings); None keeps the compiled-in defaults.
         """
-        read_timeout, max_retries = _clamp_stream_opts(read_timeout, max_retries)
+        read_timeout, max_retries = clamp_stream_opts(read_timeout, max_retries)
         stream_timeout = httpx.Timeout(None, connect=30.0, read=read_timeout, write=60.0, pool=30.0)
         last_exc: Optional[Exception] = None
         finish_reason = ""

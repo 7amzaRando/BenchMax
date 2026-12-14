@@ -53,19 +53,22 @@ _LOCKOUT_THRESHOLD = 5
 
 
 def _client_ip(request) -> str:
-    """Client IP for the limiter. Prefers the peer address; falls back to
-    X-Forwarded-For only when the peer is absent — BenchMax's documented LAN
-    trust model has no scrubbing proxy, so a direct peer is always truthful."""
+    """Client IP for the limiter. Uses the direct peer address; only trusts
+    X-Forwarded-For when BENCHMAX_TRUST_PROXY is set (a proxy deployment),
+    since an untrusted client can otherwise choose its own limiter key."""
     client = getattr(request, "client", None)
     host = getattr(client, "host", None) if client else None
     if host:
         return str(host)
-    xff = ""
-    try:
-        xff = request.headers.get("x-forwarded-for", "") or ""
-    except Exception:
-        pass
-    return xff.split(",")[0].strip() if xff else "unknown"
+    if (os.environ.get("BENCHMAX_TRUST_PROXY") or "").strip().lower() in ("1", "true", "yes"):
+        xff = ""
+        try:
+            xff = request.headers.get("x-forwarded-for", "") or ""
+        except Exception:
+            pass
+        if xff:
+            return xff.split(",")[0].strip()
+    return "unknown"
 
 
 def login_lock_remaining(ip: str) -> float:
@@ -79,11 +82,11 @@ def login_lock_remaining(ip: str) -> float:
 
 def record_login_failure(ip: str) -> None:
     """Register one failed attempt for ip and extend its lock if over the threshold."""
-    # Opportunistic prune so the dict can't grow unboundedly.
+    # Opportunistic prune so the dict can't grow unboundedly: drop every entry
+    # whose lock has expired (the escalation memory is re-earned cheaply).
     if len(_login_limiter) > 1000:
         now = time.time()
-        for key in [k for k, (_, lock_until) in _login_limiter.items()
-                    if lock_until < now and _login_limiter[k][0] < _LOCKOUT_THRESHOLD]:
+        for key in [k for k, (_, lock_until) in _login_limiter.items() if lock_until < now]:
             del _login_limiter[key]
     fails, _ = _login_limiter.get(ip, (0, 0.0))
     fails += 1
@@ -215,8 +218,13 @@ def verify_password(password: str) -> bool:
         algo, iters, salt_hex, hash_hex = raw.split("$")
         if algo != "pbkdf2_sha256":
             return False
+        iterations = int(iters)
+        # A corrupted/tampered file must not turn every login into a CPU bomb.
+        if not 100_000 <= iterations <= 1_000_000:
+            logger.warning("LAN password file has an out-of-range iteration count; refusing.")
+            return False
         digest = hashlib.pbkdf2_hmac(
-            "sha256", password.encode("utf-8"), bytes.fromhex(salt_hex), int(iters)
+            "sha256", password.encode("utf-8"), bytes.fromhex(salt_hex), iterations
         )
         return hmac.compare_digest(digest.hex(), hash_hex)
     except Exception:

@@ -45,6 +45,13 @@ _DATASET_FILES = {False: "humaneval_plus_full.json", True: "humaneval_plus_mini.
 EXPECTED_TASKS = 164
 EXPECTED_MINI_TASKS = 5
 EXPECTED_TOTAL_INPUTS = 124_253
+# SHA-256 over the canonical JSON of the official v0.1.10 rows. compute_expected
+# exec()s canonical_solution in-process, so the dataset must be proven official
+# before any exec (a swapped file in data/ would otherwise be code execution).
+OFFICIAL_ROWS_SHA256 = {
+    False: "edd9bfd59385b63ba39f42debc31465a1a2ecddf8c95ea5ad1f2e8cf64f2a631",
+    True: "876cbf16311b7571eb3187f9cc4f18a8a5d2954c05f150cd3d055f7969789670",
+}
 VERIFIER_ID = f"evalplus-master-{UPSTREAM_COMMIT}/dataset-{DATASET_VERSION}"
 
 _dataset_cache: Dict[Any, List[Dict[str, Any]]] = {}
@@ -113,6 +120,15 @@ def load_problems(quick_test: bool = False) -> List[Dict[str, Any]]:
         t32 = next(p for p in problems if p["task_id"] == "HumanEval/32")
         if t32["atol"] != 1e-4 or len(t32["base_input"]) + len(t32["plus_input"]) != 888:
             raise ValueError("HumanEval/32 oracle inputs/atol do not match official v0.1.10")
+
+    canonical = hashlib.sha256(json.dumps(
+        problems, sort_keys=True, separators=(",", ":"), ensure_ascii=False,
+    ).encode("utf-8")).hexdigest()
+    if canonical != OFFICIAL_ROWS_SHA256[bool(quick_test)]:
+        raise ValueError(
+            f"{path.name}: dataset rows are not the official v0.1.10 rows "
+            f"(content hash {canonical}); refusing to execute them"
+        )
 
     _dataset_cache[key] = problems
     return problems

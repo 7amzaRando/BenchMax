@@ -9,6 +9,7 @@ import * as api from '@/lib/api'
 import { BENCHMARK_COUNT } from '@/lib/version'
 import { useApp } from '@/lib/context'
 import { REDUCED_MOTION } from '@/lib/motion'
+import { LoadingState } from '@/components/ui/loading-state'
 
 function Medal({ rank }: { rank: number }) {
   if (rank === 1) return <span className="inline-flex items-center justify-center w-7 h-7 rounded-full bg-amber-400 text-slate-900 text-xs font-bold">1</span>
@@ -41,10 +42,18 @@ export default function LeaderboardTab({ onDelete }: { onDelete?: () => void }) 
   const [trendModel, setTrendModel] = useState('')
   const [trendBenchmark, setTrendBenchmark] = useState('')
   const [hideQuickTests, setHideQuickTests] = useState(false)
+  const [loading, setLoading] = useState(true)
+  const [exportBusy, setExportBusy] = useState(false)
+  const [deletingId, setDeletingId] = useState<number | null>(null)
 
   useEffect(()=>{ loadLeaderboard()}, [historyRefreshKey])
 
-  async function loadLeaderboard(){ try{ const d=await api.loadLeaderboard(); setEntries(d.leaderboard||[])}catch{ setStatusMsg('Failed to load leaderboard')} }
+  async function loadLeaderboard(){
+    setLoading(true); setStatusMsg('')
+    try{ const d=await api.loadLeaderboard(); setEntries(d.leaderboard||[])}
+    catch{ setStatusMsg('Failed to load leaderboard')}
+    finally{ setLoading(false) }
+  }
 
   const filtered = useMemo(()=>{
     let list=entries
@@ -66,14 +75,22 @@ export default function LeaderboardTab({ onDelete }: { onDelete?: () => void }) 
   },[filtered, sortCol, sortDir])
 
   function toggleSort(col: keyof api.LeaderboardEntry){ if(sortCol===col) setSortDir(d=>d==='asc'?'desc':'asc'); else { setSortCol(col); setSortDir('desc') } }
-  async function handleDelete(runId:number){ try{ const d=await api.deleteLeaderboardEntry(runId); setEntries(d.leaderboard||[]); onDelete?.(); dispatch({ type:'INCREMENT_HISTORY_REFRESH'}) }catch{ setStatusMsg('Failed to delete entry') } }
+  async function handleDelete(runId:number){
+    if (deletingId !== null) return
+    setDeletingId(runId)
+    try{ const d=await api.deleteLeaderboardEntry(runId); setEntries(d.leaderboard||[]); onDelete?.(); dispatch({ type:'INCREMENT_HISTORY_REFRESH'}) }
+    catch{ setStatusMsg('Failed to delete entry') }
+    finally{ setDeletingId(null) }
+  }
   function handleViewInHistory(runId:number){ dispatch({ type:'SET_ACTIVE_TAB', payload:'history'}); setTimeout(()=>{ document.querySelector(`[data-run-id="${runId}"]`)?.scrollIntoView({ behavior:'smooth', block:'center'})},300)}
   function handleExportLB(){
     // Browser-side for CSV (properly escaped) and JSON; Excel goes through
     // the server export (a real .xlsx writer is not bundled client-side).
     if (exportFormat === 'XLSX') {
+      setExportBusy(true)
       api.downloadAuthorized('/export/leaderboard?format=XLSX', 'leaderboard.xlsx')
         .catch(err => setStatusMsg(`Server export failed: ${String(err?.message || err)}`))
+        .finally(() => setExportBusy(false))
       return
     }
     const csvCell = (v: unknown) => `"${String(v ?? '').replace(/"/g, '""')}"`
@@ -111,11 +128,16 @@ export default function LeaderboardTab({ onDelete }: { onDelete?: () => void }) 
               </summary>
               <div className="absolute right-0 mt-1 z-20 w-56 rounded-lg border border-border bg-card shadow-lg p-1.5">
                 <button onClick={handleExportLB} className="w-full text-left px-2.5 py-2 rounded-md text-xs hover:bg-muted">Download (browser-side)</button>
-                <button onClick={() => api.downloadAuthorized(`/export/leaderboard?format=${exportFormat}`, `leaderboard.${exportFormat === 'XLSX' ? 'xlsx' : exportFormat.toLowerCase()}`).catch(err => setStatusMsg(`Server export failed: ${String(err?.message || err)}`))} className="w-full text-left px-2.5 py-2 rounded-md text-xs hover:bg-muted">Server export</button>
+                <button disabled={exportBusy} onClick={() => {
+                  setExportBusy(true)
+                  api.downloadAuthorized(`/export/leaderboard?format=${exportFormat}`, `leaderboard.${exportFormat === 'XLSX' ? 'xlsx' : exportFormat.toLowerCase()}`)
+                    .catch(err => setStatusMsg(`Server export failed: ${String(err?.message || err)}`))
+                    .finally(() => setExportBusy(false))
+                }} className="w-full text-left px-2.5 py-2 rounded-md text-xs hover:bg-muted disabled:opacity-60">{exportBusy ? 'Exporting…' : 'Server export'}</button>
               </div>
             </details>
           </div>
-          <Button variant="outline" size="sm" onClick={loadLeaderboard} title="Refresh leaderboard">↻</Button>
+          <Button variant="outline" size="sm" onClick={loadLeaderboard} loading={loading} title="Refresh leaderboard" aria-label="Refresh leaderboard">↻</Button>
           <Button variant={showTrend?'default':'outline'} size="sm" onClick={()=>setShowTrend(!showTrend)}>{showTrend?'Hide trend':'Trend'}</Button>
         </div>
         <span className="text-xs text-muted-foreground font-mono w-full sm:w-auto">{sorted.length} / {entries.length}</span>
@@ -176,10 +198,16 @@ export default function LeaderboardTab({ onDelete }: { onDelete?: () => void }) 
                   <td className="p-2 text-xs">{e.Passed}</td>
                   <td className="p-2 font-mono text-xs">{e.Tokens}</td>
                   <td className="p-2 text-xs whitespace-nowrap">{e.Date}</td>
-                  <td className="p-2"><div className="flex gap-1"><Button variant="outline" size="xs" onClick={()=>handleViewInHistory(e['Run ID'])}>View</Button><Button variant="ghost" size="xs" className="text-muted-foreground hover:text-red-600" onClick={()=>handleDelete(e['Run ID'])}>Delete</Button></div></td>
+                  <td className="p-2"><div className="flex gap-1"><Button variant="outline" size="xs" onClick={()=>handleViewInHistory(e['Run ID'])}>View</Button><Button variant="ghost" size="xs" className="text-muted-foreground hover:text-red-600" disabled={deletingId !== null} loading={deletingId === e['Run ID']} loadingText="" onClick={()=>handleDelete(e['Run ID'])}>Delete</Button></div></td>
                 </tr>
               ))}
-              {!sorted.length && <tr><td colSpan={11} className="p-8 text-center text-sm text-muted-foreground">{filter? 'No entries match filter.' : 'No completed runs yet. Complete a benchmark to appear here.'}</td></tr>}
+              {!sorted.length && (
+                <tr><td colSpan={11} className="p-8 text-center text-sm text-muted-foreground">
+                  {loading
+                    ? <LoadingState label="Loading leaderboard…" className="justify-center text-sm" />
+                    : filter ? 'No entries match filter.' : 'No completed runs yet. Complete a benchmark to appear here.'}
+                </td></tr>
+              )}
             </tbody>
           </table>
         </CardContent>

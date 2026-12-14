@@ -124,23 +124,6 @@ class TestSamplerLifecycle:
         assert first.t_offset >= 0.0
         assert first.cpu_percent == 25.0
 
-    def test_sampler_clamps_impossible_gpu_load(self, monkeypatch):
-        from backend.database import RunTelemetry, get_db
-        from backend.telemetry import run_sampler
-        monkeypatch.setattr(run_sampler, "SAMPLER_INTERVAL", 0.05)
-        monkeypatch.setattr(run_sampler, "FLUSH_EVERY", 1)
-        run_id = _seed_run()
-        with patch("backend.telemetry.monitor.get_system_metrics",
-                   return_value=_fixed_metrics(gpu_load=960368266954486.8)):
-            assert run_sampler.start_run_sampler(run_id) is True
-            time.sleep(0.2)
-            run_sampler.stop_run_sampler(run_id, wait_seconds=2.0)
-        with get_db() as db:
-            values = [r.gpu_load for r in db.query(RunTelemetry)
-                      .filter(RunTelemetry.run_id == run_id).all()]
-        assert values
-        assert max(values) == 100.0
-
     def test_sampler_clamp_with_fake_clock(self, monkeypatch):
         """Deterministic twin of the real-thread clamp test (no wall-clock sleep)."""
         from backend.database import RunTelemetry, get_db

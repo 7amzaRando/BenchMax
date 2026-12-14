@@ -1,6 +1,7 @@
 import * as React from 'react'
 import * as DialogPrimitive from '@radix-ui/react-dialog'
 import * as api from '@/lib/api'
+import { LoadingState } from '@/components/ui/loading-state'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { CopyButton } from '@/components/ui/copy-button'
@@ -143,8 +144,8 @@ export function SampleInspectorDrawer({
           </div>
 
           {loading && (
-            <div role="status" className="mb-3 rounded-lg border bg-muted/40 px-3 py-2 text-xs text-muted-foreground">
-              Loading sample metadata…
+            <div className="mb-3 rounded-lg border bg-muted/40 px-3 py-2">
+              <LoadingState label="Loading sample metadata…" />
             </div>
           )}
           {error && (
@@ -194,13 +195,13 @@ export function SampleInspectorDrawer({
                 </div>
               )}
               {!hasMeta && !malformedMeta && (
-                <div role="status" className="rounded border border-dashed px-3 py-3 text-xs text-muted-foreground">
-                  {loading
-                    ? 'Loading sample metadata…'
-                    : meta === null
-                      ? 'No sample metadata loaded for this sample.'
-                      : 'No sample metadata was recorded for this sample.'}
-                </div>
+                loading
+                  ? <div className="rounded border border-dashed px-3 py-3"><LoadingState label="Loading sample metadata…" /></div>
+                  : <div role="status" className="rounded border border-dashed px-3 py-3 text-xs text-muted-foreground">
+                      {meta === null
+                        ? 'No sample metadata loaded for this sample.'
+                        : 'No sample metadata was recorded for this sample.'}
+                    </div>
               )}
               {hasMeta && (
                 <div className="max-h-[46vh] overflow-auto rounded border bg-background/40 p-2 font-mono text-[11px]">

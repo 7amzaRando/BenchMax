@@ -18,6 +18,7 @@ _EXPORT_MIME = {
     "XLSX": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
 }
 from backend.telemetry.monitor import get_system_metrics  # noqa: E402
+from backend.ops.reads import get_sample_detail, get_sample_meta  # noqa: E402
 from backend.operations import (  # noqa: E402
     connect_lm_studio, trigger_run, start_batch, pause_run, resume_run, halt_run,
     list_queued_resumes, cancel_queued_resume, move_queued_resume,
@@ -116,16 +117,11 @@ class ModelQueueResumeRequest(BaseModel):
     api_key: str = ""
 
 class ResumeRequest(BaseRunParams):
-    api_url: str = ""
-    api_key: str = ""
-    temperature: Optional[float] = None
+    # Resume treats "not sent" as "keep the run's stored value", so the three
+    # fields that differ from a fresh start are optional overrides.
     max_tokens: Optional[int] = None
-    system_prompt: str = ""
     quick_test: Optional[bool] = None
     disable_repetition_detection: Optional[bool] = None
-    context_length: Optional[int] = None
-    stream_timeout: Optional[float] = None
-    stream_retries: Optional[int] = None
 
 class ConfirmClear(BaseModel):
     confirm_text: str
@@ -643,6 +639,17 @@ def api_rescore_run(run_id: int, req: Optional[RescoreRequest] = None):
                        include_skipped=req.include_skipped)
 
 
+@router.get("/runs/{run_id}/samples/{sample_id}/meta")
+@handle_api_errors
+def api_sample_meta_by_id(run_id: int, sample_id: int):
+    """Full stored detail for one sample by its Result id (sample inspector)."""
+    data = get_sample_meta(run_id, sample_id)
+    if data is None:
+        raise HTTPException(
+            status_code=404, detail=f"Sample {sample_id} not found in run {run_id}.")
+    return data
+
+
 @router.get("/runs/{run_id}/samples/{task_id:path}")
 @handle_api_errors
 def api_sample_detail(run_id: int, task_id: str):
@@ -651,74 +658,10 @@ def api_sample_detail(run_id: int, task_id: str):
     Unlike the list view, this returns untruncated prompt/raw_response plus the
     parsed ``scoring_details`` and ``sample_meta_json`` blobs.
     """
-    import json
-    from backend.database import Result, get_db
-    with get_db() as db:
-        row = db.query(Result).filter(
-            Result.run_id == run_id, Result.task_id == task_id).first()
-        if row is None:
-            raise HTTPException(status_code=404, detail=f"Sample {task_id!r} not found in run {run_id}.")
-        try:
-            scoring = json.loads(row.scoring_details or "{}")
-        except (ValueError, TypeError):
-            scoring = {"_invalid": True, "raw": str(row.scoring_details or "")}
-        try:
-            meta = row.get_meta()
-        except (ValueError, TypeError):
-            meta = {"_invalid": True, "raw": str(row.sample_meta_json or "")}
-        return {
-            "id": row.id,
-            "run_id": row.run_id,
-            "task_id": row.task_id,
-            "correct": bool(row.correct),
-            "prompt": row.prompt or "",
-            "raw_response": row.raw_response or "",
-            "extracted_code": row.extracted_code or "",
-            "error_message": row.error_message or "",
-            "error_category": row.error_category or "",
-            "finish_reason": row.finish_reason or "",
-            "elapsed_time": row.elapsed_time or 0.0,
-            "tps": row.tps or 0.0,
-            "ttft": row.ttft or 0.0,
-            "thinking_tokens": row.thinking_tokens or 0,
-            "response_tokens": row.response_tokens or 0,
-            "prompt_tokens": row.prompt_tokens or 0,
-            "scoring_details": scoring,
-            "sample_meta": meta,
-            "created_at": row.created_at.isoformat() if row.created_at else None,
-        }
-
-
-@router.get("/runs/{run_id}/samples/{sample_id}/meta")
-@handle_api_errors
-def api_sample_meta_by_id(run_id: int, sample_id: int):
-    """Full stored detail for one sample by its Result id (sample inspector)."""
-    import json
-    from backend.database import Result, get_db
-    with get_db() as db:
-        row = db.query(Result).filter(
-            Result.id == sample_id, Result.run_id == run_id).first()
-        if row is None:
-            raise HTTPException(
-                status_code=404, detail=f"Sample {sample_id} not found in run {run_id}.")
-        try:
-            meta = row.get_meta()
-        except (ValueError, TypeError):
-            meta = {"_invalid": True, "raw": str(row.sample_meta_json or "")}
-        try:
-            scoring = json.loads(row.scoring_details or "{}")
-        except (ValueError, TypeError):
-            scoring = {"_invalid": True, "raw": str(row.scoring_details or "")}
-        return {
-            "run_id": run_id, "sample_id": row.id, "task_id": row.task_id,
-            "sample_meta": meta, "scoring_details": scoring,
-            "finish_reason": row.finish_reason or "",
-            "error_category": row.error_category or "",
-            "attempt_index": row.attempt_index or 0,
-            "retried_task_ids": row.retried_task_ids or None,
-            "correct": bool(row.correct),
-            "error_message": row.error_message or "",
-        }
+    data = get_sample_detail(run_id, task_id)
+    if data is None:
+        raise HTTPException(status_code=404, detail=f"Sample {task_id!r} not found in run {run_id}.")
+    return data
 
 
 @router.get("/run/{run_id}/status")
@@ -970,12 +913,7 @@ def api_delete_runs(run_ids: str = Query("")):
     Deprecated alias of ``DELETE /api/runs`` — kept so the History tab,
     CLI, and existing scripts keep working.
     """
-    if not run_ids.strip():
-        raise HTTPException(status_code=400, detail="No valid run IDs provided.")
-    lb_df, status = delete_runs(run_ids)
-    if status == "No valid run IDs provided.":
-        raise HTTPException(status_code=400, detail=status)
-    return {"leaderboard": _df_to_dict(lb_df), "status": status}
+    return api_delete_runs_canonical(run_ids)
 
 @router.delete("/leaderboard/{run_id}")
 @handle_api_errors

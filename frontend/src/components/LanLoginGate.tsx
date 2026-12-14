@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import { authLogin, authStatus } from '@/lib/api';
+import { LoadingScreen } from '@/components/ui/loading-state';
+import { Spinner } from '@/components/ui/spinner';
 
 /** Broadcast a LAN logout so tabs drop secrets they keep in memory only
  *  (e.g. the leaderboard sync key). No raw secret travels with the event. */
@@ -89,11 +91,7 @@ export default function LanLoginGate({ children }: { children: ReactNode }) {
   }, [password, submitting]);
 
   if (gate.kind === 'loading') {
-    return (
-      <div className="min-h-screen bg-background text-foreground flex items-center justify-center">
-        <p className="text-sm text-muted-foreground">Loading…</p>
-      </div>
-    );
+    return <LoadingScreen label="Connecting to BenchMax…" />;
   }
 
   if (gate.kind === 'open') return <>{children}</>;
@@ -166,8 +164,9 @@ export default function LanLoginGate({ children }: { children: ReactNode }) {
           type="button"
           onClick={() => void submit()}
           disabled={!password || submitting}
-          className="w-full px-4 py-2 bg-primary text-white rounded-lg text-sm font-medium hover:bg-[var(--primary-dark)] disabled:opacity-50"
+          className="w-full inline-flex items-center justify-center gap-1.5 px-4 py-2 bg-primary text-white rounded-lg text-sm font-medium hover:bg-[var(--primary-dark)] disabled:opacity-50"
         >
+          {submitting && <Spinner size="sm" />}
           {submitting ? 'Unlocking…' : 'Unlock'}
         </button>
       </div>

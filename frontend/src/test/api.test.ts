@@ -1,5 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
-import { deleteRuns, health, pollStreamUrl, updateRunNotes, downloadAuthorized } from '@/lib/api'
+import { deleteRuns, health, pollStreamUrl, updateRunNotes, downloadAuthorized, getRunSampleDetail, getSchedule } from '@/lib/api'
 
 // Tests the REAL fetchJson layer in lib/api.ts (no '@/lib/api' mock here).
 // Regression context: fetchJson must merge caller headers AFTER the default
@@ -59,6 +59,16 @@ describe('lib/api fetchJson layer', () => {
     const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit]
     expect(url).toBe('/api/runs?run_ids=1%2C2%2C3')
     expect(init.method).toBe('DELETE')
+  })
+
+  it('detail wrappers build the right URLs (task id is encoded)', async () => {
+    fetchMock.mockResolvedValue(jsonResponse({}))
+    await getRunSampleDetail(4, 'HumanEval/0')
+    expect((fetchMock.mock.calls[0] as [string])[0]).toBe('/api/runs/4/samples/HumanEval%2F0')
+
+    fetchMock.mockResolvedValue(jsonResponse({}))
+    await getSchedule(9)
+    expect((fetchMock.mock.calls[1] as [string])[0]).toBe('/api/schedules/9')
   })
 
   it('health() hits /api/health and returns parsed JSON', async () => {

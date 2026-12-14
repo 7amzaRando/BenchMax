@@ -151,6 +151,9 @@ def test_fire_posts_payload(webhook_file, monkeypatch):
             return FakeResp()
 
     monkeypatch.setattr(wh.httpx, "Client", FakeClient)
+    # The host is a documentation name that does not resolve; pin a fake
+    # transport so delivery is allowed (the real guard refuses unpinned DNS).
+    monkeypatch.setattr(wh, "_pinned_transport_for", lambda url: (object(), True))
     # Run delivery threads inline so the test is deterministic.
     monkeypatch.setattr(wh.threading, "Thread",
                         lambda target, args, daemon: calls.append((target, args)) or _Joiner(target, args))

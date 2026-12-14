@@ -158,14 +158,18 @@ class TestBCBEvaluateSample:
 
 class TestBCBImportHook:
     def test_allows_task_dependencies(self):
+        import ftplib
+        import os
+        import subprocess
+        import unittest
         from backend.sandbox.container_runner import (
             _safe_bigcodebench_import as hook,
         )
-        hook("subprocess")
-        hook("unittest")
-        hook("importlib")
-        hook("os", fromlist=["path"])
-        hook("ftplib")
+        assert hook("subprocess") is subprocess
+        assert hook("unittest") is unittest
+        assert hook("importlib") is __import__("importlib")
+        assert hook("os", fromlist=["path"]) is os
+        assert hook("ftplib") is ftplib
 
     def test_blocks_process_escape_and_junk(self):
         import pytest

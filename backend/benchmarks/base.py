@@ -243,14 +243,19 @@ class BaseBenchmark(ABC):
         with self._dataset_cache_lock:
             if key in self._dataset_cache:
                 return self._dataset_cache[key]
-            with open(path, "r", encoding="utf-8") as f:
-                data = json.load(f)
-            try:
-                size = Path(path).stat().st_size
-            except OSError:
-                size = 0
-            if size > self._dataset_cache_max_bytes:
-                return data  # never cache a huge dataset
+        # Parse OUTSIDE the lock: a big dataset takes seconds, and the lock is
+        # class-level, so every other benchmark thread would block behind it.
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        try:
+            size = Path(path).stat().st_size
+        except OSError:
+            size = 0
+        if size > self._dataset_cache_max_bytes:
+            return data  # never cache a huge dataset
+        with self._dataset_cache_lock:
+            if key in self._dataset_cache:  # another thread parsed it first
+                return self._dataset_cache[key]
             while (self._dataset_cache and
                    (self._dataset_cache_bytes + size > self._dataset_cache_max_bytes or
                     len(self._dataset_cache) >= self._dataset_cache_max)):
@@ -260,7 +265,7 @@ class BaseBenchmark(ABC):
             self._dataset_cache[key] = data
             self._dataset_cache_sizes[key] = size
             self._dataset_cache_bytes += size
-            return data
+        return data
 
     def _result(
         self,

@@ -388,6 +388,8 @@
 }
 @keyframes fadeInUp { from{opacity:0;transform:translateY(8px)} to{opacity:1;transform:translateY(0)} }
 .animate-fadeInUp { animation: fadeInUp var(--motion-slow) var(--ease-standard) forwards; }
+@keyframes progressIndeterminate { from { transform: translateX(-100%); } to { transform: translateX(400%); } }
+.animate-progressIndeterminate { animation: progressIndeterminate 1.2s var(--ease-standard) infinite; }
 
 /* ── Focus ring ──────────────────────────────────────────── */
 :focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; }

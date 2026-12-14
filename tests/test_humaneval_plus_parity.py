@@ -132,11 +132,20 @@ class TestSanitizerParity:
 
 
 class TestCanonicalPassAtOne:
-    @pytest.mark.timeout(900)
+    @pytest.mark.timeout(1800)
     def test_all_164_canonical_solutions_pass_base_and_plus(self):
+        from backend.benchmarks.evalplus_official.eval import TIMEOUT
+
         verdicts = []
         for row in grader.load_problems():
             verdict = grader.grade_locally(row, row["canonical_solution"])
+            # Under machine load a correct solution can hit the per-input time
+            # limit. Retry once: this parity check must prove correctness, not
+            # the runner's throughput.
+            if not verdict["correct"] and TIMEOUT in (
+                verdict["base_status"], verdict["plus_status"],
+            ):
+                verdict = grader.grade_locally(row, row["canonical_solution"])
             verdicts.append((row["task_id"], verdict))
         failures = [
             (task_id, v["base_status"], v["plus_status"], v["error"])

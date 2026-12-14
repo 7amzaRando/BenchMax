@@ -43,8 +43,14 @@ def _host_hostname(host: str) -> str:
 def _build_allowed_hosts() -> set:
     """Loopback names plus the hostname of BENCHMAX_HOST (the --host bind
     address), read once at import. BENCHMAX_HOST is usually 127.0.0.1 or
-    0.0.0.0 (both stay "loopback only" in effect); when it names a specific
-    interface address/name, requests addressed to that name are also allowed.
+    0.0.0.0; when it names a specific interface address/name, requests
+    addressed to that name are also allowed.
+
+    IP-literal Host headers are always accepted (see the middleware): the
+    DNS-rebinding attack this allowlist defends against requires a *name*
+    the attacker controls, and an IP literal cannot be rebound. That keeps
+    LAN access working in the documented ``BENCHMAX_HOST=0.0.0.0`` setup,
+    where visitors address the server by its LAN IP.
     """
     allowed = {"localhost", "127.0.0.1", "::1"}
     raw = (os.environ.get("BENCHMAX_HOST") or "").strip()
@@ -60,6 +66,16 @@ def _build_allowed_hosts() -> set:
         if name:
             allowed.add(name)
     return allowed
+
+
+def _is_ip_literal(hostname: str) -> bool:
+    """True when the Host header names an IP address (v4 or v6), not a name."""
+    try:
+        import ipaddress
+        ipaddress.ip_address(hostname)
+        return True
+    except ValueError:
+        return False
 
 
 _ALLOWED_HOSTS = _build_allowed_hosts()
@@ -119,6 +135,14 @@ class _SecurityHeadersMiddleware(BaseHTTPMiddleware):
         response.headers.setdefault("X-Frame-Options", "SAMEORIGIN")
         response.headers.setdefault("Referrer-Policy", "no-referrer")
         response.headers.setdefault("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+        # No inline <script> is shipped (Vite emits external modules); inline
+        # styles stay allowed because React/recharts set style attributes.
+        response.headers.setdefault(
+            "Content-Security-Policy",
+            "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+            "img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; "
+            "object-src 'none'; base-uri 'self'; frame-ancestors 'self'",
+        )
         return response
 
 
@@ -135,17 +159,18 @@ class _LanAuthMiddleware(BaseHTTPMiddleware):
 
     async def dispatch(self, request, call_next):
         from backend import auth as lan_auth
-        # Host-header allowlist (DNS-rebinding defense): loopback names only,
-        # plus the hostname of BENCHMAX_HOST when the server is bound to a
-        # specific non-loopback name. An empty Host (HTTP/1.0) is allowed.
+        # Host-header allowlist (DNS-rebinding defense): loopback names, the
+        # hostname of BENCHMAX_HOST, and any IP-literal Host (a literal cannot
+        # be DNS-rebound, and LAN visitors address the server by IP). An empty
+        # Host (HTTP/1.0) is allowed.
         host_header = request.headers.get("host")
         if host_header is not None and host_header.strip():
             hostname = _host_hostname(host_header)
-            if hostname not in _ALLOWED_HOSTS:
+            if hostname not in _ALLOWED_HOSTS and not _is_ip_literal(hostname):
                 return _JSONResponse(
                     {"detail": f"Host '{hostname}' is not allowed. "
-                               "This server only answers to localhost, 127.0.0.1, ::1"
-                               + (" or the BENCHMAX_HOST name." if len(_ALLOWED_HOSTS) > 3 else ".")},
+                               "This server only answers to localhost, 127.0.0.1, ::1, "
+                               "IP addresses or the BENCHMAX_HOST name."},
                     status_code=403,
                 )
         path = request.url.path
@@ -356,11 +381,14 @@ async def _app_lifespan(_app):
             prune_old_exports()
         except Exception as e:
             logger.warning(f"Export prune failed (non-fatal): {e}")
-        # The token is random per process and otherwise never shown. Log it
-        # once so a LAN owner can actually use POST /api/shutdown (print() is
-        # banned in backend code — keep startup output machine-readable).
-        logger.warning("Admin shutdown token (this process only): %s", _admin_token)
-        logger.info("Database initialized successfully. Admin shutdown token logged once at startup.")
+        # The token is random per process and otherwise never shown. Only log it
+        # when the server is actually reachable from the network: on loopback
+        # the shutdown endpoint is open to the local user anyway, and a token
+        # in the log is a liability (logs get attached to bug reports).
+        _bind = (os.environ.get("BENCHMAX_HOST") or "").strip().lower()
+        if _bind not in ("", "127.0.0.1", "localhost", "::1"):
+            logger.warning("Admin shutdown token (this process only): %s", _admin_token)
+        logger.info("Database initialized successfully. Admin shutdown token logged at startup when LAN-bound.")
     except Exception as e:
         logger.error(f"Critical error initializing database: {e}")
         raise
