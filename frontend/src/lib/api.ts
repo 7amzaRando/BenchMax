@@ -94,6 +94,13 @@ export function authLogin(password: string) {
   });
 }
 
+/** Revoke this browser's Bearer token server-side (LAN logout). */
+export function logout() {
+  return fetchJson<{ status: string; revoked: boolean }>('/auth/logout', {
+    method: 'POST',
+  });
+}
+
 export function authSetup(password: string) {
   return fetchJson<{ status: string }>('/auth/setup', {
     method: 'POST',

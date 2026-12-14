@@ -6,7 +6,7 @@ import json
 
 from backend.benchmarks.base import BaseBenchmark
 from backend.database import Result, Run
-from backend.ops.observability import (answer_shape, classify_error,
+from backend.observability import (answer_shape, classify_error,
                                        dataset_meta, itl_stats, model_meta,
                                        net_delta, sanitize_messages)
 from backend.ops.reads import _meta_itl_p95, _meta_kb

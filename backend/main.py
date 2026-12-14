@@ -3,7 +3,6 @@ import os
 import sys
 import secrets as _secrets
 from contextlib import asynccontextmanager
-from datetime import datetime, timezone
 from pathlib import Path
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -15,6 +14,7 @@ logger = logging.getLogger(__name__)
 
 from backend.database import init_db, get_db  # noqa: E402
 from backend.api import SafeJSONResponse  # noqa: E402
+from backend.ops.recovery import _sweep_stale_runs  # noqa: E402
 from backend.version import __version__ as _APP_VERSION  # noqa: E402
 
 ENABLE_DIAG = False
@@ -234,88 +234,6 @@ if _requested_workers is not None and _requested_workers > 1:
         "Start with: uvicorn backend.main:app --host 127.0.0.1 --port 8000"
     )
 
-def _is_retry_pass_run(run) -> bool:
-    """True when the run was interrupted mid-retry-in-place pass."""
-    import json as _json
-    try:
-        params = _json.loads(run.parameters or "{}")
-    except Exception:
-        return False
-    return bool(params.get("retry_in_place")) and bool(params.get("retry_task_ids"))
-
-
-def _sweep_stale_runs(db) -> tuple[int, int, int]:
-    """Startup sweep for rows orphaned by a hard stop (crash / power loss /
-    `os._exit`). Returns (stale_running_marked, stale_retry_marked,
-    stale_pending_marked). Retry-in-place passes are resumable merges, so they
-    become PAUSED (visible + resumable) instead of FAILED."""
-    from backend.database import Run
-    stale = db.query(Run).filter(Run.status == "RUNNING").all()
-    retry = pending = 0
-    for r in stale:
-        if _is_retry_pass_run(r):
-            logger.warning(
-                "Marking stale retry-in-place run #%s (%s) as PAUSED (interrupted mid-retry pass, server restart)",
-                r.id, r.benchmark_name,
-            )
-            r.status = "PAUSED"
-            r.termination_reason = "interrupted_mid_retry"
-            marker = "interrupted mid-retry pass — resume to continue"
-            existing = (r.notes or "").strip()
-            r.notes = f"{existing} | {marker}" if existing else marker
-            retry += 1
-        else:
-            logger.warning(f"Marking stale running run #{r.id} ({r.benchmark_name}) as FAILED (server restart)")
-            r.status = "FAILED"
-            r.termination_reason = "server_restart"
-            r.error_class = "ServerRestart"
-            r.ended_at = datetime.now(timezone.utc)
-    # Queued-at-restart PENDING runs (never started) would otherwise be
-    # invisible zombies: History hides PENDING, so flip them to PAUSED —
-    # EXCEPT rows that have a persistent queue entry. Those are restored by
-    # queue_store.restore_from_db() below and must stay PENDING to auto-start.
-    queued_ids = _persisted_queue_run_ids(db)
-    pending_runs = db.query(Run).filter(Run.status == "PENDING").all()
-    for r in pending_runs:
-        if r.id in queued_ids:
-            logger.info(
-                "Keeping run #%s PENDING — it has a persistent queue entry.", r.id
-            )
-            continue
-        logger.warning(f"Marking stale pending run #{r.id} ({r.benchmark_name}) as PAUSED (server restart)")
-        r.status = "PAUSED"
-        r.termination_reason = "queued_at_restart"
-        pending += 1
-    # A crash between the terminal-status commit and the retry-marker restore
-    # leaves a finished run carrying retry_in_place/retry_task_ids and the
-    # reduced total_samples. Repair it now, otherwise a later retry snapshots
-    # the reduced values as its "original". (Mid-pass PAUSED runs are kept.)
-    from backend.benchmarks.base import _restore_retry_pass
-    repaired = 0
-    for r in db.query(Run).filter(
-            Run.status.in_(["COMPLETED", "FAILED", "HALTED"])).all():
-        if not _is_retry_pass_run(r):
-            continue
-        _restore_retry_pass(
-            r, index_mode="complete" if r.status == "COMPLETED" else "leave")
-        repaired += 1
-    if repaired:
-        logger.warning("Repaired %d half-finalized retry-pass run(s).", repaired)
-    return len(stale) - retry, retry, pending
-
-
-def _persisted_queue_run_ids(db) -> set[int]:
-    """Run ids with a durable queue row. Uses raw SQL so startup works even
-    before the queue module is imported; an empty set is fail-safe (legacy DB).
-    """
-    from sqlalchemy import text as _sa_text_q
-    try:
-        rows = db.execute(_sa_text_q("SELECT run_id FROM run_queue")).fetchall()
-        return {int(r[0]) for r in rows}
-    except Exception:
-        return set()
-
-
 @asynccontextmanager
 async def _app_lifespan(_app):
     """Startup/shutdown lifecycle. DB setup happens on server startup, NOT at
@@ -485,7 +403,7 @@ async def shutdown(request: Request, body: _ShutdownBody | None = None):
     return {"status": "shutting_down"}
 
 # Register all REST API routes from api.py
-from backend.api import router as api_router  # noqa: E402
+from backend.api import api_v1_router, router as api_router  # noqa: E402
 app.include_router(api_router, prefix="/api")
 # MCP endpoint (Streamable HTTP): remote clients connect to /mcp with any
 # MCP-capable app. Stdio mode is mcp_server.py run directly.
@@ -519,7 +437,7 @@ except Exception as e:
 # router so new clients can pin a versioned base path; new breaking
 # endpoints go under /api/v2. Excluded from OpenAPI schema to avoid
 # duplicate operation IDs in /docs.
-app.include_router(api_router, prefix="/api/v1", include_in_schema=False)
+app.include_router(api_v1_router, prefix="/api/v1", include_in_schema=False)
 
 # Diagnostic endpoints
 if ENABLE_DIAG:

@@ -170,7 +170,7 @@ def _build_run_params(api_url, max_tokens, sys_prompt, temp, quick_test, disable
     params["stream_retries"] = retries
     # Staged metadata: moved into Run.run_meta_json when the thread starts,
     # so it never pollutes the parameter contract exposed by resume/retry.
-    from backend.ops.observability import environment_meta
+    from backend.observability import environment_meta
     params["_run_meta"] = {
         **environment_meta(),
         "detection_off": bool(disable_rep_detection),

@@ -14,7 +14,7 @@ import { TurnCharts, ConversationViewer } from '@/components/TurnCharts'
 import { RunTelemetryCharts } from '@/components/RunTelemetryCharts'
 import * as api from '@/lib/api'
 import DOMPurify from 'dompurify'
-import { useApp } from '@/lib/context'
+import { useAppDispatch, useAppSelector } from '@/lib/context'
 import { BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer, Cell, ReferenceLine, Legend } from 'recharts'
 import ChartEmpty from '@/components/ui/chart-empty'
 import ExportFormatSelect from '@/components/ui/export-format-select'
@@ -83,9 +83,9 @@ interface PendingDelete {
 }
 
 export default function HistoryResultsTab({ onRerun }: { onRerun?: (model: string, benchmark: string, params: Record<string, unknown>) => void }) {
-  const { state, dispatch } = useApp()
-  const activeTab = state.activeTab
-  const historyRefreshKey = state.historyRefreshKey
+  const dispatch = useAppDispatch()
+  const activeTab = useAppSelector(s => s.activeTab)
+  const historyRefreshKey = useAppSelector(s => s.historyRefreshKey)
   const [runs, setRuns] = useState<api.HistoryEntry[]>([])
   // Bounded first load (500); total lets the header offer "Load all" instead
   // of always aggregating every run on the server.

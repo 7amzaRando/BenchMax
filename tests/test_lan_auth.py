@@ -142,3 +142,18 @@ def test_lan_api_loopback_only(clean_lan_flag):
     with pytest.raises(HTTPException) as exc:
         api_set_lan(_FakeReq("192.168.1.5", "any-token"), LanEnabledBody(enabled=False))
     assert exc.value.status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_logout_revokes_the_bearer_token(client, clean_password_file):
+    assert (await client.post("/api/auth/setup", json={"password": "owner-secret"})).status_code == 200
+    token = (await client.post("/api/auth/login", json={"password": "owner-secret"})).json()["token"]
+    assert lan_auth.verify_token(token) is True
+
+    resp = await client.post("/api/auth/logout", headers={"Authorization": f"Bearer {token}"})
+    assert resp.status_code == 200 and resp.json()["revoked"] is True
+    assert lan_auth.verify_token(token) is False
+
+    # Logging out again is a harmless no-op, not an error.
+    again = await client.post("/api/auth/logout", headers={"Authorization": f"Bearer {token}"})
+    assert again.status_code == 200 and again.json()["revoked"] is False

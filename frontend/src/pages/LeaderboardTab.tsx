@@ -7,7 +7,7 @@ import { CopyButton } from '@/components/ui/copy-button'
 import { LineChart, Line, BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer, Legend } from 'recharts'
 import * as api from '@/lib/api'
 import { BENCHMARK_COUNT } from '@/lib/version'
-import { useApp } from '@/lib/context'
+import { useAppDispatch, useAppSelector } from '@/lib/context'
 import { REDUCED_MOTION } from '@/lib/motion'
 import { LoadingState } from '@/components/ui/loading-state'
 
@@ -30,8 +30,8 @@ const COLS: { key: keyof api.LeaderboardEntry; label: string; sortable: boolean 
 ]
 
 export default function LeaderboardTab({ onDelete }: { onDelete?: () => void }) {
-  const { state: appState, dispatch } = useApp()
-  const historyRefreshKey = appState.historyRefreshKey
+  const dispatch = useAppDispatch()
+  const historyRefreshKey = useAppSelector(s => s.historyRefreshKey)
   const [entries, setEntries] = useState<api.LeaderboardEntry[]>([])
   const [sortCol, setSortCol] = useState<keyof api.LeaderboardEntry>('Accuracy')
   const [sortDir, setSortDir] = useState<'asc'|'desc'>('desc')

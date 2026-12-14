@@ -225,7 +225,7 @@ def _backfill_one(source_id: int, companion_id: Optional[int]) -> bool:
     from backend.benchmarks.humaneval_plus import HumanEvalPlusBenchmark
     from backend.ops.bench import _run_async
     from backend.ops.lifecycle import _finalize_run_observability
-    from backend.ops.observability import utcnow
+    from backend.observability import utcnow
 
     with get_db() as db:
         source = db.query(Run).filter(Run.id == source_id).first()

@@ -163,7 +163,7 @@ def _paired_runs(db, run, params: dict) -> list[Run]:
 def _finalize_run_observability(run_id: int, net_before=None, fatal_exc=None) -> None:
     """Write terminal run metadata (timestamps, reason, peaks, network totals)."""
     try:
-        from backend.ops.observability import net_delta, net_snapshot, resource_peaks, utcnow
+        from backend.observability import net_delta, net_snapshot, resource_peaks, utcnow
         with get_db() as db:
             run = db.query(Run).filter(Run.id == run_id).first()
             if not run:
@@ -227,7 +227,7 @@ def _start_benchmark_thread(
                     # A resumed model-queue run must be scored on its own model;
                     # the queue that originally loaded it no longer exists.
                     model_queue_run = bool(params.get("model_queue"))
-                    from backend.ops.observability import net_snapshot, utcnow
+                    from backend.observability import net_snapshot, utcnow
                     staged_meta = params.pop("_run_meta", None) or {}
                     if staged_meta:
                         run.set_meta(staged_meta)
@@ -269,7 +269,7 @@ def _start_benchmark_thread(
                     # sample to finish (up to max_tokens at ~20-60 tps).
                     client._halt_event = halt_ev
                     try:
-                        from backend.ops.observability import model_meta
+                        from backend.observability import model_meta
                         run.set_meta(model_meta(client, run.model_name,
                                                 metadata=_run_async(client.get_models_metadata())))
                     except Exception:

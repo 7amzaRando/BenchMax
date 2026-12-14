@@ -6,7 +6,7 @@ import { Badge } from '@/components/ui/badge'
 import { ConfirmDialog } from '@/components/ui/confirm-dialog'
 import * as api from '@/lib/api'
 import { useToast } from '@/components/ui/toast-provider'
-import { useApp } from '@/lib/context'
+import { useAppDispatch, useAppSelector } from '@/lib/context'
 import { Hint } from '@/components/ui/hint'
 import { LoadingState } from '@/components/ui/loading-state'
 
@@ -22,8 +22,8 @@ const PROVIDERS: { label: string; url: string; needsKey: boolean; desc: string }
 ]
 
 export default function ConnectionTab() {
-  const { state, dispatch } = useApp()
-  const { connection } = state
+  const connection = useAppSelector(s => s.connection)
+  const dispatch = useAppDispatch()
   const { toast } = useToast()
   const [connecting, setConnecting] = useState(false)
   const [connectError, setConnectError] = useState('')

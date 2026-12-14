@@ -407,3 +407,17 @@ def test_sample_meta_route_is_not_shadowed_by_task_path_route():
     matching = [r.path for r in router.routes if r.matches(scope)[0] == Match.FULL]
     assert matching[0] == "/runs/{run_id}/samples/{sample_id}/meta", matching
 
+
+def test_api_v1_is_a_frozen_snapshot():
+    """New /api endpoints must not leak into the /api/v1 compatibility prefix."""
+    from starlette.routing import Route
+    from backend.api import api_v1_router, router
+
+    assert api_v1_router.routes is not router.routes
+    assert [r.path for r in api_v1_router.routes] == [r.path for r in router.routes]
+    router.routes.append(Route("/__snapshot_probe__", lambda request: None))
+    try:
+        assert all(r.path != "/__snapshot_probe__" for r in api_v1_router.routes)
+    finally:
+        router.routes.pop()
+
