@@ -1,6 +1,6 @@
 # BenchMax REST API
 
-89 route handlers under `/api/` - 87 in `backend/api.py` plus `GET /api/health` and `POST /api/shutdown` in `backend/main.py` (76 unique paths). Interactive docs (Swagger UI) at **http://localhost:8000/docs** when the server is running. MCP lives at `POST /mcp` (Streamable HTTP, outside the `/api` router).
+90 route handlers under `/api/` - 88 in `backend/api.py` plus `GET /api/health` and `POST /api/shutdown` in `backend/main.py` (77 unique paths). Interactive docs (Swagger UI) at **http://localhost:8000/docs** when the server is running. MCP lives at `POST /mcp` (Streamable HTTP, outside the `/api` router).
 
 **Versioning:** `/api/*` is frozen for back-compat. The same router is also served under `/api/v1/*` (same paths, e.g. `GET /api/v1/poll`) so new clients can pin a versioned base path; future breaking changes go under `/api/v2`.
 
@@ -196,6 +196,7 @@ Body: `{keep?, confirm?, dry_run?}`. Invalid `keep` → 400; VACUUM during an ac
 | `GET` | `/api/auth/status` | LAN gate state (open — backing for the login screen) |
 | `POST` | `/api/auth/setup` | Set the LAN password (localhost only) |
 | `POST` | `/api/auth/login` | Verify LAN password, issue Bearer token |
+| `POST` | `/api/auth/logout` | Revoke the Bearer token used for this request (LAN logout) |
 
 ## Custom Benchmarks
 

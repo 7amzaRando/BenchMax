@@ -414,7 +414,7 @@ Both are **single-source state** in `ops/state.py` (never redefine those globals
 |---|---|---|
 | Dev run | `run.bat` → `.venv\Scripts\uvicorn backend.main:app --port 8000` | `BENCHMAX_RELOAD=1` for auto-reload |
 | Verify after edit | `.venv\Scripts\python -c "from backend.main import app"` | Fast import sanity check |
-| Backend tests | `.venv\Scripts\python -m pytest` | 1,565 tests / 90 files; Docker-marked tests skip without the image; CI gates ≥70% coverage (`fail_under = 70` in `pyproject.toml` and `--cov-fail-under=70` in the workflow) |
+| Backend tests | `.venv\Scripts\python -m pytest` | 1,568 tests / 90 files; Docker-marked tests skip without the image; CI gates ≥70% coverage (`fail_under = 70` in `pyproject.toml` and `--cov-fail-under=70` in the workflow) |
 | Frontend tests | `cd frontend && npm run test:coverage` | vitest + RTL, 281 tests / 42 files; coverage thresholds enforced in CI |
 
 Test counts are refreshed on release; when docs and the tree disagree, the tree wins.
