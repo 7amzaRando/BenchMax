@@ -5,26 +5,18 @@ Pure unit tests — no Docker, no LM Studio required.
 import asyncio
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import pytest
+
+from tests.conftest import GEN_SHAPES, make_gen
+
 
 def _run_async(coro):
     return asyncio.run(coro)
 
 
-def _mock_gen(response="x"):
-    return {
-        "model_name": "test-model",
-        "raw_response": response,
-        "thinking_content": "",
-        "answer_content": response,
-        "elapsed_time": 1.5,
-        "ttft": 0.3,
-        "tps": 50.0,
-        "prompt_tokens": 100,
-        "response_tokens": 20,
-        "thinking_tokens": 0,
-        "answer_tokens": 20,
-        "stream_timed_out": False,
-    }
+def _mock_gen(response="x", shape="plain"):
+    """Legacy plain shape by default; shape='think' exercises the reasoning path."""
+    return make_gen(response, shape=shape)
 
 
 # ── scoring.py fail-closed ─────────────────────────────────────────
@@ -67,14 +59,15 @@ class TestScoringFailClosed:
 # ── MCQ anti-hedge routing ─────────────────────────────────────────
 
 class TestMCQRouting:
-    def _bench(self, response):
+    def _bench(self, response, shape="plain"):
         from backend.benchmarks.mmlu_pro import MMLUProBenchmark
         client = MagicMock()
-        client.generate_completion = AsyncMock(return_value=_mock_gen(response))
+        client.generate_completion = AsyncMock(return_value=_mock_gen(response, shape=shape))
         return MMLUProBenchmark(MagicMock(), client, quick_test=True)
 
-    def test_correct(self):
-        bench = self._bench("B")
+    @pytest.mark.parametrize("shape", GEN_SHAPES)
+    def test_correct(self, shape):
+        bench = self._bench("B", shape=shape)
         sample = {"task_id": "m/0", "question": "q?", "options": ["a", "b", "c", "d"], "answer": "B"}
         res = _run_async(bench.evaluate_sample(sample, {"temperature": 0.0, "max_completion_tokens": 10}, "t"))
         assert res["correct"] is True

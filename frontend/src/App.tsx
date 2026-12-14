@@ -14,7 +14,8 @@ import CommandPalette from '@/components/CommandPalette'
 import GettingStarted from '@/components/GettingStarted'
 import Background from '@/components/ui/background'
 import { ToastProvider } from '@/components/ui/toast-provider'
-import { SkeletonCard, SkeletonTable } from '@/components/Skeleton'
+import { SkeletonCard, SkeletonTable, SkeletonStatRow, SkeletonChart, SkeletonForm } from '@/components/Skeleton'
+import { TopProgress } from '@/components/ui/top-progress'
 import React from 'react'
 
 class ErrorBoundary extends React.Component<{children: React.ReactNode}, {hasError: boolean}> {
@@ -37,17 +38,42 @@ class ErrorBoundary extends React.Component<{children: React.ReactNode}, {hasErr
   }
 }
 
-class TabErrorBoundary extends React.Component<{children: React.ReactNode; name: string}, {hasError: boolean}> {
-  constructor(props: {children: React.ReactNode; name: string}) { super(props); this.state = {hasError: false} }
-  static getDerivedStateFromError() { return {hasError: true} }
+/**
+ * A lazy chunk that no longer exists (the app was rebuilt while this tab was
+ * open) can never recover from re-rendering: the module is gone until reload.
+ * Detect that class of error so the card offers Reload instead of a futile
+ * "Try again" (JOURNAL 2026-12-11: stale index.html -> hash-deleted chunk).
+ */
+function isChunkLoadError(error: unknown): boolean {
+  const err = error as { name?: string; message?: string } | null
+  const msg = String(err?.message || '')
+  return err?.name === 'ChunkLoadError'
+    || /Failed to fetch dynamically imported module|Importing a module script failed|error loading dynamically imported module|Loading chunk [\w-]+ failed/i.test(msg)
+}
+
+export class TabErrorBoundary extends React.Component<{children: React.ReactNode; name: string}, {hasError: boolean; chunkError: boolean}> {
+  constructor(props: {children: React.ReactNode; name: string}) { super(props); this.state = {hasError: false, chunkError: false} }
+  static getDerivedStateFromError(error: unknown) { return {hasError: true, chunkError: isChunkLoadError(error)} }
   componentDidCatch(error: Error) { console.warn(`Tab ${this.props.name} crash:`, error) }
   render() {
     if (this.state.hasError) {
+      if (this.state.chunkError) {
+        return (
+          <div className="rounded-xl border border-border bg-card p-8 text-center">
+            <p className="text-sm font-medium">This tab failed to load</p>
+            <p className="text-xs text-muted-foreground mt-1">BenchMax was updated while this tab was open, so part of the app is out of date. Reload to get the latest version.</p>
+            <button onClick={() => window.location.reload()} className="mt-3 px-3 py-1.5 text-xs bg-primary text-white rounded-lg hover:bg-[var(--primary-dark)]">Reload page</button>
+          </div>
+        )
+      }
       return (
         <div className="rounded-xl border border-border bg-card p-8 text-center">
           <p className="text-sm font-medium">This tab crashed</p>
           <p className="text-xs text-muted-foreground mt-1">Try again — your data is still there.</p>
-          <button onClick={() => this.setState({hasError: false})} className="mt-3 px-3 py-1.5 text-xs bg-muted hover:bg-muted/80 rounded-lg border border-border">Try again</button>
+          <div className="mt-3 flex items-center justify-center gap-2">
+            <button onClick={() => this.setState({hasError: false, chunkError: false})} className="px-3 py-1.5 text-xs bg-muted hover:bg-muted/80 rounded-lg border border-border">Try again</button>
+            <button onClick={() => window.location.reload()} className="px-3 py-1.5 text-xs text-muted-foreground hover:text-foreground rounded-lg">Reload page</button>
+          </div>
         </div>
       )
     }
@@ -74,20 +100,58 @@ const HistoryResultsTab = lazy(() => import('@/pages/HistoryResultsTab'))
 const LeaderboardTab = lazy(() => import('@/pages/LeaderboardTab'))
 const SettingsTab = lazy(() => import('@/pages/SettingsTab'))
 
-function LoadingFallback({ children }: { children: ReactNode }) {
+export type TabSkeletonVariant = 'connection' | 'run' | 'hardware' | 'history' | 'leaderboard' | 'settings'
+
+/** Tab-shaped skeleton so a lazy chunk load previews the layout it replaces. */
+export function TabSkeleton({ variant = 'history' }: { variant?: TabSkeletonVariant }) {
   return (
-    <Suspense
-      fallback={
-        <div className="space-y-5 max-w-[1080px]" aria-busy="true" aria-label="Loading">
+    <div className="space-y-5 max-w-[1080px]" aria-busy="true" aria-label="Loading">
+      <TopProgress />
+      {variant === 'connection' && (
+        <>
           <SkeletonCard />
-          <SkeletonCard />
+          <div className="grid gap-5 lg:grid-cols-2"><SkeletonCard /><SkeletonCard /></div>
           <SkeletonTable rows={4} />
-        </div>
-      }
-    >
-      {children}
-    </Suspense>
+        </>
+      )}
+      {variant === 'run' && (
+        <>
+          <SkeletonCard />
+          <div className="grid gap-5 lg:grid-cols-2"><SkeletonCard /><SkeletonForm /></div>
+        </>
+      )}
+      {variant === 'hardware' && (
+        <>
+          <SkeletonStatRow />
+          <div className="grid gap-5 lg:grid-cols-2"><SkeletonChart /><SkeletonChart /></div>
+        </>
+      )}
+      {variant === 'history' && (
+        <>
+          <SkeletonStatRow tiles={4} />
+          <SkeletonCard />
+          <SkeletonTable rows={6} />
+        </>
+      )}
+      {variant === 'leaderboard' && (
+        <>
+          <SkeletonStatRow tiles={3} />
+          <SkeletonTable rows={6} />
+        </>
+      )}
+      {variant === 'settings' && (
+        <>
+          <SkeletonCard />
+          <SkeletonForm fields={3} />
+          <SkeletonTable rows={3} />
+        </>
+      )}
+    </div>
   )
+}
+
+export function LoadingFallback({ variant, children }: { variant?: TabSkeletonVariant; children: ReactNode }) {
+  return <Suspense fallback={<TabSkeleton variant={variant} />}>{children}</Suspense>
 }
 
 function AppContent() {
@@ -130,22 +194,22 @@ function AppContent() {
             )}
 
             {activeTab === 'connection' && (
-              <TabErrorBoundary name="Connection"><LoadingFallback><ConnectionTab /></LoadingFallback></TabErrorBoundary>
+              <TabErrorBoundary name="Connection"><LoadingFallback variant="connection"><ConnectionTab /></LoadingFallback></TabErrorBoundary>
             )}
             {activeTab === 'run' && (
-              <TabErrorBoundary name="Run"><LoadingFallback><RunBenchmarkTab /></LoadingFallback></TabErrorBoundary>
+              <TabErrorBoundary name="Run"><LoadingFallback variant="run"><RunBenchmarkTab /></LoadingFallback></TabErrorBoundary>
             )}
             {activeTab === 'hardware' && (
-              <TabErrorBoundary name="Hardware"><LoadingFallback><HardwareTab /></LoadingFallback></TabErrorBoundary>
+              <TabErrorBoundary name="Hardware"><LoadingFallback variant="hardware"><HardwareTab /></LoadingFallback></TabErrorBoundary>
             )}
             {activeTab === 'history' && (
-              <TabErrorBoundary name="History"><LoadingFallback><HistoryResultsTab onRerun={handleRerun} /></LoadingFallback></TabErrorBoundary>
+              <TabErrorBoundary name="History"><LoadingFallback variant="history"><HistoryResultsTab onRerun={handleRerun} /></LoadingFallback></TabErrorBoundary>
             )}
             {activeTab === 'leaderboard' && (
-              <TabErrorBoundary name="Leaderboard"><LoadingFallback><LeaderboardTab onDelete={() => dispatch({ type: 'INCREMENT_HISTORY_REFRESH' })} /></LoadingFallback></TabErrorBoundary>
+              <TabErrorBoundary name="Leaderboard"><LoadingFallback variant="leaderboard"><LeaderboardTab onDelete={() => dispatch({ type: 'INCREMENT_HISTORY_REFRESH' })} /></LoadingFallback></TabErrorBoundary>
             )}
             {activeTab === 'settings' && (
-              <TabErrorBoundary name="Settings"><LoadingFallback><SettingsTab /></LoadingFallback></TabErrorBoundary>
+              <TabErrorBoundary name="Settings"><LoadingFallback variant="settings"><SettingsTab /></LoadingFallback></TabErrorBoundary>
             )}
           </main>
 

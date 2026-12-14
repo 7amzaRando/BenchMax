@@ -6,32 +6,25 @@ benchmax-sandbox image is absent/stale.
 import asyncio
 import json
 import subprocess
+from pathlib import Path
 
 import pytest
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from backend.benchmarks.cruxeval import CRUXEvalBenchmark
+from tests.conftest import GEN_SHAPES, make_gen
+
+DATA_DIR = Path(__file__).resolve().parents[1] / "data"
 
 
-def _mock_gen(response=""):
-    return {
-        "model_name": "test",
-        "raw_response": response,
-        "thinking_content": "",
-        "answer_content": response,
-        "elapsed_time": 1.0,
-        "ttft": 0.2,
-        "tps": 50.0,
-        "prompt_tokens": 100,
-        "response_tokens": 20,
-        "thinking_tokens": 0,
-        "stream_timed_out": False,
-    }
+def _mock_gen(response="", shape="plain"):
+    """Legacy plain shape by default; shape='think' exercises the reasoning path."""
+    return make_gen(response, shape=shape)
 
 
-def _run(sample, response, docker_usable=None, check_result=None):
+def _run(sample, response, docker_usable=None, check_result=None, shape="plain"):
     db, client = MagicMock(), MagicMock()
-    client.generate_completion = AsyncMock(return_value=_mock_gen(response))
+    client.generate_completion = AsyncMock(return_value=_mock_gen(response, shape=shape))
     bench = CRUXEvalBenchmark(db, client, quick_test=True)
     if docker_usable is not None:
         bench._docker_usable_cache = docker_usable
@@ -67,8 +60,9 @@ SAMPLE_INPUT = {
 
 
 class TestOutputPrediction:
-    def test_correct_literal_list(self):
-        result = _run(SAMPLE_OUTPUT, 'assert f([1, 2, 3]) == [1, 2, 3]')
+    @pytest.mark.parametrize("shape", GEN_SHAPES)
+    def test_correct_literal_list(self, shape):
+        result = _run(SAMPLE_OUTPUT, 'assert f([1, 2, 3]) == [1, 2, 3]', shape=shape)
         assert result["correct"] is True
 
     def test_int_vs_float_equality(self):
@@ -151,7 +145,7 @@ class TestInputGeneration:
 
 class TestDatasets:
     def test_full_dataset_1600_rows_split(self):
-        with open("data/cruxeval_full.json", encoding="utf-8") as f:
+        with open(DATA_DIR / "cruxeval_full.json", encoding="utf-8") as f:
             data = json.load(f)
         assert len(data) == 1600
         outputs = [s for s in data if s["task"] == "output"]
@@ -161,7 +155,7 @@ class TestDatasets:
             assert s["prompt"] and s["code"] and s["sample_id"]
 
     def test_mini_dataset_5_with_mix(self):
-        with open("data/cruxeval_mini.json", encoding="utf-8") as f:
+        with open(DATA_DIR / "cruxeval_mini.json", encoding="utf-8") as f:
             mini = json.load(f)
         assert len(mini) == 5
         outputs = [s for s in mini if s["task"] == "output"]
@@ -173,7 +167,7 @@ class TestDatasets:
     def test_ground_truth_outputs_sort(self):
         """Score every output-task sample using its own ground truth."""
         from backend.benchmarks.cruxeval import CRUXEvalBenchmark as B
-        with open("data/cruxeval_full.json", encoding="utf-8") as f:
+        with open(DATA_DIR / "cruxeval_full.json", encoding="utf-8") as f:
             data = json.load(f)
         for s in [s for s in data if s["task"] == "output"]:
             correct, err = B._score_output(f"assert f({s['input']}) == {s['output']}", s["output"])

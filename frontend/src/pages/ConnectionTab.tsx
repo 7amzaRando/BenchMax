@@ -8,6 +8,7 @@ import * as api from '@/lib/api'
 import { useToast } from '@/components/ui/toast-provider'
 import { useApp } from '@/lib/context'
 import { Hint } from '@/components/ui/hint'
+import { LoadingState } from '@/components/ui/loading-state'
 
 const PROVIDERS: { label: string; url: string; needsKey: boolean; desc: string }[] = [
   { label: 'LM Studio',  url: 'http://127.0.0.1:1234/v1',        needsKey: false, desc: 'Local · default' },
@@ -36,6 +37,7 @@ export default function ConnectionTab() {
   const [showExitConfirm, setShowExitConfirm] = useState(false)
   const [exitMsg, setExitMsg] = useState('')
   const [dockerLoading, setDockerLoading] = useState(false)
+  const [dockerRefreshing, setDockerRefreshing] = useState(false)
   const [dockerStatus, setDockerStatus] = useState<{ available: boolean; image_exists: boolean; message: string } | null>(null)
   const [datasetFilter, setDatasetFilter] = useState('')
   const mountedRef = useRef(true)
@@ -102,11 +104,14 @@ export default function ConnectionTab() {
     finally { if (mountedRef.current) setDockerLoading(false) }
   }
   async function handleRefreshDockerStatus() {
+    setDockerRefreshing(true)
     try {
       const s = await api.getDockerStatus()
       if (mountedRef.current) setDockerStatus(s)
     } catch (e: any) {
       toast({ title: 'Docker status unavailable', description: e?.message || 'Could not reach the Docker status endpoint.', variant: 'error' })
+    } finally {
+      if (mountedRef.current) setDockerRefreshing(false)
     }
   }
   async function handleExit() {
@@ -195,8 +200,8 @@ export default function ConnectionTab() {
               </div>
 
               <div className="flex items-center gap-3 pt-1">
-                <Button onClick={handleConnect} disabled={connecting} size="lg" className="min-w-[132px]">
-                  {connecting ? 'Connecting…' : connection.connected ? 'Reconnect' : 'Connect'}
+                <Button onClick={handleConnect} loading={connecting} loadingText="Connecting…" size="lg" className="min-w-[132px]">
+                  {connection.connected ? 'Reconnect' : 'Connect'}
                 </Button>
                 {connection.connected && !connectError && <span className="text-xs text-emerald-600 dark:text-emerald-400 font-medium">✓ Connected — {connection.models.length} models</span>}
                 {connectError && <span className="text-xs px-3 py-2 rounded-lg bg-red-50 text-red-700 border border-red-200 dark:bg-red-950/30 dark:text-red-300 dark:border-red-900 max-w-[360px] leading-relaxed">{connectError}</span>}
@@ -256,9 +261,9 @@ export default function ConnectionTab() {
                 <span className="text-xs text-muted-foreground">{dockerStatus?.message ?? ''}</span>
               </div>
               <div className="flex gap-2">
-                <Button variant="outline" size="sm" onClick={handleRefreshDockerStatus}>Refresh</Button>
-                <Button variant="soft" size="sm" onClick={handleBuildDocker} disabled={dockerLoading || !!dockerStatus?.image_exists}>
-                  {dockerLoading ? 'Building…' : dockerStatus?.image_exists ? 'Image ready' : 'Build image'}
+                <Button variant="outline" size="sm" onClick={handleRefreshDockerStatus} loading={dockerRefreshing} loadingText="Checking…">Refresh</Button>
+                <Button variant="soft" size="sm" onClick={handleBuildDocker} loading={dockerLoading} loadingText="Building…" disabled={!!dockerStatus?.image_exists}>
+                  {dockerStatus?.image_exists ? 'Image ready' : 'Build image'}
                 </Button>
               </div>
             </CardContent>
@@ -274,8 +279,8 @@ export default function ConnectionTab() {
               <CardDescription>Scan to see install status, then install per-benchmark or all at once.</CardDescription>
             </div>
             <div className="flex gap-2">
-              <Button variant="outline" size="sm" onClick={handleScanDatasets} disabled={datasetsLoading}>{datasetsLoading ? 'Scanning…' : 'Scan'}</Button>
-              <Button size="sm" onClick={handleInstallAll} disabled={installingAll}>{installingAll ? 'Installing…' : 'Install all missing'}</Button>
+              <Button variant="outline" size="sm" onClick={handleScanDatasets} loading={datasetsLoading} loadingText="Scanning…">Scan</Button>
+              <Button size="sm" onClick={handleInstallAll} loading={installingAll} loadingText="Installing…">Install all missing</Button>
             </div>
           </div>
         </CardHeader>
@@ -320,7 +325,9 @@ export default function ConnectionTab() {
                           <Button
                             variant="soft"
                             size="xs"
-                            disabled={installingAll || installingSingle.has(d.Benchmark)}
+                            loading={installingSingle.has(d.Benchmark)}
+                            loadingText="…"
+                            disabled={installingAll}
                             onClick={async () => {
                               setInstallingSingle(s => new Set(s).add(d.Benchmark))
                               try {
@@ -332,7 +339,7 @@ export default function ConnectionTab() {
                               setInstallingSingle(s => { const n = new Set(s); n.delete(d.Benchmark); return n })
                             }}
                           >
-                            {installingSingle.has(d.Benchmark) ? '…' : 'Install'}
+                            Install
                           </Button>
                         )}
                       </td>
@@ -343,7 +350,11 @@ export default function ConnectionTab() {
             </div>
           ) : (
             <div className="rounded-lg border border-dashed p-8 text-center">
-              <div className="text-sm font-medium">{datasetsLoading ? 'Scanning…' : 'No datasets scanned yet'}</div>
+              {datasetsLoading ? (
+                <LoadingState label="Scanning datasets…" className="justify-center text-sm" />
+              ) : (
+                <div className="text-sm font-medium">No datasets scanned yet</div>
+              )}
               <div className="text-xs text-muted-foreground mt-1">Click <span className="font-mono">Scan</span> to check which of the 36 benchmark datasets are present on disk.</div>
             </div>
           )}

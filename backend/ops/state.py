@@ -4,7 +4,7 @@ Extracted from backend/operations.py:27-63 to break the 2307L god-file.
 All queue/batch/telemetry globals live here; other ops modules import from here
 to avoid circular `from backend.operations import X` cycles.
 """
-import statistics
+import bisect
 import threading
 import time
 from typing import Any, Dict
@@ -228,11 +228,18 @@ def update_live_stats(run_id: int, result_data: Dict[str, Any]) -> None:
         s["think_tk"] += think
         s["resp_tk"] += resp
         s["total_tk"] += think + resp
-        s["tk_list"].append(think + resp)
+        # Sorted insert keeps the median O(1) on every poll instead of
+        # re-sorting the whole list each time (bisect.insort is O(n) memmove
+        # but no comparison sort; n is the run's sample count).
+        bisect.insort(s["tk_list"], think + resp)
 
 
 def set_live_stats(run_id: int, snapshot: Dict[str, Any]) -> None:
     """Replace the rolling snapshot (used by resume seeding from committed rows)."""
+    snapshot = dict(snapshot)
+    if snapshot.get("tk_list"):
+        # Keep the sorted invariant record_live_result maintains.
+        snapshot["tk_list"] = sorted(snapshot["tk_list"])
     with _live_stats_lock:
         _live_stats[run_id] = snapshot
 
@@ -261,6 +268,13 @@ def live_stats_to_display(s: Dict[str, Any]) -> Dict[str, Any]:
     avg_ttft = round(s["ttft_sum"] / s["ttft_n"], 1) if s["ttft_n"] else 0.0
     avg_prompt_tps = round(s["prompt_tps_sum"] / s["prompt_tps_n"], 1) if s["prompt_tps_n"] else 0.0
     tk_list = s.get("tk_list") or []
+    # tk_list is kept sorted by record_live_result/set_live_stats → median O(1).
+    if tk_list:
+        n = len(tk_list)
+        mid = n // 2
+        median = float(tk_list[mid]) if n % 2 else (tk_list[mid - 1] + tk_list[mid]) / 2
+    else:
+        median = 0.0
     return {
         "avg_tps": avg_tps,
         "avg_ttft": avg_ttft,
@@ -273,7 +287,7 @@ def live_stats_to_display(s: Dict[str, Any]) -> Dict[str, Any]:
         "think_tk": int(s["think_tk"]),
         "resp_tk": int(s["resp_tk"]),
         "avg_tokens": round(s["total_tk"] / total, 1) if total else 0,
-        "median_tokens": round(statistics.median(tk_list), 1) if tk_list else 0.0,
+        "median_tokens": round(median, 1),
         # Shape placeholders matching _compute_batch_stats_sql() so mixed-shape
         # consumers can't KeyError (raw values are not retained in rolling form).
         "tps_vals": [], "ttft_vals": [], "prompt_tps_vals": [],

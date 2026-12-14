@@ -87,6 +87,9 @@ export default function HistoryResultsTab({ onRerun }: { onRerun?: (model: strin
   const activeTab = state.activeTab
   const historyRefreshKey = state.historyRefreshKey
   const [runs, setRuns] = useState<api.HistoryEntry[]>([])
+  // Bounded first load (500); total lets the header offer "Load all" instead
+  // of always aggregating every run on the server.
+  const [historyTotal, setHistoryTotal] = useState(0)
   const [selectedRunId, setSelectedRunId] = useState<number | null>(null)
   const [selectedIds, setSelectedIds] = useState<Set<number>>(new Set())
   const anchorRef = useRef<number | null>(null)
@@ -110,6 +113,10 @@ export default function HistoryResultsTab({ onRerun }: { onRerun?: (model: strin
   // choice, then reload the run + bump history like handleRetryFailed does.
   const [rescoreOpen, setRescoreOpen] = useState(false)
   const [rescoreBusy, setRescoreBusy] = useState(false)
+  const [diffBusy, setDiffBusy] = useState(false)
+  const [retryBusy, setRetryBusy] = useState(false)
+  const [notesSaving, setNotesSaving] = useState(false)
+  const [exportBusy, setExportBusy] = useState(false)
   const [rescorePreview, setRescorePreview] = useState<api.RescorePreview | null>(null)
   const [rescoreDryRun, setRescoreDryRun] = useState(false)
   const [loadError, setLoadError] = useState<string | null>(null)
@@ -219,14 +226,16 @@ export default function HistoryResultsTab({ onRerun }: { onRerun?: (model: strin
     if (first || activeTab === 'history') loadRuns()
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeTab, historyRefreshKey])
-  async function loadRuns() { try { setLoadError(null); const data = await api.loadHistory(); setRuns(data.runs || []) } catch { setLoadError('Failed to load history') } }
+  async function loadRuns(limit: number = 500) { try { setLoadError(null); const data = await api.loadHistory(limit); setRuns(data.runs || []); setHistoryTotal(data.total ?? (data.runs || []).length) } catch { setLoadError('Failed to load history') } }
   const loadResumeQueue = useCallback(async () => {
     try { const d = await api.getResumeQueue(); setResumeQueue(d.queue || []) } catch { setResumeQueue([]) }
   }, [])
   useEffect(() => {
     if (activeTab !== 'history') return
-    loadResumeQueue()
-    const id = setInterval(loadResumeQueue, 4000)
+    // Skip the 4s poll while the tab is hidden (same policy as the run poller).
+    const tick = () => { if (!document.hidden) loadResumeQueue() }
+    tick()
+    const id = setInterval(tick, 4000)
     return () => clearInterval(id)
   }, [activeTab, loadResumeQueue])
 
@@ -433,6 +442,8 @@ export default function HistoryResultsTab({ onRerun }: { onRerun?: (model: strin
 
   async function handleRetryFailed(runId: number, failedCount: number, failureType?: api.FailureType) {
     setRetryMenuOpen(false)
+    if (retryBusy) return
+    setRetryBusy(true)
     try {
       const opts: api.RetryFailedOptions = {}
       if (failureType) opts.failure_types = [failureType]
@@ -448,6 +459,8 @@ export default function HistoryResultsTab({ onRerun }: { onRerun?: (model: strin
       dispatch({ type: 'INCREMENT_HISTORY_REFRESH' })
     } catch (e: unknown) {
       toast({ title: 'Retry failed', description: errMsg(e), variant: 'error' })
+    } finally {
+      setRetryBusy(false)
     }
   }
   const stats = useMemo(() => {
@@ -552,15 +565,17 @@ export default function HistoryResultsTab({ onRerun }: { onRerun?: (model: strin
     }
   }
   async function saveNotes(runId: number) {
-    try { await api.updateRunNotes(runId, notesValue); setEditingNotes(null); setRuns(prev => prev.map(r => r['Run ID']===runId ? { ...r, Notes: notesValue }: r)); toast({ title: 'Notes saved', variant: 'default' }) } catch { toast({ title: 'Failed to save notes', variant: 'error' }) }
+    if (notesSaving) return
+    setNotesSaving(true)
+    try { await api.updateRunNotes(runId, notesValue); setEditingNotes(null); setRuns(prev => prev.map(r => r['Run ID']===runId ? { ...r, Notes: notesValue }: r)); toast({ title: 'Notes saved', variant: 'default' }) } catch { toast({ title: 'Failed to save notes', variant: 'error' }) } finally { setNotesSaving(false) }
   }
   async function handleDiff() {
-    if (!selectedRunId || !selectedTask) return
-    setLoadError(null); setDiffAttempted(true)
+    if (!selectedRunId || !selectedTask || diffBusy) return
+    setLoadError(null); setDiffAttempted(true); setDiffBusy(true)
     try {
       const data = await api.getDiff(selectedRunId, selectedTask)
       if (mountedRef.current) setDiffHtml(data.html || '')
-    } catch { setLoadError('Failed to generate diff') }
+    } catch { setLoadError('Failed to generate diff') } finally { setDiffBusy(false) }
   }
 
   // Open the inspector for one row and fetch its sample_meta. The request is
@@ -832,7 +847,7 @@ export default function HistoryResultsTab({ onRerun }: { onRerun?: (model: strin
               exportFormat === 'MD' ? 'all_history.md' : `all_history.${exportFormat === 'XLSX' ? 'xlsx' : exportFormat.toLowerCase()}`,
             ).catch(err => toast({ title: 'Export failed', description: String(err?.message || err), variant: 'error' }))
           }>Export all</Button>
-          <Button variant="outline" size="sm" onClick={loadRuns}>Refresh</Button>
+          <Button variant="outline" size="sm" onClick={() => loadRuns()}>Refresh</Button>
         </div>
       </div>
 
@@ -848,6 +863,11 @@ export default function HistoryResultsTab({ onRerun }: { onRerun?: (model: strin
           )}
         </div>
         <span className="text-xs text-muted-foreground hidden sm:inline">{filteredRuns.length} shown · {PAGE_SIZE}/page<Hint text="Ctrl+click toggles a run, Shift+click selects a range." /></span>
+        {historyTotal > runs.length && (
+          <button type="button" onClick={() => loadRuns(0)} className="text-xs text-primary hover:underline">
+            Load all {historyTotal} runs
+          </button>
+        )}
       </div>
       {selectedIds.size > 0 && (
         <div className="flex flex-wrap items-center gap-2 rounded-lg border bg-muted/30 px-3 py-2 text-xs">
@@ -978,7 +998,7 @@ export default function HistoryResultsTab({ onRerun }: { onRerun?: (model: strin
                   {editingNotes === r['Run ID'] ? (
                     <div className="flex gap-1 px-3 pb-2" onClick={e => e.stopPropagation()} onKeyDown={e => e.stopPropagation()}>
                       <input className="flex-1 h-6 text-xs rounded border bg-card px-1.5" value={notesValue} onChange={e => setNotesValue(e.target.value)} onKeyDown={e => { if (e.key === 'Enter') saveNotes(r['Run ID']); if (e.key === 'Escape') setEditingNotes(null) }} autoFocus placeholder="Notes…" />
-                      <Button variant="ghost" size="xs" onClick={() => saveNotes(r['Run ID'])}>✓</Button>
+                      <Button variant="ghost" size="xs" onClick={() => saveNotes(r['Run ID'])} loading={notesSaving} loadingText="">✓</Button>
                     </div>
                   ) : (
                     <div
@@ -1067,6 +1087,8 @@ export default function HistoryResultsTab({ onRerun }: { onRerun?: (model: strin
                     <Button
                       variant="outline" size="xs" className="rounded-r-none"
                       disabled={retryRuntimeGenerated}
+                      loading={retryBusy}
+                      loadingText="Retrying…"
                       title={retryRuntimeGenerated ? `${retryBenchName} generates its samples at runtime — failed samples cannot be retried; re-run instead` : `Re-run the ${failedCount} failed samples in place`}
                       onClick={() => selectedRunId !== null && handleRetryFailed(selectedRunId, failedCount)}
                     >
@@ -1134,11 +1156,13 @@ export default function HistoryResultsTab({ onRerun }: { onRerun?: (model: strin
                 <Button
                   variant="outline" size="xs" className="ml-auto"
                   aria-label="Rescore run"
-                  disabled={!canRescore || rescoreBusy}
+                  disabled={!canRescore}
+                  loading={rescoreBusy}
+                  loadingText="Rescoring…"
                   title={canRescore ? 'Re-grade stored responses with current scorers — no model calls' : 'Rescore is available only for completed, failed or halted runs'}
                   onClick={handleRescoreClick}
                 >
-                  {rescoreBusy ? 'Rescoring…' : 'Rescore'}
+                  Rescore
                 </Button>
                 <Button variant="outline" size="xs" onClick={() => selectedRunId !== null && copyCard(selectedRunId)}>Copy trusted card</Button>
               </CardTitle>
@@ -1159,23 +1183,30 @@ export default function HistoryResultsTab({ onRerun }: { onRerun?: (model: strin
               </div>
               <div className="flex gap-2">
                 <ExportFormatSelect value={exportFormat} onChange={setExportFormat} />
-                <Button variant="outline" size="sm" onClick={() => selectedRunId !== null && api.downloadAuthorized(
-                  exportFormat === 'MD' ? `/export/runs/${selectedRunId}/markdown` : `/export/runs/${selectedRunId}?format=${exportFormat}`,
-                  exportFormat === 'MD' ? `run_${selectedRunId}.md` : `run_${selectedRunId}.${exportFormat === 'XLSX' ? 'xlsx' : exportFormat.toLowerCase()}`,
-                ).catch(err => toast({ title: 'Export failed', description: String(err?.message || err), variant: 'error' }))}>Export run</Button>
+                <Button variant="outline" size="sm" loading={exportBusy} loadingText="Exporting…" onClick={() => {
+                  if (selectedRunId === null) return
+                  setExportBusy(true)
+                  api.downloadAuthorized(
+                    exportFormat === 'MD' ? `/export/runs/${selectedRunId}/markdown` : `/export/runs/${selectedRunId}?format=${exportFormat}`,
+                    exportFormat === 'MD' ? `run_${selectedRunId}.md` : `run_${selectedRunId}.${exportFormat === 'XLSX' ? 'xlsx' : exportFormat.toLowerCase()}`,
+                  ).catch(err => toast({ title: 'Export failed', description: String(err?.message || err), variant: 'error' }))
+                    .finally(() => setExportBusy(false))
+                }}>Export run</Button>
               </div>
 
               <div className="flex flex-wrap items-center gap-2">
                 <span className="text-xs font-semibold">Questions</span>
                 <Badge variant="outline" className="font-mono">{runDetails.samples?.length || 0}</Badge>
                 {(runDetails.samples_total ?? 0) > (runDetails.samples?.length || 0) && (
-                  <button
-                    type="button"
-                    className="text-[11px] text-primary hover:underline"
+                  <Button
+                    variant="link"
+                    size="xs"
+                    loading={detailsLoading}
+                    loadingText="Loading samples…"
                     onClick={() => selectedRunId !== null && loadDetails(selectedRunId, true)}
                   >
                     Showing {runDetails.samples?.length || 0} of {runDetails.samples_total} — Load all samples
-                  </button>
+                  </Button>
                 )}
                 {sampleGroups.length > 1 && (
                   <select className="h-7 text-xs rounded-lg border bg-card px-2 ml-auto" value={sampleCategoryFilter} onChange={e=>setSampleCategoryFilter(e.target.value)}>
@@ -1260,7 +1291,7 @@ export default function HistoryResultsTab({ onRerun }: { onRerun?: (model: strin
                       {runDetails.samples.map((s, i)=>{ const tid=api.sampleTask(s); const mark=s.Correct==='✅'?'✅':'❌'; return <option key={`${i}-${tid}`} value={tid}>{mark} {tid || '— (no task id)'}</option>})}
                     </select>
                   </div>
-                  <Button size="sm" onClick={handleDiff} disabled={!selectedTask} title={!selectedTask ? 'Select a task with a task ID first' : 'Generate diff'}>Generate diff</Button>
+                  <Button size="sm" onClick={handleDiff} disabled={!selectedTask} loading={diffBusy} loadingText="Generating…" title={!selectedTask ? 'Select a task with a task ID first' : 'Generate diff'}>Generate diff</Button>
                 </div>
               )}
 
@@ -1435,7 +1466,7 @@ export default function HistoryResultsTab({ onRerun }: { onRerun?: (model: strin
               </label>
               <div className="mt-6 flex justify-end gap-3">
                 <DialogPrimitive.Close asChild><Button variant="outline" size="sm">Cancel</Button></DialogPrimitive.Close>
-                <Button variant="destructive" size="sm" onClick={confirmRescore}>
+                <Button variant="destructive" size="sm" onClick={confirmRescore} loading={rescoreBusy} loadingText={rescoreDryRun ? 'Running dry run…' : 'Rescoring…'}>
                   {rescoreDryRun ? 'Dry run' : 'Rescore'}
                 </Button>
               </div>

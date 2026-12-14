@@ -7,6 +7,8 @@ import { useToast } from '@/components/ui/toast-provider'
 import { Hint } from '@/components/ui/hint'
 import { CopyButton } from '@/components/ui/copy-button'
 import { ConfirmDialog } from '@/components/ui/confirm-dialog'
+import { Spinner } from '@/components/ui/spinner'
+import { LoadingState } from '@/components/ui/loading-state'
 import DataMaintenancePanel from '@/components/DataMaintenancePanel'
 
 type SettingsPatch = Extract<Action, { type: 'SET_SETTINGS' }>['payload']
@@ -791,8 +793,9 @@ export default function SettingsTab() {
                 placeholder="https://example.com/benchmax-hook"
                 className={`${inputCls} max-w-[420px] font-mono`} aria-label="Webhook URL" />
               <button onClick={() => void addWebhook()} disabled={webhookBusy}
-                className="px-4 py-2 rounded-lg bg-primary text-white text-sm font-medium hover:bg-[var(--primary-dark)] disabled:opacity-50">
-                Add webhook
+                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-primary text-white text-sm font-medium hover:bg-[var(--primary-dark)] disabled:opacity-50">
+                {webhookBusy && <Spinner size="sm" />}
+                {webhookBusy ? 'Adding…' : 'Add webhook'}
               </button>
             </div>
           </div>
@@ -809,10 +812,10 @@ export default function SettingsTab() {
                   </label>
                 ))}
               </div>
+            ) : webhooksLoading ? (
+              <LoadingState label="Loading event types…" className="mt-1.5 text-[11px]" />
             ) : (
-              <p className="mt-1.5 text-[11px] text-muted-foreground">
-                {webhooksLoading ? 'Loading event types…' : 'Click anywhere in this panel to load event types.'}
-              </p>
+              <p className="mt-1.5 text-[11px] text-muted-foreground">Click anywhere in this panel to load event types.</p>
             )}
           </div>
           {webhookError && (
@@ -826,7 +829,8 @@ export default function SettingsTab() {
             <div className="flex flex-wrap items-center justify-between gap-2">
               <span className="text-xs font-medium">Registered webhooks</span>
               <button onClick={() => void loadWebhooks(true)} disabled={webhooksLoading}
-                className="px-2 py-1 rounded border border-border text-[11px] hover:bg-muted disabled:opacity-60">
+                className="inline-flex items-center gap-1 px-2 py-1 rounded border border-border text-[11px] hover:bg-muted disabled:opacity-60">
+                {webhooksLoading && <Spinner size="xs" />}
                 {webhooksLoading ? 'Loading…' : 'Refresh'}
               </button>
             </div>
@@ -867,7 +871,10 @@ export default function SettingsTab() {
                         </div>
                         <div className="mt-2 flex gap-2">
                           <button onClick={() => void saveHookEvents(hook.id)} disabled={webhookBusy}
-                            className="px-3 py-1 rounded-lg bg-primary text-white text-[11px] font-medium disabled:opacity-50">Save</button>
+                            className="inline-flex items-center gap-1 px-3 py-1 rounded-lg bg-primary text-white text-[11px] font-medium disabled:opacity-50">
+                            {webhookBusy && <Spinner size="xs" />}
+                            Save
+                          </button>
                           <button onClick={() => setEditingHook(null)}
                             className="px-3 py-1 rounded border border-border text-[11px] hover:bg-muted">Cancel</button>
                         </div>
@@ -983,8 +990,9 @@ export default function SettingsTab() {
           <button
             onClick={showStorage}
             disabled={storageLoading}
-            className="px-4 py-2 rounded-lg border border-primary/40 text-sm text-primary hover:bg-primary/10 disabled:opacity-60"
+            className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg border border-primary/40 text-sm text-primary hover:bg-primary/10 disabled:opacity-60"
           >
+            {storageLoading && <Spinner size="sm" />}
             {storageLoading ? 'Finding folders…' : 'Show storage locations'}
           </button>
         </div>
@@ -1019,8 +1027,9 @@ export default function SettingsTab() {
                       onClick={() => openStorage(loc)}
                       disabled={storageOpening === loc.key}
                       aria-label={`Open ${loc.label} folder`}
-                      className="px-2 py-1 rounded border border-border text-[11px] hover:bg-muted disabled:opacity-60"
+                      className="inline-flex items-center gap-1 px-2 py-1 rounded border border-border text-[11px] hover:bg-muted disabled:opacity-60"
                     >
+                      {storageOpening === loc.key && <Spinner size="xs" />}
                       {storageOpening === loc.key ? 'Opening…' : 'Open folder'}
                     </button>
                   )}

@@ -7,9 +7,12 @@ import-time NLTK side effects.
 """
 import asyncio
 import json
+from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
 from backend.sandbox.safe_executor import SandboxUnavailableError
+
+DATA_DIR = Path(__file__).resolve().parents[1] / "data"
 
 
 
@@ -142,12 +145,15 @@ class TestIfBenchImportHygiene:
         import nltk
         import importlib
 
-        def _boom(*args, **kwargs):
-            raise RuntimeError("network must not be touched at import")
+        calls = []
 
-        monkeypatch.setattr(nltk, "download", _boom)
+        def _record(*args, **kwargs):
+            calls.append(args)
+
+        monkeypatch.setattr(nltk, "download", _record)
         import backend.benchmarks.ifbench_official.instructions_util as iu
-        importlib.reload(iu)  # must not raise
+        importlib.reload(iu)
+        assert calls == [], "nltk.download must not run at import time"
 
 
 # ── RULER LOW fixes ───────────────────────────────────────────────────
@@ -318,7 +324,7 @@ class TestCRUXEvalDatasetSelfConsistency:
     def test_all_800_output_ground_truths_score_correct(self):
         import json as _json
         from backend.benchmarks.cruxeval import CRUXEvalBenchmark
-        with open("data/cruxeval_full.json", encoding="utf-8") as f:
+        with open(DATA_DIR / "cruxeval_full.json", encoding="utf-8") as f:
             ds = _json.load(f)
         outputs = [s for s in ds if s.get("task") == "output"]
         assert len(outputs) == 800

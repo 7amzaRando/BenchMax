@@ -356,8 +356,8 @@ def _pinned_transport_for(url: str) -> tuple[object | None, bool]:
 
     Returns (transport_or_None, safe). `safe=False` means the host resolved to
     a non-public address at delivery time — delivery must be refused. A host
-    that genuinely does not resolve stays safe (the POST fails on its own),
-    preserving the historic allow-unresolvable behavior.
+    that does not resolve returns (None, True): `_deliver` refuses it too,
+    because an unpinned httpx client would re-resolve on its own.
     """
     try:
         from backend.ops.datasets import _PinnedHTTPTransport, _resolve_validated_target
@@ -381,11 +381,13 @@ def _deliver(url: str, payload: dict) -> None:
         logger.warning(f"Webhook delivery to {host!r} blocked: address changed "
                        "to a non-public target since registration")
         return
-    kwargs = {"timeout": _DELIVERY_TIMEOUT}
-    if transport is not None:
-        kwargs["transport"] = transport
+    if transport is None:
+        # No validated IP to pin means httpx would resolve on its own, opening
+        # a rebinding window. Refuse instead of falling back to plain DNS.
+        logger.warning(f"Webhook delivery to {host!r} blocked: host did not resolve")
+        return
     try:
-        with httpx.Client(**kwargs) as c:
+        with httpx.Client(timeout=_DELIVERY_TIMEOUT, transport=transport) as c:
             r = c.post(url, json=payload)
             logger.info(f"Webhook {urlparse(url).netloc} <- run {payload.get('run_id')} "
                         f"{payload.get('status')} (HTTP {r.status_code})")

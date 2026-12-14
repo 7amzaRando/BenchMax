@@ -8,8 +8,6 @@ import uuid
 from dataclasses import dataclass
 from typing import Optional
 
-from sqlalchemy.orm import joinedload
-
 from backend.database import Run, get_db
 
 import backend.ops.state as _state  # noqa: E402
@@ -20,6 +18,9 @@ from backend.ops.state import (  # noqa: E402
     _pause_events_lock,
     _model_queue_state,
     _model_queue_lock,
+    _queue_halted,
+    _queue_skip_model_requested,
+    _clear_skip_model_flag,
     clear_active_batch,
 )
 
@@ -35,7 +36,7 @@ from backend.ops.bench import (
 )
 from backend.ops.stats import (
     _build_token_stats_str,
-    _compute_result_stats,
+    _compute_run_stats_sql,
 )
 
 logger = logging.getLogger(__name__)
@@ -75,22 +76,6 @@ def _fresh_model_queue_state(queue_id: str, model_benchmarks: list[tuple[str, li
         "message": f"Loading {first_model}...",
         "skip_model": False,
     }
-
-
-def _queue_skip_model_requested() -> bool:
-    with _model_queue_lock:
-        return _model_queue_state.get("skip_model", False)
-
-
-def _clear_skip_model_flag():
-    with _model_queue_lock:
-        _model_queue_state["skip_model"] = False
-
-
-def _queue_halted() -> bool:
-    """Check if the model queue has been halted (thread-safe)."""
-    with _model_queue_lock:
-        return _model_queue_state["status"] == "halted"
 
 
 @dataclass(frozen=True)
@@ -870,7 +855,7 @@ def get_model_queue_state() -> dict:
     run_id = state.get("run_id")
     if run_id and state.get("status") in ("running", "completed", "failed"):
         with get_db() as db:
-            run = db.query(Run).options(joinedload(Run.results)).filter(Run.id == run_id).first()
+            run = db.query(Run).filter(Run.id == run_id).first()
             if run:
                 progress = run.current_index or 0
                 try:
@@ -882,9 +867,10 @@ def get_model_queue_state() -> dict:
                     pass
                 state["sample_progress"] = progress
                 state["total_samples"] = run.total_samples or 0
-                results = run.results
-                if results:
-                    stats = _compute_result_stats(results)
+                # SQL aggregate: loading every full Result row (megabyte
+                # prompt/raw_response TEXT columns) every 3s is not worth it.
+                stats = _compute_run_stats_sql(db, run.id)
+                if stats.get("total"):
                     state["accuracy"] = f"{stats['accuracy']}%"
                     state["avg_tps"] = stats["avg_tps"]
                     state["avg_ttft"] = stats["avg_ttft"]

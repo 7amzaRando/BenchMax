@@ -12,6 +12,7 @@ from backend.benchmarks.zebralogic import (
     _normalize_cell,
     compare_grid,
 )
+from tests.conftest import GEN_SHAPES, make_gen
 
 SAMPLE_SOLUTION = {
     "header": ["House", "Name", "Color"],
@@ -29,25 +30,14 @@ def _grid_json(solution=None, header=None, rows=None):
     })
 
 
-def _mock_gen(response=""):
-    return {
-        "model_name": "test",
-        "raw_response": response,
-        "thinking_content": "",
-        "answer_content": response,
-        "elapsed_time": 1.0,
-        "ttft": 0.2,
-        "tps": 50.0,
-        "prompt_tokens": 100,
-        "response_tokens": 20,
-        "thinking_tokens": 0,
-        "stream_timed_out": False,
-    }
+def _mock_gen(response="", shape="plain"):
+    """Legacy plain shape by default; shape='think' exercises the reasoning path."""
+    return make_gen(response, shape=shape)
 
 
-def _eval_answer(response, solution=None, sample_extra=None):
+def _eval_answer(response, solution=None, sample_extra=None, shape="plain"):
     db, client = MagicMock(), MagicMock()
-    client.generate_completion = AsyncMock(return_value=_mock_gen(response))
+    client.generate_completion = AsyncMock(return_value=_mock_gen(response, shape=shape))
     bench = ZebraLogicBenchmark(db, client, quick_test=True)
     sample = {
         "task_id": "zebralogic/test-1",
@@ -155,8 +145,9 @@ class TestCompareGrid:
 
 
 class TestEvaluateSample:
-    def test_exact_grid_correct(self):
-        result = _eval_answer(_grid_json())
+    @pytest.mark.parametrize("shape", GEN_SHAPES)
+    def test_exact_grid_correct(self, shape):
+        result = _eval_answer(_grid_json(), shape=shape)
         assert result["correct"] is True
         assert result["scoring_details"]["cell_accuracy"] == 1.0
         assert result["scoring_details"]["row_accuracy"] == 1.0

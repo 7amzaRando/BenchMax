@@ -48,6 +48,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from backend.config import BENCHMARKS
 from backend.database import get_db
+from backend.ops.errors import ScheduleNotFoundError  # single source: maps to 404
 
 logger = logging.getLogger(__name__)
 
@@ -73,14 +74,6 @@ _INT_RE = re.compile(r"^[0-9]+$")
 _UPDATABLE = frozenset({
     "name", "cron", "tz", "enabled", "params", "model_name", "benchmark_name",
 })
-
-
-class ScheduleNotFoundError(ValueError):
-    """Raised when a scheduled-run ID does not exist (API maps this to 404)."""
-
-    def __init__(self, schedule_id: int) -> None:
-        super().__init__(f"Scheduled run {schedule_id} not found.")
-        self.schedule_id = schedule_id
 
 
 # ── Cron parsing ──────────────────────────────────────────────────────────────
@@ -362,6 +355,15 @@ def _validate_params(params: dict) -> dict:
             "api_key must not be stored for scheduled runs; rely on the "
             "locally connected provider / stored connection instead"
         )
+    if params.get("api_url"):
+        # Scheduled runs are the one start path that does not pass through the
+        # REST layer's provider-URL guard; apply the same SSRF validation here
+        # (and again at trigger time, for rows saved before this check).
+        from backend.ops.datasets import resolve_api_url  # lazy: ops import cycle
+        try:
+            resolve_api_url(str(params["api_url"]))  # validate only; keep the stored value
+        except ValueError as exc:
+            raise ValueError(f"api_url is not an allowed provider URL: {exc}") from exc
     try:
         json.dumps(params, allow_nan=False)
     except (TypeError, ValueError) as exc:
@@ -527,10 +529,16 @@ def _trigger(schedule, params: dict) -> dict:
     from backend.ops.lifecycle import trigger_run  # lazy: lifecycle → ops modules
 
     try:
+        api_url = params.get("api_url", "") or ""
+        if api_url:
+            # Re-validate at trigger time too: rows saved before the create-time
+            # check (or edited in the DB) must never reach the network unguarded.
+            from backend.ops.datasets import resolve_api_url
+            api_url = resolve_api_url(api_url)
         run_id, message = trigger_run(
             selected_model=schedule.model_name,
             benchmark_name=schedule.benchmark_name,
-            api_url=params.get("api_url", ""),
+            api_url=api_url,
             api_key="",  # never read from / written to the DB
             temp=params.get("temperature", 0.0),
             max_tokens=params.get("max_completion_tokens", 2048),

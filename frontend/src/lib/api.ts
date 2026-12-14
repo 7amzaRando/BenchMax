@@ -480,9 +480,9 @@ export interface HistoryEntry {
 export function loadHistory(limit?: number) {
   // `limit` is the server-side pagination param (0/absent = all, cap 500/page)
   if (limit && limit > 0) {
-    return fetchJson<{ runs: HistoryEntry[] }>(`/runs?limit=${encodeURIComponent(limit)}`);
+    return fetchJson<{ runs: HistoryEntry[]; total?: number }>(`/runs?limit=${encodeURIComponent(limit)}`);
   }
-  return fetchJson<{ runs: HistoryEntry[] }>(`/runs`);
+  return fetchJson<{ runs: HistoryEntry[]; total?: number }>(`/runs`);
 }
 
 /** One row of `GET /api/runs/{id}`'s `samples` array. Old runs carry snake_case
@@ -1137,6 +1137,8 @@ export interface SampleMetaResponse {
   error_message: string
 }
 
+// Kept for route-coverage: every backend route needs a client wrapper even if
+// no component calls it today.
 export function getRunSampleDetail(runId: number, taskId: string) {
   return fetchJson<SampleDetail>(`/runs/${runId}/samples/${encodeURIComponent(taskId)}`)
 }
@@ -1223,6 +1225,7 @@ export function createSchedule(body: {
   })
 }
 
+// Kept for route-coverage (see getRunSampleDetail).
 export function getSchedule(id: number) {
   return fetchJson<ScheduleEntry>(`/schedules/${id}`)
 }

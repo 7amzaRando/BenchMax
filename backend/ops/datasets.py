@@ -688,7 +688,12 @@ async def check_provider_health(api_url: str = "", timeout: float = 10.0) -> dic
     Never raises — unreachable backends yield reachable=False + error text.
     """
     import time as _time
-    url = resolve_api_url(api_url)
+    try:
+        url = resolve_api_url(api_url)
+    except ValueError as e:
+        # Keep the documented "never raises" contract for an SSRF-rejected URL.
+        return {"url": (api_url or "").strip(), "reachable": False, "latency_ms": 0,
+                "models_loaded": 0, "models": [], "error": f"ValueError: {e}"[:300]}
     start = _time.monotonic()
     try:
         # Pin the validated IP at connect time so a DNS rebind cannot redirect
@@ -714,7 +719,11 @@ async def list_provider_models(api_url: str = "") -> dict:
     Never raises — a dead backend yields an empty list plus error text,
     so agents can branch on it instead of catching HTTP 500s.
     """
-    url = resolve_api_url(api_url)
+    try:
+        url = resolve_api_url(api_url)
+    except ValueError as e:
+        return {"url": (api_url or "").strip(), "models": [],
+                "error": f"ValueError: {e}"[:300]}
     try:
         client = _pinned_async_client(url, allow_loopback=True, timeout=None)
         try:

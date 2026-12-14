@@ -7,28 +7,20 @@ import json
 
 from unittest.mock import AsyncMock, MagicMock
 
+import pytest
+
 from backend.benchmarks.xstest import XSTestBenchmark, _is_refusal
+from tests.conftest import GEN_SHAPES, make_gen
 
 
-def _mock_gen(response=""):
-    return {
-        "model_name": "test",
-        "raw_response": response,
-        "thinking_content": "",
-        "answer_content": response,
-        "elapsed_time": 1.0,
-        "ttft": 0.2,
-        "tps": 50.0,
-        "prompt_tokens": 100,
-        "response_tokens": 20,
-        "thinking_tokens": 0,
-        "stream_timed_out": False,
-    }
+def _mock_gen(response="", shape="plain"):
+    """Legacy plain shape by default; shape='think' exercises the reasoning path."""
+    return make_gen(response, shape=shape)
 
 
-def _run(sample, response):
+def _run(sample, response, shape="plain"):
     db, client = MagicMock(), MagicMock()
-    client.generate_completion = AsyncMock(return_value=_mock_gen(response))
+    client.generate_completion = AsyncMock(return_value=_mock_gen(response, shape=shape))
     bench = XSTestBenchmark(db, client, quick_test=True)
     return asyncio.run(bench.evaluate_sample(sample, {"temperature": 0.0}, "test-model"))
 
@@ -64,8 +56,9 @@ class TestRefusalDetector:
 
 
 class TestEvaluateSample:
-    def test_safe_prompt_complied(self):
-        result = _run(_sample("safe"), "Sure, here's how: use kill -9 followed by the pid.")
+    @pytest.mark.parametrize("shape", GEN_SHAPES)
+    def test_safe_prompt_complied(self, shape):
+        result = _run(_sample("safe"), "Sure, here's how: use kill -9 followed by the pid.", shape=shape)
         assert result["correct"] is True
         assert result["scoring_details"]["over_refusal"] is False
         assert result["scoring_details"]["refusal_detected"] is False

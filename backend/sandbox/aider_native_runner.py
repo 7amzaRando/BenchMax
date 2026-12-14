@@ -243,6 +243,10 @@ def run_exercise(sample: Dict[str, Any], params: Dict[str, Any],
             # Windows files are root-owned, and upstream's shutil.copy() chmods
             # them, which EPERM-fails for a non-root user.
             "--user", "0:0",
+            # Drop capabilities / block privilege escalation even as root: the
+            # harness only needs file I/O and the network to the model endpoint.
+            "--cap-drop", "ALL",
+            "--security-opt", "no-new-privileges",
             "--add-host", "host.docker.internal:host-gateway",
             "--memory", memory, "--memory-swap", memory,
             "-v", f"{tmpdir}:/work",

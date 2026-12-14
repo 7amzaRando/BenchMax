@@ -244,7 +244,7 @@ export default function DataMaintenancePanel() {
   const [overviewLoading, setOverviewLoading] = useState(false)
   const [overviewError, setOverviewError] = useState<string | null>(null)
 
-  const [busy, setBusy] = useState<ActionKey | null>(null)
+  const [busy, setBusy] = useState<{ action: ActionKey; mode: 'preview' | 'confirm' } | null>(null)
   const [previewed, setPreviewed] = useState<Partial<Record<ActionKey, boolean>>>({})
   const [results, setResults] = useState<Partial<Record<ActionKey, MaintenanceResult>>>({})
   const [errors, setErrors] = useState<Partial<Record<ActionKey, string>>>({})
@@ -283,7 +283,7 @@ export default function DataMaintenancePanel() {
     successTitle: string,
   ) => {
     if (busy !== null) return
-    setBusy(action)
+    setBusy({ action, mode: preview ? 'preview' : 'confirm' })
     setErrors(prev => ({ ...prev, [action]: undefined }))
     try {
       const result = await runMaintenance(action, opts)
@@ -327,6 +327,7 @@ export default function DataMaintenancePanel() {
   }
 
   const disabled = busy !== null
+  const isBusy = (action: ActionKey, mode: 'preview' | 'confirm') => busy?.action === action && busy.mode === mode
   const keepNumber = (raw: string, fallback: number) => Math.max(1, Math.min(1000, Number.parseInt(raw, 10) || fallback))
 
   return (
@@ -336,9 +337,11 @@ export default function DataMaintenancePanel() {
           variant="outline"
           size="sm"
           onClick={() => void loadOverview()}
-          disabled={overviewLoading || disabled}
+          disabled={disabled}
+          loading={overviewLoading}
+          loadingText="Loading overview…"
         >
-          {overviewLoading ? 'Loading overview…' : overview ? 'Refresh' : 'Load storage overview'}
+          {overview ? 'Refresh' : 'Load storage overview'}
         </Button>
         <span className="text-[11px] text-muted-foreground">
           Read-only. Nothing is scanned or changed until you load the overview or preview an action.
@@ -359,7 +362,7 @@ export default function DataMaintenancePanel() {
           result={results.vacuum}
           error={errors.vacuum}
         >
-          <Button variant="outline" size="sm" disabled={disabled} aria-label="Reclaim database space"
+          <Button variant="outline" size="sm" disabled={disabled} loading={isBusy('vacuum', 'confirm')} loadingText="Working…" aria-label="Reclaim database space"
             onClick={() => void execute('vacuum', { confirm: true }, false, 'Database compacted')}>
             Reclaim database space
           </Button>
@@ -376,11 +379,12 @@ export default function DataMaintenancePanel() {
             <input id="keep-exports" type="number" min={1} max={1000} className={inputCls}
               value={keepExports} disabled={disabled}
               onChange={e => { setKeepExports(keepNumber(e.target.value, 50)); resetPreview('prune_exports') }} />
-            <Button variant="outline" size="sm" disabled={disabled} aria-label="Preview prune exports"
+            <Button variant="outline" size="sm" disabled={disabled} loading={isBusy('prune_exports', 'preview')} loadingText="Previewing…" aria-label="Preview prune exports"
               onClick={() => void execute('prune_exports', { keep: keepExports, confirm: false }, true, 'Export cleanup preview ready')}>
               Preview
             </Button>
             <Button variant="destructive" size="sm" aria-label="Confirm prune exports"
+              loading={isBusy('prune_exports', 'confirm')} loadingText="Removing…"
               disabled={disabled || !previewed.prune_exports}
               onClick={() => { if (confirmAllowed('prune_exports')) void execute('prune_exports', { keep: keepExports, confirm: true }, false, 'Old exports removed') }}>
               Confirm
@@ -400,11 +404,12 @@ export default function DataMaintenancePanel() {
             <input id="keep-backups" type="number" min={1} max={1000} className={inputCls}
               value={keepBackups} disabled={disabled}
               onChange={e => { setKeepBackups(keepNumber(e.target.value, 1)); resetPreview('prune_backups') }} />
-            <Button variant="outline" size="sm" disabled={disabled} aria-label="Preview prune backups"
+            <Button variant="outline" size="sm" disabled={disabled} loading={isBusy('prune_backups', 'preview')} loadingText="Previewing…" aria-label="Preview prune backups"
               onClick={() => void execute('prune_backups', { keep: keepBackups, confirm: false }, true, 'Backup cleanup preview ready')}>
               Preview
             </Button>
             <Button variant="destructive" size="sm" aria-label="Confirm prune backups"
+              loading={isBusy('prune_backups', 'confirm')} loadingText="Removing…"
               disabled={disabled || !previewed.prune_backups}
               onClick={() => { if (confirmAllowed('prune_backups')) void execute('prune_backups', { keep: keepBackups, confirm: true }, false, 'Old backups removed') }}>
               Confirm
@@ -419,11 +424,12 @@ export default function DataMaintenancePanel() {
           error={errors.hf_prune}
         >
           <div className="flex flex-wrap items-center gap-2">
-            <Button variant="outline" size="sm" disabled={disabled} aria-label="Preview HF cache prune"
+            <Button variant="outline" size="sm" disabled={disabled} loading={isBusy('hf_prune', 'preview')} loadingText="Previewing…" aria-label="Preview HF cache prune"
               onClick={() => void execute('hf_prune', { dry_run: true }, true, 'HuggingFace cache preview ready')}>
               Preview
             </Button>
             <Button variant="destructive" size="sm" aria-label="Confirm HF cache prune"
+              loading={isBusy('hf_prune', 'confirm')} loadingText="Pruning…"
               disabled={disabled || !previewed.hf_prune}
               onClick={() => { if (confirmAllowed('hf_prune')) void execute('hf_prune', { dry_run: false, confirm: true }, false, 'HuggingFace cache pruned') }}>
               Confirm

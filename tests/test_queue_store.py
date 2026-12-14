@@ -218,9 +218,10 @@ class TestLifecycleIntegration:
 
         run_id = _seed_run()
         with patch("backend.ops.webhooks.fire_run_progress",
-                   side_effect=RuntimeError("webhook down"), create=True):
+                   side_effect=RuntimeError("webhook down"), create=True) as fire:
             _fire_progress(run_id, "queued", detail={"position": 0})
-        # No exception means the run's control path stays intact.
+        # The webhook was attempted, and its failure did not escape.
+        assert fire.called
 
     def test_provider_key_is_never_persisted(self):
         """API keys stay in memory; only the durable copy is redacted."""

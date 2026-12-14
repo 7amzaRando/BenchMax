@@ -16,9 +16,13 @@ def _all_names():
 
 
 class TestRegistration:
-    def test_at_least_35_registered(self):
+    def test_registered_benchmark_count_is_exact(self):
         names = _all_names()
-        assert len(names) >= 35
+        # Exact count: a benchmark accidentally dropped from the registry
+        # fails here instead of passing a ">= 35" floor. Update this number
+        # when intentionally adding/removing one.
+        assert len(names) == 36
+        assert len(names) == len(set(names)), "duplicate benchmark names"
         assert "HumanEval+" in names
         assert "Tau2-Telecom" not in names  # removed: cannot be leaderboard-comparable locally
 
