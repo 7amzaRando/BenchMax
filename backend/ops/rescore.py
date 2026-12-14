@@ -71,7 +71,7 @@ from backend.config import AGGREGATE_TASK_IDS
 from backend.database import Run, Result, get_db
 from backend.ops.bench import BENCHMARK_CLASSES, _instantiate_benchmark, _run_async
 from backend.ops.errors import RunNotFoundError, RunStateError
-from backend.ops.observability import SCORER_REV
+from backend.observability import SCORER_REV
 
 logger = logging.getLogger(__name__)
 

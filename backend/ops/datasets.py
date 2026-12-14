@@ -1,8 +1,5 @@
 """Dataset scan/install, provider connect, secrets, Docker status."""
 
-import base64
-import ctypes
-import getpass
 import json
 import logging
 import os
@@ -21,6 +18,9 @@ import httpx
 
 from backend.config import ROOT, EXE_DIR, BENCH_NAMES, DATASETS
 from backend.ops.state import _docker_daemon_running
+from backend.ops.secrets import (
+    _protect_secret, _read_secret, _harden_secret_file, _migrate_legacy_secret,
+)
 
 
 logger = logging.getLogger(__name__)
@@ -42,113 +42,6 @@ _dataset_scan_cache_time: float = 0.0
 _DATASET_SCAN_CACHE_TTL = 30.0  # seconds
 
 HF_TOKEN_FILE = ROOT / "records" / ".hf_token"
-
-
-# ── Windows DPAPI at-rest protection (stdlib + ctypes only) ──────────────────
-# chmod(0o600) is largely ineffective on NTFS, so on Windows we wrap app-owned
-# secrets with DPAPI (CryptProtectData) — the ciphertext is tied to the current
-# user/machine. Where crypt32 is unavailable (or fails) we fall back to
-# plaintext and emit a clear WARNING; we never claim protection we don't have.
-# On-disk format is backward compatible: a wrapped value carries a magic
-# prefix, any other value is treated as legacy plaintext. Secret values are
-# never logged — only exception type names.
-_DPAPI_PREFIX = "BMDPAPI1:"
-_CRYPTPROTECT_UI_FORBIDDEN = 0x1
-
-
-class _DATA_BLOB(ctypes.Structure):
-    _fields_ = [("cbData", ctypes.c_ulong),
-                ("pbData", ctypes.POINTER(ctypes.c_char))]
-
-
-def _crypt32():
-    """Return crypt32 on Windows, else None. Guarded; stdlib only."""
-    if os.name != "nt":
-        return None
-    try:
-        return ctypes.WinDLL("crypt32", use_last_error=True)
-    except Exception:
-        return None
-
-
-def _local_free(ptr) -> None:
-    """Free a DPAPI output buffer (LocalFree lives in kernel32, not crypt32)."""
-    try:
-        ctypes.WinDLL("kernel32", use_last_error=True).LocalFree(ptr)
-    except Exception:
-        pass
-
-
-def _dpapi_protect(text: str) -> str | None:
-    """Return a DPAPI-wrapped base64 value, or None when unavailable/failed."""
-    dll = _crypt32()
-    if dll is None:
-        return None
-    try:
-        data = text.encode("utf-8")
-        buf = ctypes.create_string_buffer(data)
-        src = _DATA_BLOB(len(data), ctypes.cast(buf, ctypes.POINTER(ctypes.c_char)))
-        dst = _DATA_BLOB()
-        ok = dll.CryptProtectData(ctypes.byref(src), None, None, None, None,
-                                  _CRYPTPROTECT_UI_FORBIDDEN, ctypes.byref(dst))
-        if not ok:
-            raise ctypes.WinError(ctypes.get_last_error())
-        try:
-            raw = ctypes.string_at(dst.pbData, dst.cbData)
-        finally:
-            _local_free(dst.pbData)
-        return _DPAPI_PREFIX + base64.b64encode(raw).decode("ascii")
-    except Exception as e:
-        logger.warning("DPAPI protection unavailable (%s); falling back to plaintext at rest",
-                       type(e).__name__)
-        return None
-
-
-def _dpapi_unprotect(stored: str) -> str:
-    """Unwrap a DPAPI value; '' on failure. Only called for prefixed values."""
-    dll = _crypt32()
-    if dll is None:
-        return ""
-    try:
-        raw = base64.b64decode(stored[len(_DPAPI_PREFIX):])
-        buf = ctypes.create_string_buffer(raw)
-        src = _DATA_BLOB(len(raw), ctypes.cast(buf, ctypes.POINTER(ctypes.c_char)))
-        dst = _DATA_BLOB()
-        ok = dll.CryptUnprotectData(ctypes.byref(src), None, None, None, None,
-                                    _CRYPTPROTECT_UI_FORBIDDEN, ctypes.byref(dst))
-        if not ok:
-            raise ctypes.WinError(ctypes.get_last_error())
-        try:
-            return ctypes.string_at(dst.pbData, dst.cbData).decode("utf-8")
-        finally:
-            _local_free(dst.pbData)
-    except Exception as e:
-        logger.warning("Could not decrypt DPAPI-wrapped secret (%s); value unavailable",
-                       type(e).__name__)
-        return ""
-
-
-def _protect_secret(value: str) -> tuple[str, bool]:
-    """Return (stored_value, protected). Falls back to plaintext with a WARNING."""
-    if not value:
-        return value, False
-    wrapped = _dpapi_protect(value)
-    if wrapped is not None:
-        return wrapped, True
-    logger.warning(
-        "Secret cannot be DPAPI-protected on this platform — writing PLAINTEXT "
-        "to an app-owned records/ file; secure the directory manually"
-    )
-    return value, False
-
-
-def _read_secret(stored: str) -> str:
-    """Read a value written by _protect_secret; legacy plaintext stays readable."""
-    if not stored:
-        return ""
-    if not stored.startswith(_DPAPI_PREFIX):
-        return stored
-    return _dpapi_unprotect(stored)
 
 
 # ── DNS-rebinding-resistant transport ────────────────────────────────────────
@@ -966,71 +859,6 @@ def mask_secret(secret: str) -> dict:
     characters leak to callers.
     """
     return {"token": "****", "set": bool(secret)}
-
-
-def _harden_secret_file(path, *, protected: bool = True) -> None:
-    """Best-effort file-permission restriction on an app-owned secret file.
-
-    `chmod(0o600)` is largely ineffective on NTFS; on Windows also try an icacls
-    grant to the current user only (guarded subprocess, no shell, no secret
-    values in args/logs). `protected=True` means the value itself was wrapped
-    with DPAPI, so plaintext exposure is already mitigated and no WARNING is
-    needed. When DPAPI was unavailable the caller passes False and we emit a
-    clear WARNING — we never claim protection we don't have.
-    """
-    try:
-        os.chmod(path, 0o600)
-    except Exception:
-        pass
-    if os.name == "nt":
-        try:
-            user = os.environ.get("USERDOMAIN", "") + "\\" + os.environ.get("USERNAME", "")
-            if not user.strip("\\"):
-                user = getpass.getuser()
-            # One argv element, no embedded quotes: icacls parses
-            # `DOMAIN\user:(R,W)` itself; `"user":(R,W)` becomes a literal
-            # quoted principal that icacls rejects.
-            proc = subprocess.run(
-                ["icacls", str(path), "/inheritance:r", "/grant:r", f"{user}:(R,W)"],
-                capture_output=True, timeout=10, check=False,
-            )
-            if proc.returncode != 0:
-                logger.warning(
-                    "icacls could not restrict ACL on %s (exit %s); secure the "
-                    "records/ directory manually", path, proc.returncode,
-                )
-        except Exception:
-            logger.warning(
-                "Could not restrict Windows ACL on %s; secure the records/ "
-                "directory manually", path,
-            )
-    if not protected:
-        logger.warning(
-            "Secret file %s stores credentials in PLAINTEXT (DPAPI unavailable "
-            "and chmod is ineffective on NTFS — best-effort ACL only; do not "
-            "share this directory)", path,
-        )
-
-
-def _migrate_legacy_secret(path, stored: str) -> None:
-    """Re-protect a legacy plaintext secret in place on first read.
-
-    Older builds wrote these files unwrapped; wrapping only on the next save
-    leaves the plaintext on disk indefinitely. Best effort only: if DPAPI is
-    unavailable (or the rewrite fails) we keep the readable plaintext and
-    never raise into the caller.
-    """
-    if not stored or stored.startswith(_DPAPI_PREFIX):
-        return
-    try:
-        wrapped = _dpapi_protect(stored)
-        if wrapped is None:
-            return
-        path.write_text(wrapped, encoding="utf-8")
-        _harden_secret_file(path, protected=True)
-    except Exception:
-        logger.warning("Could not migrate legacy plaintext secret at %s", path,
-                       exc_info=True)
 
 
 def _save_hf_token(token: str) -> str:

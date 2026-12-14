@@ -253,6 +253,13 @@ def verify_token(token: str | None) -> bool:
     return exp is not None and exp >= now
 
 
+def revoke_token(token: str | None) -> bool:
+    """Drop one issued Bearer token (logout). True when it existed."""
+    if not token:
+        return False
+    return _active_tokens.pop(token, None) is not None
+
+
 def bearer_from_header(request) -> str | None:
     auth = request.headers.get("authorization", "")
     if auth.lower().startswith("bearer "):

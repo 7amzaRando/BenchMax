@@ -180,7 +180,7 @@ A deeper map â€” module boundaries, run lifecycle, invariants, and sharp edges â
 ## Development
 
 ```powershell
-# Backend (1,565 tests across 90 files)
+# Backend (1,568 tests across 90 files)
 .venv\Scripts\python -m pytest -q
 .venv\Scripts\python -m pytest -q -m docker      # Docker-graded tests skip without benchmax-sandbox
 .venv\Scripts\ruff check .

@@ -269,22 +269,20 @@ class TestXlsxSanitize:
 
 # ---------------------------------------------------------------- (f) startup PENDING -> PAUSED sweep
 #
-# The sweep lives inline in backend/main.py's module scope (there is no
-# helper to call, and importing backend.main builds the whole FastAPI app —
-# middleware, MCP mount, frontend registration — which is too heavy and too
-# side-effectful for a unit-test harness). Pin the sweep at the source
-# level instead: the RUNNING -> FAILED flip and the PENDING -> PAUSED flip
-# must both exist in backend/main.py's startup block.
+# The sweep lives in backend/ops/recovery.py (called from the app lifespan).
+# Importing backend.main builds the whole FastAPI app, so pin the sweep at the
+# source level instead: the RUNNING -> FAILED flip and the PENDING -> PAUSED
+# flip must both exist in the recovery module's startup sweep.
 
 class TestStartupPendingFlip:
     def test_main_startup_flips_pending_to_paused(self):
         root = Path(__file__).resolve().parents[1]
-        src = (root / "backend" / "main.py").read_text(encoding="utf-8")
+        src = (root / "backend" / "ops" / "recovery.py").read_text(encoding="utf-8")
         assert 'Run.status == "PENDING"' in src, (
             "startup sweep no longer queries for stale PENDING runs — "
             "queued-at-restart runs would be invisible zombies again")
         pending_block = re.search(
             r'Run\.status == "PENDING"(?P<body>.{0,600})', src, re.DOTALL)
-        assert pending_block, "PENDING sweep missing from backend/main.py"
+        assert pending_block, "PENDING sweep missing from backend/ops/recovery.py"
         assert 'status = "PAUSED"' in pending_block.group("body"), (
             "PENDING runs must be flipped to PAUSED on server restart")

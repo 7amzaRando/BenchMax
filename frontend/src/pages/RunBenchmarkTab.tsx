@@ -8,7 +8,7 @@ import { Progress } from '@/components/ui/progress'
 import { ConfirmDialog } from '@/components/ui/confirm-dialog'
 import { AlertDialog, type DialogAction } from '@/components/ui/alert-dialog'
 import * as api from '@/lib/api'
-import { useApp } from '@/lib/context'
+import { useAppDispatch, useAppSelector } from '@/lib/context'
 import { Hint } from '@/components/ui/hint'
 import ScheduleDialog from '@/components/ScheduleDialog'
 
@@ -52,8 +52,15 @@ function formatDurationHuman(totalSeconds: number): string {
 }
 
 export default function RunBenchmarkTab() {
-  const { state, dispatch } = useApp()
-  const { connection, activeRunId, activeBatchId, runStatus, pendingRerun, activeTab, settings, historyRefreshKey } = state
+  const dispatch = useAppDispatch()
+  const connection = useAppSelector(s => s.connection)
+  const activeRunId = useAppSelector(s => s.activeRunId)
+  const activeBatchId = useAppSelector(s => s.activeBatchId)
+  const runStatus = useAppSelector(s => s.runStatus)
+  const pendingRerun = useAppSelector(s => s.pendingRerun)
+  const activeTab = useAppSelector(s => s.activeTab)
+  const runDefaults = useAppSelector(s => s.settings.runDefaults)
+  const historyRefreshKey = useAppSelector(s => s.historyRefreshKey)
   const { toast } = useToast()
   const queueNotifiedRef = useRef(false)
   // Which queue id produced the completion toast. A brand-new (non-terminal)
@@ -63,19 +70,19 @@ export default function RunBenchmarkTab() {
   const [benchmarks, setBenchmarks] = useState<BenchMeta[]>([])
   const [selectedBenchmarks, setSelectedBenchmarks] = useState<string[]>([])
   // Run defaults come from Settings (initial values only — per-run edits stay local).
-  const [quickTest, setQuickTest] = useState(() => settings.runDefaults.quickTest)
-  const [temperature, setTemperature] = useState(() => settings.runDefaults.temperature)
-  const [useCustomTemp, setUseCustomTemp] = useState(() => settings.runDefaults.useCustomTemp)
-  const [maxTokens, setMaxTokens] = useState(() => settings.runDefaults.maxTokens)
-  const [systemPrompt, setSystemPrompt] = useState(() => settings.runDefaults.systemPrompt)
+  const [quickTest, setQuickTest] = useState(() => runDefaults.quickTest)
+  const [temperature, setTemperature] = useState(() => runDefaults.temperature)
+  const [useCustomTemp, setUseCustomTemp] = useState(() => runDefaults.useCustomTemp)
+  const [maxTokens, setMaxTokens] = useState(() => runDefaults.maxTokens)
+  const [systemPrompt, setSystemPrompt] = useState(() => runDefaults.systemPrompt)
   const [runMsg, setRunMsg] = useState('')
   const [contextWindow, setContextWindow] = useState('N/A')
   const [modelQuant, setModelQuant] = useState('')
   const [showAdvanced, setShowAdvanced] = useState(false)
-  const [disableRepDetection, setDisableRepDetection] = useState(() => settings.runDefaults.disableRepDetection)
-  const [contextLength, setContextLength] = useState(() => settings.runDefaults.contextLength)
-  const [streamTimeout, setStreamTimeout] = useState(() => settings.runDefaults.streamTimeout ?? 300)
-  const [streamRetries, setStreamRetries] = useState(() => settings.runDefaults.streamRetries ?? 1)
+  const [disableRepDetection, setDisableRepDetection] = useState(() => runDefaults.disableRepDetection)
+  const [contextLength, setContextLength] = useState(() => runDefaults.contextLength)
+  const [streamTimeout, setStreamTimeout] = useState(() => runDefaults.streamTimeout ?? 300)
+  const [streamRetries, setStreamRetries] = useState(() => runDefaults.streamRetries ?? 1)
   const [benchSearch, setBenchSearch] = useState('')
   const [categoryFilter, setCategoryFilter] = useState('All')
   const [modelSearch, setModelSearch] = useState('')

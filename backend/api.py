@@ -1468,3 +1468,21 @@ async def api_auth_login(request: Request, body: LanPasswordBody):
     lan_auth.record_login_success(ip)
     token, _ = lan_auth.issue_token()
     return {"token": token}
+
+
+@router.post("/auth/logout")
+def api_auth_logout(request: Request):
+    """Revoke the Bearer token used for this request (LAN logout)."""
+    from backend import auth as lan_auth
+    revoked = lan_auth.revoke_token(lan_auth.bearer_from_header(request))
+    return {"status": "logged_out", "revoked": revoked}
+
+
+# ── /api/v1 compatibility snapshot ───────────────────────────────────────────
+# v1 gets its own copy of the route list at import time, so endpoints added to
+# the live router later do not silently appear under /api/v1. The route objects
+# are shared, so a fix to an existing handler still applies to both prefixes.
+api_v1_router = APIRouter(
+    routes=list(router.routes),
+    default_response_class=SafeJSONResponse,
+)

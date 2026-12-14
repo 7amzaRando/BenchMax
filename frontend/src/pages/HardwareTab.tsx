@@ -3,7 +3,7 @@ import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { getTelemetry, type TelemetryData } from '@/lib/api'
-import { useApp } from '@/lib/context'
+import { useAppDispatch, useAppSelector } from '@/lib/context'
 import { AreaChart, Area, XAxis, YAxis, Tooltip, ResponsiveContainer } from 'recharts'
 import ChartEmpty from '@/components/ui/chart-empty'
 
@@ -74,9 +74,11 @@ function MetricChart({ title, data, dataKey, color, unit, desc }: { title: strin
 }
 
 export default function HardwareTab() {
-  const { state, dispatch } = useApp()
-  const history = state.hardwareHistory
-  const tick = state.hardwareTick
+  const dispatch = useAppDispatch()
+  const history = useAppSelector(s => s.hardwareHistory)
+  const tick = useAppSelector(s => s.hardwareTick)
+  const sseActive = useAppSelector(s => s.sseActive)
+  const telemetryPaused = useAppSelector(s => s.telemetryPaused)
   const [restCurrent, setRestCurrent] = useState<TelemetryData | null>(null)
 
   // REST-only mode: `useHardwarePolling` feeds history, but this fetch keeps the
@@ -84,7 +86,7 @@ export default function HardwareTab() {
   // stream tick already feeds hardwareHistory — a second HTTP poller here would
   // double every chart point and race the authoritative stream data.
   useEffect(() => {
-    if (state.sseActive || state.telemetryPaused) return
+    if (sseActive || telemetryPaused) return
     let cancelled = false
     async function fetchCurrent() {
       try {
@@ -96,7 +98,7 @@ export default function HardwareTab() {
     }
     fetchCurrent(); const id = setInterval(fetchCurrent, 3000)
     return () => { cancelled = true; clearInterval(id) }
-  }, [state.sseActive, state.telemetryPaused])
+  }, [sseActive, telemetryPaused])
 
   // Current cards follow the last history tick on every render — never frozen
   // into state on the first tick (SSE ticks would otherwise stop updating them).
@@ -106,7 +108,7 @@ export default function HardwareTab() {
     gpu_available: lastTick.gpu > 0 || lastTick.vram > 0,
     gpu_load: lastTick.gpu, vram_percent: lastTick.vram,
   } : null, [lastTick])
-  const current: CurrentMetrics | null = state.sseActive ? historyCurrent : (restCurrent ?? historyCurrent)
+  const current: CurrentMetrics | null = sseActive ? historyCurrent : (restCurrent ?? historyCurrent)
 
   // Chart series are derived once per history change, not on every tick render.
   const series = useMemo(() => {
@@ -120,7 +122,7 @@ export default function HardwareTab() {
   }, [history])
 
   const gpuAvail = current?.gpu_available
-  const paused = state.telemetryPaused
+  const paused = telemetryPaused
 
   return (
     <div className="space-y-5 max-w-[1680px] w-full">

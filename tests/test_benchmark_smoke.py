@@ -26,6 +26,17 @@ class TestRegistration:
         assert "HumanEval+" in names
         assert "Tau2-Telecom" not in names  # removed: cannot be leaderboard-comparable locally
 
+    def test_registry_sources_agree(self):
+        """The benchmark registry is duplicated across four sources; drift is
+        otherwise silent until a run starts."""
+        from backend.config import BENCHMARKS, BENCHMARK_META, DATASETS
+        from backend.ops.bench import BENCHMARK_CLASSES
+
+        names = {name for _, name in BENCHMARKS}
+        assert names == set(BENCHMARK_META), names ^ set(BENCHMARK_META)
+        assert names == set(BENCHMARK_CLASSES), names ^ set(BENCHMARK_CLASSES)
+        assert names == set(DATASETS), names ^ set(DATASETS)
+
     def test_unknown_raises(self):
         from backend.operations import _instantiate_benchmark
         with pytest.raises(ValueError, match="Unknown benchmark"):

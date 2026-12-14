@@ -12,7 +12,7 @@ from backend.config import AGGREGATE_TASK_IDS
 from backend.database import Run, Result
 from backend.paths import dataset_load_dirs
 from backend.lm_studio.client import LMStudioClient
-from backend.ops.observability import (SCORER_REV, classify_error,
+from backend.observability import (SCORER_REV, classify_error,
                                        answer_shape, itl_stats,
                                        sanitize_messages)
 
@@ -532,7 +532,7 @@ class BaseBenchmark(ABC):
         run.total_samples = len(dataset)
         try:
             from backend.config import DATASETS, is_runtime_generated
-            from backend.ops.observability import dataset_meta
+            from backend.observability import dataset_meta
             if is_runtime_generated(run.benchmark_name):
                 run.set_meta({"dataset_file": "<runtime-generated>",
                               "dataset_sha256": None,

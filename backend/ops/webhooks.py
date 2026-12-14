@@ -12,13 +12,11 @@ Delivery is a daemon thread with a 10s timeout; all errors are logged,
 never raised. A hook with no ``events`` key keeps the legacy completion-only
 behavior.
 """
-import getpass
 import ipaddress
 import json
 import logging
 import os
 import socket
-import subprocess
 import threading
 import time
 import uuid
@@ -29,6 +27,7 @@ from urllib.parse import parse_qsl, urlencode, urlparse, urlsplit, urlunsplit
 import httpx
 
 from backend.config import ROOT
+from backend.ops.secrets import _harden_secret_file
 
 logger = logging.getLogger(__name__)
 
@@ -155,7 +154,7 @@ def _migrate_legacy_urls(hooks: list) -> None:
     than a warning on every read.
     """
     try:
-        from backend.ops.datasets import _DPAPI_PREFIX, _dpapi_protect
+        from backend.ops.secrets import _DPAPI_PREFIX, _dpapi_protect, _harden_secret_file
         out, changed = [], False
         for h in hooks:
             item = dict(h)
@@ -200,50 +199,9 @@ def mask_webhook_url(url: str) -> str:
         return "****"
 
 
-def _harden_secret_file(path, *, protected: bool = True) -> None:
-    """Best-effort file-permission restriction for the webhook store.
-
-    chmod(0600) is ineffective on NTFS; also try an icacls grant to the current
-    user only (guarded subprocess, no shell, no secret values in args/logs).
-    With `protected=False` (DPAPI unavailable) emit a clear WARNING rather than
-    claiming the plaintext URLs are protected.
-    """
-    try:
-        os.chmod(path, 0o600)
-    except Exception:
-        pass
-    if os.name == "nt":
-        try:
-            user = os.environ.get("USERDOMAIN", "") + "\\" + os.environ.get("USERNAME", "")
-            if not user.strip("\\"):
-                user = getpass.getuser()
-            proc = subprocess.run(
-                # No embedded quotes: icacls wants `DOMAIN\user:(R,W)` as one
-                # argument; a quoted principal is rejected.
-                ["icacls", str(path), "/inheritance:r", "/grant:r", f"{user}:(R,W)"],
-                capture_output=True, timeout=10, check=False,
-            )
-            if proc.returncode != 0:
-                logger.warning(
-                    "icacls could not restrict ACL on %s (exit %s); secure the "
-                    "records/ directory manually", path, proc.returncode,
-                )
-        except Exception:
-            logger.warning(
-                "Could not restrict Windows ACL on %s; secure the records/ "
-                "directory manually", path,
-            )
-    if not protected:
-        logger.warning(
-            "Webhook store %s contains PLAINTEXT URLs (possibly with embedded "
-            "secrets) — DPAPI unavailable and chmod is ineffective on NTFS; "
-            "best-effort ACL only", path,
-        )
-
-
 def _protect_urls(hooks: list) -> tuple[list, bool]:
     """Return a copy with each url DPAPI-wrapped where possible."""
-    from backend.ops.datasets import _protect_secret
+    from backend.ops.secrets import _protect_secret
     out, protected_all = [], True
     for h in hooks:
         item = dict(h)
@@ -256,7 +214,7 @@ def _protect_urls(hooks: list) -> tuple[list, bool]:
 
 def _unprotect_urls(hooks: list) -> list:
     """Return a copy with each url unwrapped (legacy plaintext stays readable)."""
-    from backend.ops.datasets import _read_secret
+    from backend.ops.secrets import _read_secret
     return [{**h, "url": _read_secret(h.get("url", ""))} for h in hooks]
 
 

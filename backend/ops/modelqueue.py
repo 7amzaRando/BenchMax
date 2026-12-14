@@ -404,7 +404,7 @@ def _execute_queued_benchmark(
                 logger.error(f"Run {run_id} not found")
                 return
             params = run_rec.get_parameters()
-            from backend.ops.observability import net_snapshot, utcnow
+            from backend.observability import net_snapshot, utcnow
             staged_meta = params.pop("_run_meta", None) or {}
             if staged_meta:
                 run_rec.set_meta(staged_meta)
@@ -443,7 +443,7 @@ def _execute_queued_benchmark(
 
             client._rep_disabled = params.get("disable_repetition_detection", False)
             try:
-                from backend.ops.observability import model_meta
+                from backend.observability import model_meta
                 run_rec.set_meta(model_meta(
                     client, run_rec.model_name,
                     metadata=_run_async(client.get_models_metadata())))

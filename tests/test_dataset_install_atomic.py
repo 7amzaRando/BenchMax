@@ -19,6 +19,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 
 import _atomic_io  # noqa: E402
 from backend.ops import datasets as ds  # noqa: E402
+from backend.ops import secrets as secret_store  # noqa: E402
 from backend.ops import webhooks as wh  # noqa: E402
 
 
@@ -125,7 +126,8 @@ def test_install_reports_missing_expected_file(install_env, monkeypatch):
 # ── legacy plaintext secrets migrate on read ────────────────────────────────
 
 def _dpapi_available() -> bool:
-    return ds._dpapi_protect("probe") is not None
+    from backend.ops.secrets import _dpapi_protect
+    return _dpapi_protect("probe") is not None
 
 
 def test_legacy_hf_token_migrated_on_read(tmp_path, monkeypatch):
@@ -137,8 +139,9 @@ def test_legacy_hf_token_migrated_on_read(tmp_path, monkeypatch):
     assert ds._load_hf_token() == "legacy_token_abc"
 
     if _dpapi_available():
+        from backend.ops.secrets import _DPAPI_PREFIX
         stored = f.read_text(encoding="utf-8")
-        assert stored.startswith(ds._DPAPI_PREFIX)
+        assert stored.startswith(_DPAPI_PREFIX)
         assert "legacy_token_abc" not in stored
 
 
@@ -154,8 +157,9 @@ def test_legacy_webhook_urls_migrated_on_read(tmp_path, monkeypatch):
         assert wh._load()[0]["url"] == url
 
         if _dpapi_available():
+            from backend.ops.secrets import _DPAPI_PREFIX
             stored = json.loads(f.read_text(encoding="utf-8"))
-            assert stored[0]["url"].startswith(ds._DPAPI_PREFIX)
+            assert stored[0]["url"].startswith(_DPAPI_PREFIX)
             assert url not in f.read_text(encoding="utf-8")
     finally:
         wh._reset_for_tests(None)
@@ -167,7 +171,7 @@ class _Proc:
     returncode = 0
 
 
-@pytest.mark.parametrize("module", [ds, wh])
+@pytest.mark.parametrize("module", [ds, secret_store])
 def test_icacls_grant_is_unquoted(module, tmp_path, monkeypatch):
     if module.os.name != "nt":
         pytest.skip("icacls is Windows-only")

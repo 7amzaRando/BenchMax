@@ -1,5 +1,5 @@
 import { useEffect, useState, useRef } from 'react'
-import { useApp, sanitizeSettingsPatch, type Action } from '@/lib/context'
+import { useAppDispatch, useAppSelector, sanitizeSettingsPatch, type Action } from '@/lib/context'
 import { THEMES } from '@/lib/themes'
 import { APP_VERSION, BENCHMARK_COUNT } from '@/lib/version'
 import * as api from '@/lib/api'
@@ -133,9 +133,10 @@ const SECTIONS: { id: string; label: string }[] = [
 ]
 
 export default function SettingsTab() {
-  const { state, dispatch } = useApp()
+  const dispatch = useAppDispatch()
   const { toast } = useToast()
-  const s = state.settings
+  const s = useAppSelector(state => state.settings)
+  const theme = useAppSelector(state => state.theme)
   const rd = s.runDefaults
   const set = (p: SettingsPatch) => dispatch({ type: 'SET_SETTINGS', payload: p })
 
@@ -347,7 +348,10 @@ export default function SettingsTab() {
     }
   }
 
-  const forgetToken = () => {
+  const forgetToken = async () => {
+    // Revoke server-side first so a copied token cannot outlive this click;
+    // the local copy is removed even when the server is unreachable.
+    try { await api.logout() } catch { /* offline: still log out locally */ }
     try { localStorage.removeItem('bm_lan_token') } catch { /* ignore */ }
     toast({ title: 'Logged out of this browser', description: 'This browser will ask for the LAN password again next visit. Other devices keep their pass.', variant: 'success' })
   }
@@ -590,7 +594,7 @@ export default function SettingsTab() {
               <h3 className="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground mb-2">{family === 'light' ? 'Light family' : 'Dark family'}</h3>
               <div className="flex flex-col gap-2">
                 {THEMES.filter(t => t.family === family).map(t => {
-                  const active = state.theme === t.id
+                  const active = theme === t.id
                   return (
                     <button
                       key={t.id}
@@ -933,7 +937,7 @@ export default function SettingsTab() {
           <button
             onClick={() => {
               try {
-                const blob = new Blob([JSON.stringify(state.settings, null, 2)], { type: 'application/json' })
+                const blob = new Blob([JSON.stringify(s, null, 2)], { type: 'application/json' })
                 const url = URL.createObjectURL(blob)
                 const a = document.createElement('a')
                 a.href = url

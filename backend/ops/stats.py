@@ -222,8 +222,9 @@ def _sample_category_for_benchmark(sample: dict, benchmark_name: str) -> str | N
 # Compact task_id -> category index, built once per benchmark. The old path
 # re-instantiated the benchmark and loaded the whole dataset (LiveCodeBench is
 # ~587 MB on disk) on every History click. Only these small string maps are
-# cached, never the dataset itself; bounded to keep memory flat.
-_CATEGORY_INDEX_CACHE_MAX = 8
+# cached, never the dataset itself; the cap covers every registered benchmark
+# so an eviction never forces a re-parse in one session.
+_CATEGORY_INDEX_CACHE_MAX = 64
 _category_index_cache: dict[str, dict[str, str]] = {}
 _category_index_lock = threading.Lock()
 

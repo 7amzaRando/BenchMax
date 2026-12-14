@@ -20,7 +20,7 @@ from backend.benchmarks.base import BaseBenchmark
 from backend.benchmarks.scoring import NO_ANSWER_ERROR, answer_text, score_mcq
 from backend.database import Run, Result, get_db
 from backend.ops.errors import RunNotFoundError, RunStateError
-from backend.ops.observability import SCORER_REV
+from backend.observability import SCORER_REV
 
 import backend.ops.rescore as rescore
 

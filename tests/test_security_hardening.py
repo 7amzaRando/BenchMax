@@ -95,13 +95,13 @@ def test_gaia_ssrf_check_rejects_any_private_hop(monkeypatch):
 # ── Secrets at rest ──────────────────────────────────────────────────────────
 
 def test_dpapi_roundtrip_or_graceful_fallback():
-    from backend.ops import datasets as ds
+    from backend.ops import secrets as secret_store
 
-    stored, protected = ds._protect_secret("unit-secret-value")
+    stored, protected = secret_store._protect_secret("unit-secret-value")
     assert isinstance(stored, str) and isinstance(protected, bool)
-    assert ds._read_secret(stored) == "unit-secret-value"
+    assert secret_store._read_secret(stored) == "unit-secret-value"
     if protected:
-        assert stored.startswith(ds._DPAPI_PREFIX)
+        assert stored.startswith(secret_store._DPAPI_PREFIX)
         assert "unit-secret-value" not in stored  # never stored in the clear
 
 
@@ -130,7 +130,8 @@ def test_webhook_store_wrap_and_legacy_read(tmp_path, monkeypatch):
     # New writes are DPAPI-wrapped when available and round-trip transparently.
     wh._save([{"id": "x", "url": url, "created_at": 1}])
     assert wh._load()[0]["url"] == url
-    if ds._protect_secret(url)[1]:
+    from backend.ops.secrets import _protect_secret
+    if _protect_secret(url)[1]:
         assert url not in f.read_text(encoding="utf-8")
 
 
