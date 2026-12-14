@@ -6,6 +6,7 @@ filterwarnings = ["error"]
 markers = [
     "docker: tests requiring the benchmax-sandbox Docker image (skipped when not built)",
     "smoke: fast registration/shape checks",
+    "slow: minutes-long tests; run with `pytest -m \"not slow\"` for a fast loop",
 ]
 
 [tool.coverage.run]

@@ -49,8 +49,19 @@ def test_normalize_rejects_garbage():
         normalize_provider_url("")
 
 
-def test_resolve_prefers_explicit_then_default(provider_file):
+def test_resolve_prefers_explicit_then_default(provider_file, monkeypatch):
+    import socket
     from backend.ops import datasets as ds
+
+    # No real DNS in this test: loopback hosts stay loopback, everything else
+    # resolves to one public address (the SSRF guard is not under test here).
+    def fake_getaddrinfo(host, port, *a, **k):
+        ip = "127.0.0.1" if host in ("127.0.0.1", "localhost", "::1") else "93.184.216.34"
+        if ":" in ip:
+            return [(socket.AF_INET6, socket.SOCK_STREAM, 6, "", (ip, 0, 0, 0))]
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, 0))]
+
+    monkeypatch.setattr(socket, "getaddrinfo", fake_getaddrinfo)
     assert ds.resolve_api_url("http://explicit:1/v1") == "http://explicit:1/v1"
     assert ds.resolve_api_url("") == "http://127.0.0.1:1234/v1"  # hardcoded fallback
     provider_file.write_text(json.dumps({"url": "http://saved:2/v1"}))

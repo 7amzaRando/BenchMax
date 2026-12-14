@@ -43,7 +43,6 @@ from backend.ops.bench import (  # noqa: E402,F401
     _instantiate_benchmark,
 )
 from backend.ops.stats import (  # noqa: E402,F401
-    _update_telemetry_history,
     _add_scoring_columns,
     _stored_result_category,
     _sample_category_for_benchmark,
@@ -63,8 +62,6 @@ from backend.ops.stats import (  # noqa: E402,F401
     get_run_status,
     get_run_meta,
     get_depth_results,
-    build_poll_payload,
-    poll,
     load_retry_chain,
     resolve_retry_root,
     compute_effective_stats,
@@ -72,6 +69,11 @@ from backend.ops.stats import (  # noqa: E402,F401
     get_run_telemetry,
     compute_anti_loop_aggregate,
     get_anti_loop,
+)
+from backend.ops.poll import (  # noqa: E402,F401
+    _update_telemetry_history,
+    build_poll_payload,
+    poll,
 )
 from backend.ops.lifecycle import (  # noqa: E402,F401
     _start_benchmark_thread,

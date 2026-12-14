@@ -1,78 +1,36 @@
-import { useState, useEffect, useMemo, useRef, Fragment, useCallback } from 'react'
-import * as DialogPrimitive from '@radix-ui/react-dialog'
+import { useState, useEffect, useMemo, useRef, useCallback } from 'react'
 import { useToast } from '@/components/ui/toast-provider'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Badge } from '@/components/ui/badge'
-import { CopyButton } from '@/components/ui/copy-button'
 import { Hint } from '@/components/ui/hint'
 import { ConfirmDialog } from '@/components/ui/confirm-dialog'
 import { SampleInspectorDrawer } from '@/components/SampleInspectorDrawer'
 import { SkeletonCard } from '@/components/Skeleton'
-import { TurnCharts, ConversationViewer } from '@/components/TurnCharts'
 import { RunTelemetryCharts } from '@/components/RunTelemetryCharts'
 import * as api from '@/lib/api'
-import DOMPurify from 'dompurify'
 import { useAppDispatch, useAppSelector } from '@/lib/context'
-import { BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer, Cell, ReferenceLine, Legend } from 'recharts'
-import ChartEmpty from '@/components/ui/chart-empty'
 import ExportFormatSelect from '@/components/ui/export-format-select'
-import { REDUCED_MOTION } from '@/lib/motion'
+import ChartEmpty from '@/components/ui/chart-empty'
 import type { TurnMessage } from '@/lib/api'
+import { parseSummary, errMsg, sampleTokens } from '@/components/history/format'
+import { HistoryStatsStrip } from '@/components/history/HistoryStatsStrip'
+import { ResumeQueueBanner } from '@/components/history/ResumeQueueBanner'
+import { PAGE_SIZE, RunsList } from '@/components/history/RunsList'
+import { RunDetailsHeader } from '@/components/history/RunDetailsHeader'
+import { RunSummaryCard } from '@/components/history/RunSummaryCard'
+import { QuestionsTable } from '@/components/history/QuestionsTable'
+import { DiffPanel } from '@/components/history/DiffPanel'
+import { ConversationPanel } from '@/components/history/ConversationPanel'
+import { RunChartsGrid } from '@/components/history/RunChartsGrid'
+import { BatchSummaryPanel } from '@/components/history/BatchSummaryPanel'
+import { ComparisonPanel } from '@/components/history/ComparisonPanel'
+import { DangerZone } from '@/components/history/DangerZone'
+import { PendingDeleteBar } from '@/components/history/PendingDeleteBar'
+import { RescoreDialog } from '@/components/history/RescoreDialog'
 
-const PAGE_SIZE = 25
 const DELETE_GRACE_MS = 8000
-
-const fmtMetric = (v: unknown, digits = 1) =>
-  v === undefined || v === null || Number.isNaN(Number(v)) ? '—' : Number(v).toFixed(digits)
-const intMetric = (v: unknown) =>
-  v === undefined || v === null ? '—' : Number(v).toLocaleString()
-// Accuracy is the one number people scan the run list for — color it by band so
-// a 91% run and a 4% run never look the same at a glance.
-const accuracyTone = (acc?: string | null): string => {
-  const n = parseFloat(String(acc ?? '').replace(/[^0-9.-]/g, ''))
-  if (Number.isNaN(n)) return 'text-muted-foreground'
-  return n >= 80 ? 'text-emerald-600 dark:text-emerald-400'
-    : n >= 50 ? 'text-amber-600 dark:text-amber-400'
-    : 'text-red-600 dark:text-red-400'
-}
-const pctTone = (pct: number): string => pct >= 80 ? 'bg-emerald-500' : pct >= 50 ? 'bg-amber-500' : 'bg-red-500'
-// Tokens for one sample: the stored API count when present, else the phase split.
-const sampleTokens = (s: { Tokens?: number; Thinking?: number; Response?: number }): number =>
-  s.Tokens ?? ((s.Thinking || 0) + (s.Response || 0))
-
-// Run summaries arrive as "Title\nKey: value | Key: value\n..." text. Split
-// them into a title + key/value pairs so the pane can render a scannable grid
-// instead of one wall of pre-wrapped text.
-function parseSummary(summary: string): { title?: string; pairs: [string, string][] } {
-  const pairs: [string, string][] = []
-  let title: string | undefined
-  for (const line of summary.trim().split('\n').filter(Boolean)) {
-    for (const chunk of line.split(' | ')) {
-      const idx = chunk.indexOf(': ')
-      if (idx > 0) pairs.push([chunk.slice(0, idx), chunk.slice(idx + 2)])
-      else if (!title) title = chunk
-      else pairs.push(['', chunk])
-    }
-  }
-  return { title, pairs }
-}
-// fetchJson throws Error("HTTP <status>: <detail>"); keep that text in toasts.
-const errMsg = (e: unknown, fallback = 'Unexpected error') =>
-  e instanceof Error ? (e.message || fallback) : (typeof e === 'string' && e ? e : fallback)
-
-// Order/labels for the retry-by-failure-type menu. Keys must match
-// backend.ops.failures.FAILURE_TYPES; zero-count buckets render disabled.
-const RETRY_FAILURE_LABELS: { key: api.FailureType; label: string }[] = [
-  { key: 'repetition', label: 'Repetition detected' },
-  { key: 'skipped', label: 'Docker skipped' },
-  { key: 'wrong_answer', label: 'Wrong answer' },
-  { key: 'no_answer', label: 'No answer' },
-  { key: 'extraction', label: 'Extraction failed' },
-  { key: 'execution', label: 'Execution failed' },
-  { key: 'other', label: 'Other' },
-]
 
 interface PendingDelete {
   runs: api.HistoryEntry[] | null
@@ -138,8 +96,6 @@ export default function HistoryResultsTab({ onRerun }: { onRerun?: (model: strin
   const [resumeQueue, setResumeQueue] = useState<api.ResumeQueueEntry[]>([])
   const [retryMenuOpen, setRetryMenuOpen] = useState(false)
   const [retryMaxTokens, setRetryMaxTokens] = useState('')
-  const retryMenuRef = useRef<HTMLDivElement>(null)
-  const retryTriggerRef = useRef<HTMLButtonElement>(null)
   const [hiddenIds, setHiddenIds] = useState<Set<number>>(new Set())
   const [pendingDelete, setPendingDelete] = useState<PendingDelete | null>(null)
   const [pendingSeconds, setPendingSeconds] = useState(0)
@@ -344,7 +300,6 @@ export default function HistoryResultsTab({ onRerun }: { onRerun?: (model: strin
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
-  const RESUMMABLE = ['PAUSED', 'HALTED', 'ERROR']
   async function handleResume(runId: number) {
     setLoadError(null)
     try {
@@ -393,51 +348,6 @@ export default function HistoryResultsTab({ onRerun }: { onRerun?: (model: strin
       toast({ title: 'Cannot move', description: errMsg(e, 'Unknown error.'), variant: 'error' })
       loadResumeQueue()
     }
-  }
-  // The failure-type picker is a hand-built menu (no radix dropdown dependency).
-  // Give it the keyboard/outside-click behaviour a role="menu" promises.
-  useEffect(() => {
-    if (!retryMenuOpen) return
-    const menu = retryMenuRef.current
-    if (!menu) return
-    const items = () => Array.from(menu.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')).filter(el => !el.disabled)
-    ;(items()[0] ?? menu).focus()
-    const onPointerDown = (e: Event) => {
-      const target = e.target as Node
-      if (menu.contains(target) || retryTriggerRef.current?.contains(target)) return
-      setRetryMenuOpen(false)
-    }
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key !== 'Escape') return
-      e.preventDefault()
-      setRetryMenuOpen(false)
-      retryTriggerRef.current?.focus()
-    }
-    document.addEventListener('pointerdown', onPointerDown)
-    document.addEventListener('mousedown', onPointerDown)
-    document.addEventListener('keydown', onKeyDown)
-    return () => {
-      document.removeEventListener('pointerdown', onPointerDown)
-      document.removeEventListener('mousedown', onPointerDown)
-      document.removeEventListener('keydown', onKeyDown)
-    }
-  }, [retryMenuOpen])
-
-  // Roving focus: arrows/Home/End move between enabled items of the open menu.
-  function handleRetryMenuKeys(e: React.KeyboardEvent<HTMLDivElement>) {
-    if ((e.target as HTMLElement).tagName === 'INPUT') return
-    if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(e.key)) return
-    const menu = retryMenuRef.current
-    if (!menu) return
-    const items = Array.from(menu.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')).filter(el => !el.disabled)
-    if (!items.length) return
-    e.preventDefault()
-    const current = items.indexOf(document.activeElement as HTMLButtonElement)
-    const next = e.key === 'Home' ? 0
-      : e.key === 'End' ? items.length - 1
-      : e.key === 'ArrowDown' ? (current < 0 ? 0 : (current + 1) % items.length)
-      : (current < 0 ? items.length - 1 : (current - 1 + items.length) % items.length)
-    items[next].focus()
   }
 
   async function handleRetryFailed(runId: number, failedCount: number, failureType?: api.FailureType) {
@@ -512,6 +422,15 @@ export default function HistoryResultsTab({ onRerun }: { onRerun?: (model: strin
     anchorRef.current = runId
   }
 
+  function toggleAllOnPage() {
+    setSelectedIds(prev => {
+      const next = new Set(prev)
+      if (paginatedRuns.every(r => next.has(r['Run ID']))) paginatedRuns.forEach(r => next.delete(r['Run ID']))
+      else paginatedRuns.forEach(r => next.add(r['Run ID']))
+      return next
+    })
+  }
+
   async function copyText(t: string) {
     try { await navigator.clipboard.writeText(t); toast({ title: 'Copied', variant: 'default' }) }
     catch { toast({ title: 'Copy failed', description: 'Clipboard blocked', variant: 'error' }) }
@@ -568,6 +487,11 @@ export default function HistoryResultsTab({ onRerun }: { onRerun?: (model: strin
     if (notesSaving) return
     setNotesSaving(true)
     try { await api.updateRunNotes(runId, notesValue); setEditingNotes(null); setRuns(prev => prev.map(r => r['Run ID']===runId ? { ...r, Notes: notesValue }: r)); toast({ title: 'Notes saved', variant: 'default' }) } catch { toast({ title: 'Failed to save notes', variant: 'error' }) } finally { setNotesSaving(false) }
+  }
+  function beginEditNotes(runId: number) {
+    const r = runs.find(x => x['Run ID'] === runId)
+    setEditingNotes(runId)
+    setNotesValue(!r?.Notes || r.Notes === '—' ? '' : r.Notes)
   }
   async function handleDiff() {
     if (!selectedRunId || !selectedTask || diffBusy) return
@@ -652,6 +576,21 @@ export default function HistoryResultsTab({ onRerun }: { onRerun?: (model: strin
   async function loadBatch(id?: string){ const bid=(id || batchId).trim(); if(!bid) return; if(id) setBatchId(bid); setLoadError(null); try{ const d=await api.loadBatchSummary(bid); if(mountedRef.current){ setBatchSummary(d); setTimeout(()=>{ document.querySelector('#batch-summary')?.scrollIntoView({ behavior:'smooth', block:'center'})},100)} }catch{ setLoadError('Failed to load batch') } }
   async function handleCompare(){ if(!compareIds.trim()) return; setLoadError(null); try{ const d=await api.loadComparison(compareIds); if(mountedRef.current) setComparison(d)}catch{ setLoadError('Failed to compare') } }
   async function handleClear(){ setLoadError(null); const snapshot = runs; stagePendingDelete('clear', snapshot.map(r => r['Run ID']), snapshot); setClearConfirm('') }
+  function handleExportRun() {
+    if (selectedRunId === null) return
+    setExportBusy(true)
+    api.downloadAuthorized(
+      exportFormat === 'MD' ? `/export/runs/${selectedRunId}/markdown` : `/export/runs/${selectedRunId}?format=${exportFormat}`,
+      exportFormat === 'MD' ? `run_${selectedRunId}.md` : `run_${selectedRunId}.${exportFormat === 'XLSX' ? 'xlsx' : exportFormat.toLowerCase()}`,
+    ).catch(err => toast({ title: 'Export failed', description: String(err?.message || err), variant: 'error' }))
+      .finally(() => setExportBusy(false))
+  }
+  function handleExportComparison() {
+    api.downloadAuthorized(
+      `/export/comparison?run_ids=${encodeURIComponent(compareIds)}&format=${exportFormat === 'MD' ? 'CSV' : exportFormat}`,
+      `comparison.${exportFormat === 'XLSX' ? 'xlsx' : exportFormat === 'MD' ? 'csv' : exportFormat.toLowerCase()}`,
+    ).catch(err => toast({ title: 'Export failed', description: String(err?.message || err), variant: 'error' }))
+  }
   // Group run-detail samples by per-question category (from scoring_details;
   // falls back to task-id prefix, then benchmark name, so single-category
   // benchmarks still show one group). Powers the category filter + headers.
@@ -789,8 +728,6 @@ export default function HistoryResultsTab({ onRerun }: { onRerun?: (model: strin
     setDeleteTargets(null)
   }
 
-  const batchSummaryData = batchSummary as Record<string, unknown> | null
-
   // Retry-failed action state for the details header.
   const selectedRun = useMemo(() => visibleRuns.find(r => r['Run ID'] === selectedRunId) || null, [visibleRuns, selectedRunId])
   const failedCount = runDetails?.failed_tasks?.length ?? 0
@@ -808,24 +745,7 @@ export default function HistoryResultsTab({ onRerun }: { onRerun?: (model: strin
   return (
     <div className="space-y-5 max-w-[1680px] w-full">
       {/* stats — compact strip (label + number on one line) so the runs list gets the height */}
-      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2">
-        {[
-          { label:'Total runs', value: stats.total_runs, title: `${stats.total_runs} runs match the current filter` },
-          { label:'Completed', value: stats.completed_runs, title: `${stats.completed_runs} completed runs` },
-          { label:'Total tokens', value: (stats.total_tokens_generated||0).toLocaleString(), title: 'Generated tokens across the filtered runs' },
-          { label:'Benchmarks', value: (stats.benchmarks_run||[]).length, title: (stats.benchmarks_run||[]).join(', ') || 'No benchmarks' },
-          { label:'Models', value: (stats.models_tested||[]).length, title: (stats.models_tested||[]).join(', ') || 'No models' },
-          { label:'Best accuracy', value: stats.best_accuracy?.accuracy==='—' ? '—' : `${stats.best_accuracy?.accuracy}%`, sub: stats.best_accuracy?.accuracy==='—' ? undefined : `#${stats.best_accuracy?.run_id} · ${stats.best_accuracy?.benchmark}`, title: stats.best_accuracy?.accuracy==='—' ? undefined : `Run #${stats.best_accuracy?.run_id} · ${stats.best_accuracy?.benchmark} · ${stats.best_accuracy?.model} (max over the filtered runs)` },
-        ].map((s: { label: string; value: string | number; sub?: string; title?: string })=>(
-          <div key={s.label} className="rounded-lg border bg-card px-3 py-2 min-w-0" title={s.title}>
-            <div className="flex items-baseline justify-between gap-2">
-              <span className="text-[10px] tracking-widest uppercase text-muted-foreground font-semibold truncate">{s.label}</span>
-              <span className="font-mono text-sm font-semibold whitespace-nowrap">{s.value}</span>
-            </div>
-            {s.sub && <div className="text-[10px] text-muted-foreground truncate mt-0.5" title={s.sub}>{s.sub}</div>}
-          </div>
-        ))}
-      </div>
+      <HistoryStatsStrip stats={stats} />
 
       {loadError && <div className="rounded-lg border border-red-200 bg-red-50 text-red-700 dark:bg-red-950/30 dark:text-red-300 dark:border-red-900 px-3 py-2 text-xs">{loadError}</div>}
 
@@ -891,138 +811,39 @@ export default function HistoryResultsTab({ onRerun }: { onRerun?: (model: strin
       )}
 
       {resumeQueue.length > 0 && (
-        <Card className="border-amber-400/50 dark:border-amber-700 bg-amber-50/50 dark:bg-amber-950/20">
-          <CardContent className="p-3 flex flex-wrap items-center gap-2 text-xs">
-            <span aria-hidden className="text-sm">⏳</span>
-            <span className="font-semibold text-amber-800 dark:text-amber-400">Queued to run</span>
-            <span className="text-muted-foreground">starts one at a time, automatically, when the active run finishes — ↑↓ to reorder:</span>
-            {resumeQueue.map((q, i) => (
-              <span key={q.run_id} className="inline-flex items-center gap-1.5 rounded-full border border-amber-300 dark:border-amber-800 bg-card pl-2 pr-1 py-0.5 text-[11px] font-semibold">
-                <span className="font-mono text-muted-foreground">#{q.position}</span>
-                <span>#{q.run_id} {q.benchmark_name}</span>
-                <span className="text-muted-foreground font-mono max-w-[150px] truncate" title={q.model_name}>{q.model_name}</span>
-                <button type="button" aria-label={`Move run ${q.run_id} up`} title="Start sooner" disabled={i === 0} onClick={() => handleMoveQueued(q.run_id, 'up')} className="w-4 h-4 inline-flex items-center justify-center rounded-full text-muted-foreground hover:text-foreground hover:bg-muted disabled:opacity-30 disabled:pointer-events-none">↑</button>
-                <button type="button" aria-label={`Move run ${q.run_id} down`} title="Start later" disabled={i === resumeQueue.length - 1} onClick={() => handleMoveQueued(q.run_id, 'down')} className="w-4 h-4 inline-flex items-center justify-center rounded-full text-muted-foreground hover:text-foreground hover:bg-muted disabled:opacity-30 disabled:pointer-events-none">↓</button>
-                <button type="button" aria-label={`Cancel queued run ${q.run_id}`} title="Cancel — never auto-start" onClick={() => handleCancelQueued(q.run_id)} className="w-4 h-4 inline-flex items-center justify-center rounded-full text-muted-foreground hover:text-red-600 hover:bg-muted">✕</button>
-              </span>
-            ))}
-          </CardContent>
-        </Card>
+        <ResumeQueueBanner queue={resumeQueue} onMove={handleMoveQueued} onCancel={handleCancelQueued} />
       )}
 
-      <Card className="overflow-hidden">
-        {/* master list header: select-all + sort (no table chrome — two-line rows, never scroll sideways) */}
-        <div className="sticky top-0 z-10 backdrop-blur bg-muted/70 border-b flex items-center gap-1.5 px-3 py-2 text-[10px] tracking-widest uppercase text-muted-foreground">
-          <input
-            type="checkbox"
-            className="mr-1.5"
-            aria-label="Select all runs on this page"
-            checked={paginatedRuns.length > 0 && paginatedRuns.every(r => selectedIds.has(r['Run ID']))}
-            onChange={e => {
-              e.stopPropagation()
-              setSelectedIds(prev => {
-                const next = new Set(prev)
-                if (paginatedRuns.every(r => next.has(r['Run ID']))) paginatedRuns.forEach(r => next.delete(r['Run ID']))
-                else paginatedRuns.forEach(r => next.add(r['Run ID']))
-                return next
-              })
-            }}
-          />
-          <span className="ml-1.5 normal-case tracking-normal text-muted-foreground/60">Sort</span>
-          {[
-            { k: 'Run ID', label: 'Run' },
-            { k: 'Model', label: 'Model' },
-            { k: 'Benchmark', label: 'Benchmark' },
-            { k: 'Status', label: 'Status' },
-            { k: 'Accuracy', label: 'Accuracy' },
-          ].map(col => (
-            <button
-              key={col.k} type="button" onClick={() => handleSort(col.k)}
-              aria-pressed={sortColumn === col.k}
-              title={`Sort by ${col.label}`}
-              className={`px-1.5 py-1 rounded transition-colors whitespace-nowrap ${sortColumn === col.k ? 'text-foreground bg-muted' : 'hover:text-foreground hover:bg-muted'}`}
-            >
-              {col.label}{sortColumn === col.k && <span className="ml-1 text-primary">{sortDir === 'asc' ? '▲' : '▼'}</span>}
-            </button>
-          ))}
-        </div>
-        <CardContent className="p-0 overflow-y-auto max-h-[560px]">
-          <div className="divide-y divide-border/60">
-            {paginatedRuns.map((r, i) => {
-              const statusDot = r.Status === 'COMPLETED' ? 'bg-emerald-500' : r.Status === 'ERROR' || r.Status === 'FAILED' ? 'bg-red-500' : r.Status === 'RUNNING' ? 'bg-amber-500 animate-pulse' : 'bg-zinc-400'
-              const statusBadge: 'success' | 'danger' | 'warning' | 'secondary' = r.Status === 'COMPLETED' ? 'success' : r.Status === 'ERROR' || r.Status === 'FAILED' ? 'danger' : r.Status === 'RUNNING' ? 'warning' : 'secondary'
-              const isSelected = selectedRunId === r['Run ID'] || selectedIds.has(r['Run ID'])
-              return (
-                <div
-                  key={r['Run ID']}
-                  data-run-id={r['Run ID']}
-                  role="listitem"
-                  tabIndex={0}
-                  aria-selected={isSelected}
-                  aria-label={`Run ${r['Run ID']}, ${r.Model}, ${r.Benchmark}, ${r.Status}, ${r.Accuracy} — Enter to open`}
-                  className={`group cursor-pointer outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--ring)] ${isSelected ? 'bg-primary/10' : 'hover:bg-muted/40'}`}
-                  onClick={e => handleRowClick(e, r['Run ID'], safePage * PAGE_SIZE + i)}
-                  onKeyDown={e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); handleRowClick(e, r['Run ID'], safePage * PAGE_SIZE + i) } }}
-                >
-                  <div className="flex items-center gap-3 px-3 py-2.5">
-                    <span onClick={e => e.stopPropagation()} onKeyDown={e => e.stopPropagation()} className="shrink-0">
-                      <input type="checkbox" aria-label={`Select run ${r['Run ID']}`} checked={selectedIds.has(r['Run ID'])} onChange={() => toggleOne(r['Run ID'])} />
-                    </span>
-                    <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${statusDot}`} aria-hidden="true" />
-                    <div className="min-w-0 flex-1">
-                      <div className="flex items-center gap-2 min-w-0">
-                        <span className="font-mono text-[11px] font-medium shrink-0 whitespace-nowrap">#{r['Run ID']}{(r['Retry Count'] ?? 0) > 0 ? <span className="text-muted-foreground" title={`Retried ${r['Retry Count']}x in place`}> ↻{r['Retry Count']}</span> : (r['Retry Of'] ? <span className="text-muted-foreground" title={`Retry of run ${r['Retry Of']}`}> ↻</span> : null)}</span>
-                        {(r['Anti-loop Rejected'] ?? 0) > 0 && <span className="text-muted-foreground shrink-0" title="Anti-loop rejected samples. Tokens/time saved are upper bounds (assumes the model would have run to max_tokens).">↻ {r['Anti-loop Rejected']} loop{(r['Anti-loop Rejected'] ?? 0) === 1 ? '' : 's'} · {(r['Anti-loop Tokens Saved'] ?? 0) >= 1000 ? `${Math.round((r['Anti-loop Tokens Saved'] ?? 0) / 1000)}K` : (r['Anti-loop Tokens Saved'] ?? 0)} tok · {(r['Anti-loop Time Saved S'] ?? 0) >= 3600 ? `${((r['Anti-loop Time Saved S'] ?? 0) / 3600).toFixed(1)}h` : (r['Anti-loop Time Saved S'] ?? 0) >= 60 ? `${Math.round((r['Anti-loop Time Saved S'] ?? 0) / 60)}m` : `${r['Anti-loop Time Saved S'] ?? 0}s`} saved</span>}
-                        <span className="truncate text-xs font-semibold" title={r.Model}>{r.Model}</span>
-                        <CopyButton value={r.Model} className="shrink-0 opacity-70 hover:opacity-100" />
-                        <span className="ml-auto shrink-0"><Badge variant={statusBadge} className="text-[10px]">{r.Status}</Badge></span>
-                      </div>
-                      <div className="flex items-center gap-2 mt-0.5 min-w-0 text-[11px] text-muted-foreground">
-                        <span className="truncate font-medium text-foreground/80" title={r.Benchmark}>{r.Benchmark}</span>
-                        {r.Benchmark === 'NIAHS' && r.Needles && r.Needles !== '—' ? <span className="shrink-0 font-mono">{r.Needles}</span> : <span className="shrink-0 whitespace-nowrap">{r['Avg Tokens'] ?? '—'} tok · med {r['Median Tokens'] ?? '—'}</span>}
-                        {r.Batch && r.Batch !== '—' && <button className="shrink-0 hover:text-primary underline decoration-dotted underline-offset-2" title={`Load batch summary (${r.Batch})`} onClick={e => { e.stopPropagation(); loadBatch(String(r.Batch)) }}>batch</button>}
-                      </div>
-                      {r.Notes && r.Notes !== '—' ? (
-                        <div className="text-[10px] text-muted-foreground truncate mt-0.5" title={r.Notes}>📝 {r.Notes}</div>
-                      ) : null}
-                    </div>
-                    <div className="shrink-0 w-14 text-right">
-                      <div className={`text-xs font-bold leading-none tabular-nums ${accuracyTone(r.Accuracy)}`}>{r.Accuracy}</div>
-                    </div>
-                    <div className="shrink-0 flex items-center gap-0.5" onClick={e => e.stopPropagation()} onKeyDown={e => e.stopPropagation()}>
-                      <Button variant="outline" size="xs" aria-label={`Re-run ${r.Benchmark}`} title={`Re-run ${r.Benchmark}`} className="px-2" onClick={() => onRerun?.(r.Model, r.Benchmark, {})}>↻</Button>
-                      {RESUMMABLE.includes(r.Status) && <Button variant="soft" size="xs" aria-label={`Resume run ${r['Run ID']}`} title={`Resume run ${r['Run ID']}`} className="px-2" onClick={() => handleResume(r['Run ID'])}>▶</Button>}
-                      <Button variant="ghost" size="xs" aria-label={`Delete run #${r['Run ID']}`} title="Delete run" className="px-1.5 text-muted-foreground hover:text-red-600" onClick={() => setDeleteTarget(r['Run ID'])}>✕</Button>
-                    </div>
-                  </div>
-                  {editingNotes === r['Run ID'] ? (
-                    <div className="flex gap-1 px-3 pb-2" onClick={e => e.stopPropagation()} onKeyDown={e => e.stopPropagation()}>
-                      <input className="flex-1 h-6 text-xs rounded border bg-card px-1.5" value={notesValue} onChange={e => setNotesValue(e.target.value)} onKeyDown={e => { if (e.key === 'Enter') saveNotes(r['Run ID']); if (e.key === 'Escape') setEditingNotes(null) }} autoFocus placeholder="Notes…" />
-                      <Button variant="ghost" size="xs" onClick={() => saveNotes(r['Run ID'])} loading={notesSaving} loadingText="">✓</Button>
-                    </div>
-                  ) : (
-                    <div
-                      className={`px-3 pb-1.5 -mt-0.5 transition-opacity ${r.Notes && r.Notes !== '—' ? '' : 'opacity-0 group-hover:opacity-100 focus-within:opacity-100 [@media(hover:none)]:opacity-100'}`}
-                      onClick={e => e.stopPropagation()} onKeyDown={e => e.stopPropagation()}
-                    >
-                      <button className="text-[10px] text-muted-foreground hover:text-primary block text-left" onClick={() => { setEditingNotes(r['Run ID']); setNotesValue(!r.Notes || r.Notes === '—' ? '' : r.Notes) }}>＋ notes</button>
-                    </div>
-                  )}
-                </div>
-              )
-            })}
-            {!paginatedRuns.length && <div className="px-4 py-12 text-center text-sm text-muted-foreground">{historyFilter ? 'No runs match filter' : 'No runs yet — start one from the Run tab.'}</div>}
-          </div>
-        </CardContent>
-      </Card>
-
-      {filteredRuns.length > PAGE_SIZE && (
-        <div className="flex items-center justify-center gap-3 text-sm">
-          <Button variant="outline" size="sm" disabled={safePage===0} onClick={()=>setPage(p=>p-1)}>Previous</Button>
-          <span className="text-xs text-muted-foreground font-mono">Page {safePage+1} / {totalPages}</span>
-          <Button variant="outline" size="sm" disabled={safePage>=totalPages-1} onClick={()=>setPage(p=>p+1)}>Next</Button>
-        </div>
-      )}
+      <RunsList
+        runs={paginatedRuns}
+        totalRuns={filteredRuns.length}
+        selectedIds={selectedIds}
+        selectedRunId={selectedRunId}
+        sortColumn={sortColumn}
+        sortDir={sortDir}
+        onSort={handleSort}
+        onRowClick={handleRowClick}
+        onToggleOne={toggleOne}
+        onToggleAll={toggleAllOnPage}
+        onRerun={onRerun}
+        onResume={handleResume}
+        onDelete={setDeleteTarget}
+        onLoadBatch={loadBatch}
+        notes={{
+          editingId: editingNotes,
+          value: notesValue,
+          saving: notesSaving,
+          onChange: setNotesValue,
+          onSave: saveNotes,
+          onEdit: beginEditNotes,
+          onCancel: () => setEditingNotes(null),
+        }}
+        page={safePage}
+        totalPages={totalPages}
+        onPrevious={() => setPage(p => p - 1)}
+        onNext={() => setPage(p => p + 1)}
+        historyFilter={historyFilter}
+      />
 
       </div>{/* ── end left column: master list ── */}
 
@@ -1070,410 +891,119 @@ export default function HistoryResultsTab({ onRerun }: { onRerun?: (model: strin
       {runDetails && (
         <div className="space-y-4">
           <Card>
-            <CardHeader className="xl:sticky xl:top-0 z-20 rounded-t-xl border-b bg-card/95 backdrop-blur">
-              <CardTitle className="flex flex-wrap items-center gap-2 text-sm">
-                Run #{selectedRunId}
-                {runDetails.benchmark_name==='NIAHS' && runDetails.context_length && <Badge variant="outline" className="font-mono text-xs" title={typeof runDetails.context_length==='number' ? `${runDetails.context_length.toLocaleString()} tokens` : String(runDetails.context_length)}>{typeof runDetails.context_length==='number' ? `${Math.floor((runDetails.context_length as number)/1024)}K` : String(runDetails.context_length)}</Badge>}
-                {runDetails.benchmark_name && <Badge variant="soft">{runDetails.benchmark_name}</Badge>}
-                <Badge variant="outline" className="font-mono text-xs" title="Whether repetition/loop detection was disabled for this run. Use detection-off runs as clean dataset input.">Detection {runDetails.detection_off ? 'OFF' : 'ON'}</Badge>
-                {!!runDetails.termination_reason && <Badge variant="outline" className="text-xs" title={runDetails.error_class ? `Error class: ${runDetails.error_class}` : undefined}>End: {runDetails.termination_reason}{runDetails.failed_at_index ? ` @${runDetails.failed_at_index}` : ''}</Badge>}
-                {!!runDetails.run_meta?.dataset_sha256 && <Badge variant="outline" className="font-mono text-xs" title={`Dataset: ${runDetails.run_meta?.dataset_file || 'unknown'} (${runDetails.run_meta?.dataset_samples ?? '?'} samples)`}>dataset {String(runDetails.run_meta.dataset_sha256).slice(0, 8)}</Badge>}
-                {api.normalizeQuantization(runDetails.run_meta?.model_quantization) && <Badge variant="outline" className="font-mono text-xs" title="Quantization captured when the run started">quant {api.normalizeQuantization(runDetails.run_meta?.model_quantization)}</Badge>}
-                {!!runDetails.retry_of && <Badge variant="outline" className="text-xs" title={`This run re-ran only the failed samples of run ${runDetails.retry_of}`}>↻ Retry of run {runDetails.retry_of}</Badge>}
-                {(runDetails.retry_count ?? 0) > 0 && <Badge variant="soft" className="font-mono text-xs" title="Accuracy after re-scoring this run's failed samples (in place or via a retry chain) — latest result per question wins">↻ {runDetails.retry_count} {runDetails.retry_count===1?'retry':'retries'} · effective accuracy {runDetails.effective_correct}/{runDetails.effective_total} ({runDetails.effective_accuracy}%)</Badge>}
-                {(runDetails.anti_loop?.rejected ?? 0) > 0 && <Badge variant="soft" className="font-mono text-xs" title="Anti-loop rejected samples. Tokens/time saved are upper bounds (assumes the model would have run to max_tokens).">↻ {runDetails.anti_loop?.rejected} · {((runDetails.anti_loop?.tokens_saved ?? 0) >= 1000 ? `${Math.round((runDetails.anti_loop?.tokens_saved ?? 0) / 1000)}K` : (runDetails.anti_loop?.tokens_saved ?? 0))} tok · {((runDetails.anti_loop?.time_saved_s ?? 0) >= 3600 ? `${((runDetails.anti_loop?.time_saved_s ?? 0) / 3600).toFixed(1)}h` : (runDetails.anti_loop?.time_saved_s ?? 0) >= 60 ? `${Math.round((runDetails.anti_loop?.time_saved_s ?? 0) / 60)}m` : `${runDetails.anti_loop?.time_saved_s ?? 0}s`)} saved</Badge>}
-                {canRetry && (
-                  <span className="relative inline-flex items-stretch">
-                    <Button
-                      variant="outline" size="xs" className="rounded-r-none"
-                      disabled={retryRuntimeGenerated}
-                      loading={retryBusy}
-                      loadingText="Retrying…"
-                      title={retryRuntimeGenerated ? `${retryBenchName} generates its samples at runtime — failed samples cannot be retried; re-run instead` : `Re-run the ${failedCount} failed samples in place`}
-                      onClick={() => selectedRunId !== null && handleRetryFailed(selectedRunId, failedCount)}
-                    >
-                      Retry failed ({failedCount})
-                    </Button>
-                    <Button
-                      ref={retryTriggerRef}
-                      variant="outline" size="xs" className="rounded-l-none border-l-0 px-1.5"
-                      aria-label="Retry failed by failure type"
-                      aria-haspopup="menu"
-                      aria-expanded={retryMenuOpen}
-                      disabled={retryRuntimeGenerated}
-                      title={retryRuntimeGenerated ? `${retryBenchName} generates its samples at runtime — failed samples cannot be retried; re-run instead` : 'Retry only one failure class (repetition, skipped, …)'}
-                      onClick={() => setRetryMenuOpen(v => !v)}
-                      onKeyDown={e => { if (e.key === 'ArrowDown' || e.key === 'ArrowUp') { e.preventDefault(); setRetryMenuOpen(true) } }}
-                    >
-                      ▾
-                    </Button>
-                    {retryMenuOpen && (
-                      <div
-                        ref={retryMenuRef}
-                        role="menu"
-                        aria-label="Retry failure types"
-                        onKeyDown={handleRetryMenuKeys}
-                        className="absolute right-0 top-full z-30 mt-1 min-w-[13rem] rounded-lg border border-border bg-card p-1 text-xs shadow-lg"
-                      >
-                        <button
-                          type="button" role="menuitem"
-                          className="flex w-full items-center justify-between gap-3 rounded-md px-2 py-1.5 text-left hover:bg-muted/60 focus:bg-muted/60 focus:outline-none"
-                          onClick={() => { if (selectedRunId !== null) handleRetryFailed(selectedRunId, failedCount); retryTriggerRef.current?.focus() }}
-                        >
-                          <span>All failed</span>
-                          <span className="font-mono text-muted-foreground">{failureTotal}</span>
-                        </button>
-                        {RETRY_FAILURE_LABELS.map(({ key, label }) => {
-                          const count = failureBreakdown?.[key] ?? 0
-                          return (
-                            <button
-                              key={key} type="button" role="menuitem" disabled={count === 0}
-                              className="flex w-full items-center justify-between gap-3 rounded-md px-2 py-1.5 text-left hover:bg-muted/60 focus:bg-muted/60 focus:outline-none disabled:cursor-not-allowed disabled:opacity-40"
-                              onClick={() => { if (selectedRunId !== null) handleRetryFailed(selectedRunId, failedCount, key); retryTriggerRef.current?.focus() }}
-                            >
-                              <span>{label}</span>
-                              <span className="font-mono text-muted-foreground">{count}</span>
-                            </button>
-                          )
-                        })}
-                        <div className="mt-1 border-t border-border pt-1">
-                          <label className="flex items-center justify-between gap-2 px-2 py-1.5 text-muted-foreground">
-                            <span title="Applies to the next retry from this menu — useful to give truncated no-answer samples more room">Max tokens</span>
-                            <input
-                              type="number" min={1} inputMode="numeric" placeholder="default"
-                              aria-label="Max completion tokens for this retry"
-                              value={retryMaxTokens}
-                              onChange={e => setRetryMaxTokens(e.target.value)}
-                              onKeyDown={e => e.stopPropagation()}
-                              className="w-24 rounded-md border border-border bg-background px-2 py-1 text-right font-mono text-xs text-foreground focus:outline-none focus:ring-1 focus:ring-primary"
-                            />
-                          </label>
-                        </div>
-                      </div>
-                    )}
-                  </span>
-                )}
-                <Button
-                  variant="outline" size="xs" className="ml-auto"
-                  aria-label="Rescore run"
-                  disabled={!canRescore}
-                  loading={rescoreBusy}
-                  loadingText="Rescoring…"
-                  title={canRescore ? 'Re-grade stored responses with current scorers — no model calls' : 'Rescore is available only for completed, failed or halted runs'}
-                  onClick={handleRescoreClick}
-                >
-                  Rescore
-                </Button>
-                <Button variant="outline" size="xs" onClick={() => selectedRunId !== null && copyCard(selectedRunId)}>Copy trusted card</Button>
-              </CardTitle>
-            </CardHeader>
+            <RunDetailsHeader
+              runDetails={runDetails}
+              selectedRunId={selectedRunId}
+              canRetry={canRetry}
+              canRescore={canRescore}
+              retryBusy={retryBusy}
+              rescoreBusy={rescoreBusy}
+              retryRuntimeGenerated={retryRuntimeGenerated}
+              retryBenchName={retryBenchName}
+              failedCount={failedCount}
+              failureBreakdown={failureBreakdown}
+              failureTotal={failureTotal}
+              retryMenuOpen={retryMenuOpen}
+              onRetryMenuOpenChange={setRetryMenuOpen}
+              retryMaxTokens={retryMaxTokens}
+              onRetryMaxTokensChange={setRetryMaxTokens}
+              onRetry={(failureType) => { if (selectedRunId !== null) void handleRetryFailed(selectedRunId, failedCount, failureType) }}
+              onRescoreClick={handleRescoreClick}
+              onCopyCard={copyCard}
+            />
             <CardContent className="space-y-4">
-              <div className="rounded-lg border bg-muted/30 p-3">
-                {summaryPairs.title && <div className="text-sm font-semibold">{summaryPairs.title}</div>}
-                {summaryPairs.pairs.length > 0 ? (
-                  <dl className="mt-1 grid grid-cols-[auto_1fr] gap-x-3 gap-y-0.5 text-xs leading-relaxed">
-                    {summaryPairs.pairs.map(([k, v], i) => (
-                      <Fragment key={i}>
-                        <dt className="text-muted-foreground whitespace-nowrap">{k || '·'}</dt>
-                        <dd className="font-medium break-words">{v}</dd>
-                      </Fragment>
-                    ))}
-                  </dl>
-                ) : !summaryPairs.title ? <span className="text-xs text-muted-foreground">No data</span> : null}
-              </div>
-              <div className="flex gap-2">
-                <ExportFormatSelect value={exportFormat} onChange={setExportFormat} />
-                <Button variant="outline" size="sm" loading={exportBusy} loadingText="Exporting…" onClick={() => {
-                  if (selectedRunId === null) return
-                  setExportBusy(true)
-                  api.downloadAuthorized(
-                    exportFormat === 'MD' ? `/export/runs/${selectedRunId}/markdown` : `/export/runs/${selectedRunId}?format=${exportFormat}`,
-                    exportFormat === 'MD' ? `run_${selectedRunId}.md` : `run_${selectedRunId}.${exportFormat === 'XLSX' ? 'xlsx' : exportFormat.toLowerCase()}`,
-                  ).catch(err => toast({ title: 'Export failed', description: String(err?.message || err), variant: 'error' }))
-                    .finally(() => setExportBusy(false))
-                }}>Export run</Button>
-              </div>
+              <RunSummaryCard
+                summaryPairs={summaryPairs}
+                exportFormat={exportFormat}
+                onExportFormatChange={setExportFormat}
+                exportBusy={exportBusy}
+                onExport={handleExportRun}
+              />
 
-              <div className="flex flex-wrap items-center gap-2">
-                <span className="text-xs font-semibold">Questions</span>
-                <Badge variant="outline" className="font-mono">{runDetails.samples?.length || 0}</Badge>
-                {(runDetails.samples_total ?? 0) > (runDetails.samples?.length || 0) && (
-                  <Button
-                    variant="link"
-                    size="xs"
-                    loading={detailsLoading}
-                    loadingText="Loading samples…"
-                    onClick={() => selectedRunId !== null && loadDetails(selectedRunId, true)}
-                  >
-                    Showing {runDetails.samples?.length || 0} of {runDetails.samples_total} — Load all samples
-                  </Button>
-                )}
-                {sampleGroups.length > 1 && (
-                  <select className="h-7 text-xs rounded-lg border bg-card px-2 ml-auto" value={sampleCategoryFilter} onChange={e=>setSampleCategoryFilter(e.target.value)}>
-                    <option value="__all">All categories ({sampleGroups.length})</option>
-                    {sampleGroups.map(g=><option key={g.name} value={g.name}>{g.name} — {g.correct}/{g.total} ({g.pct}%)</option>)}
-                  </select>
-                )}
-              </div>
-              <div className="overflow-auto rounded-lg border max-h-80">
-                <table className="w-full text-sm">
-                  <thead className="bg-muted/70 sticky top-0 text-xs">
-                    <tr>
-                      {([
-                        { col: 'task', label: 'Task', align: 'left' },
-                        { col: 'result', label: 'Result', align: 'left' },
-                        { col: 'ttft', label: 'TTFT', align: 'right' },
-                        { col: 'tps', label: 'TPS', align: 'right' },
-                        { col: 'tokens', label: 'Tokens', align: 'right', title: 'Total tokens generated for this sample (thinking + response)' },
-                        ...(sampleColumnFlags.elapsed ? [{ col: 'elapsed', label: 'Elapsed', align: 'right' }] : []),
-                      ] as { col: NonNullable<typeof sampleSort>['col']; label: string; align: 'left' | 'right'; title?: string }[]).map(h => (
-                        <th key={h.col} scope="col" aria-sort={sampleSort?.col === h.col ? (sampleSort.dir === 'asc' ? 'ascending' : 'descending') : 'none'} className={`p-2 font-semibold ${h.align === 'right' ? 'text-right' : 'text-left'}`} title={h.title}>
-                          <button
-                            type="button"
-                            onClick={() => handleSampleSort(h.col)}
-                            aria-pressed={sampleSort?.col === h.col}
-                            title={`Sort by ${h.label}`}
-                            className={`inline-flex items-center gap-1 hover:text-foreground ${sampleSort?.col === h.col ? 'text-foreground' : ''}`}
-                          >
-                            {h.label}{sampleSort?.col === h.col && <span className="text-primary">{sampleSort.dir === 'asc' ? '▲' : '▼'}</span>}
-                          </button>
-                        </th>
-                      ))}
-                      {sampleColumnFlags.error && <th scope="col" className="p-2 text-left font-semibold">Error</th>}
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y">
-                    {visibleSampleGroups.map(g=>(
-                      <Fragment key={`cat-${g.name}`}>
-                        <tr className="bg-muted/60">
-                          <td colSpan={sampleColumnCount} className="px-2 py-1.5">
-                            <div className="flex items-center gap-2">
-                              <span className="text-[10px] font-semibold uppercase tracking-widest text-muted-foreground">{g.name}</span>
-                              <span className="text-[11px] font-mono text-muted-foreground">{g.correct}/{g.total}</span>
-                              <span className={`text-[11px] font-mono font-semibold ${accuracyTone(`${g.pct}%`)}`}>{g.pct}%</span>
-                              <div className="ml-auto w-24 h-1 rounded-full bg-muted overflow-hidden"><div className={`h-full ${pctTone(g.pct)}`} style={{ width:`${g.pct}%` }} /></div>
-                            </div>
-                          </td>
-                        </tr>
-                        {g.rows.map((s,i)=>(
-                          <tr key={`${g.name}-${i}`} className="hover:bg-muted/40">
-                            <td className="p-2 font-mono text-xs">
-                              <button
-                                type="button"
-                                aria-label={`Inspect sample ${api.sampleTask(s) || '—'}`}
-                                title="Inspect stored sample metadata and scoring"
-                                className="text-left hover:text-primary hover:underline focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--ring)]"
-                                onClick={() => handleInspect(s)}
-                              >
-                                {api.sampleTask(s) || '—'}
-                              </button>
-                            </td>
-                            <td className="p-2">{s.Correct==='✅' ? '✅':'❌'}</td>
-                            <td className="p-2 font-mono text-xs text-right tabular-nums">{api.sampleTtft(s)}</td>
-                            <td className="p-2 font-mono text-xs text-right tabular-nums">{api.sampleTps(s)}</td>
-                            <td className="p-2 font-mono text-xs text-right tabular-nums">{intMetric(sampleTokens(s))}</td>
-                            {sampleColumnFlags.elapsed && <td className="p-2 font-mono text-xs text-right tabular-nums">{api.sampleElapsed(s)}</td>}
-                            {sampleColumnFlags.error && <td className="p-2 text-xs text-muted-foreground max-w-[220px] truncate" title={api.sampleError(s)}>{api.sampleError(s) || '—'}</td>}
-                          </tr>
-                        ))}
-                      </Fragment>
-                    ))}
-                    {!visibleSampleGroups.length && <tr><td colSpan={sampleColumnCount} className="p-4 text-center text-xs text-muted-foreground">No questions in this category</td></tr>}
-                  </tbody>
-                </table>
-              </div>
+              <QuestionsTable
+                runDetails={runDetails}
+                sampleGroups={sampleGroups}
+                visibleSampleGroups={visibleSampleGroups}
+                sampleCategoryFilter={sampleCategoryFilter}
+                onCategoryFilterChange={setSampleCategoryFilter}
+                sampleSort={sampleSort}
+                onSampleSort={handleSampleSort}
+                sampleColumnFlags={sampleColumnFlags}
+                sampleColumnCount={sampleColumnCount}
+                detailsLoading={detailsLoading}
+                onLoadAllSamples={() => { if (selectedRunId !== null) void loadDetails(selectedRunId, true) }}
+                onInspect={handleInspect}
+              />
 
-              {runDetails.samples?.length>0 && (
-                <div className="flex gap-2 items-end">
-                  <div className="flex-1">
-                    <label htmlFor="diff-task-select" className="text-xs text-muted-foreground mb-1 block">Task for diff & conversation</label>
-                    <select id="diff-task-select" aria-label="Task for diff & conversation" className="w-full h-8 rounded-lg border bg-card px-2 text-xs" value={selectedTask} onChange={e=>setSelectedTask(e.target.value)}>
-                      {runDetails.samples.map((s, i)=>{ const tid=api.sampleTask(s); const mark=s.Correct==='✅'?'✅':'❌'; return <option key={`${i}-${tid}`} value={tid}>{mark} {tid || '— (no task id)'}</option>})}
-                    </select>
-                  </div>
-                  <Button size="sm" onClick={handleDiff} disabled={!selectedTask} loading={diffBusy} loadingText="Generating…" title={!selectedTask ? 'Select a task with a task ID first' : 'Generate diff'}>Generate diff</Button>
-                </div>
-              )}
+              <DiffPanel
+                samples={runDetails.samples}
+                selectedTask={selectedTask}
+                onTaskChange={setSelectedTask}
+                onGenerate={handleDiff}
+                diffBusy={diffBusy}
+                diffHtml={diffHtml}
+                diffAttempted={diffAttempted}
+                onClose={() => { setDiffHtml(''); setDiffAttempted(false) }}
+              />
 
-              {diffHtml && (
-                <div className="rounded-lg border overflow-hidden">
-                  <div className="flex items-center justify-between px-3 py-2 bg-muted/50 border-b"><span className="text-xs font-semibold">Diff</span><button onClick={()=>{ setDiffHtml(''); setDiffAttempted(false) }} className="text-xs text-muted-foreground hover:text-foreground px-2 py-1 rounded hover:bg-muted">Close</button></div>
-                  <div className="p-3 overflow-auto max-h-[520px] text-xs" dangerouslySetInnerHTML={{ __html: DOMPurify.sanitize(diffHtml) }} />
-                </div>
-              )}
-              {diffAttempted && !diffHtml && (
-                <div role="status" className="rounded-lg border border-dashed px-3 py-2 text-xs text-muted-foreground">
-                  No diff available for “{selectedTask || '—'}”.
-                </div>
-              )}
-
-              {conversation?.parseError && (
-                <div role="alert" className="rounded-lg border border-amber-300 bg-amber-50 dark:bg-amber-950/30 px-3 py-2 text-xs text-amber-800 dark:text-amber-300">
-                  Conversation data for “{selectedTask}” could not be read — showing no turns.
-                </div>
-              )}
-              {conversation && conversation.turns.length > 0 && (
-                <div className="space-y-3">
-                  <Button variant="outline" size="sm" onClick={()=>setShowConversation(v=>!v)}>{showConversation ? 'Hide conversation' : `View conversation (${conversation.turns.length} msgs · ${conversation.assistantTurns.length} turns)`}</Button>
-                  {showConversation && <Card><CardHeader><CardTitle className="text-sm">Conversation — {selectedTask}</CardTitle></CardHeader><CardContent><ConversationViewer turns={conversation.turns} /></CardContent></Card>}
-                  <TurnCharts turns={conversation.turns} />
-                </div>
-              )}
+              <ConversationPanel
+                conversation={conversation}
+                selectedTask={selectedTask}
+                showConversation={showConversation}
+                onToggle={() => setShowConversation(v => !v)}
+              />
 
               {selectedRunId !== null && <RunTelemetryCharts runId={selectedRunId} />}
 
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                {runDetails.token_chart?.length>0 ? (
-                  <Card><CardHeader className="pb-2"><CardTitle className="text-sm flex flex-wrap items-center gap-2">Token distribution <Badge variant="outline" className="font-mono text-[11px]">avg {tokenStats.avgTotal.toFixed(1)}</Badge><span className="text-[11px] text-muted-foreground font-normal">think {tokenStats.avgThink.toFixed(0)} · resp {tokenStats.avgResp.toFixed(0)}</span></CardTitle></CardHeader>
-                    <CardContent className="h-64" role="img" aria-label="Token distribution per sample, Thinking and Response stacked"><ResponsiveContainer width="100%" height="100%"><BarChart data={runDetails.token_chart} margin={{ bottom:40 }}><CartesianGrid strokeDasharray="3 3" stroke="var(--chart-grid)" /><XAxis dataKey="Sample" hide /><YAxis stroke="var(--chart-axis)" fontSize={11} /><Tooltip /><Bar isAnimationActive={!REDUCED_MOTION} dataKey="Thinking" fill="var(--chart-thinking)" stackId="a" /><Bar isAnimationActive={!REDUCED_MOTION} dataKey="Response" fill="var(--chart-response)" stackId="a" /><ReferenceLine y={tokenStats.avgTotal} stroke="var(--chart-accuracy)" strokeDasharray="4 4" /></BarChart></ResponsiveContainer></CardContent>
-                  </Card>
-                ) : <Card><CardHeader><CardTitle className="text-sm">Token distribution</CardTitle></CardHeader><CardContent className="h-64"><ChartEmpty message="No samples yet" className="h-full" /></CardContent></Card>}
-
-                {runDetails.ttft_histogram?.length>0 ? (
-                  <Card><CardHeader className="pb-2"><CardTitle className="text-sm flex items-center gap-2">TTFT histogram <Badge variant="outline" className="font-mono text-[11px]">avg {ttftAvg.toFixed(3)}s</Badge></CardTitle></CardHeader><CardContent className="h-64" role="img" aria-label="Time to first token histogram"><ResponsiveContainer width="100%" height="100%"><BarChart data={runDetails.ttft_histogram}><CartesianGrid strokeDasharray="3 3" stroke="var(--chart-grid)" /><XAxis dataKey="TTFT Range (s)" stroke="var(--chart-axis)" fontSize={11} /><YAxis stroke="var(--chart-axis)" fontSize={11} /><Tooltip /><Bar isAnimationActive={!REDUCED_MOTION} dataKey="Count" fill="var(--chart-ttft)" /></BarChart></ResponsiveContainer></CardContent></Card>
-                ) : <Card><CardHeader><CardTitle className="text-sm">TTFT histogram</CardTitle></CardHeader><CardContent className="h-64"><ChartEmpty message="No samples yet" className="h-full" /></CardContent></Card>}
-
-                {runDetails.tps_histogram?.length>0 ? (
-                  <Card><CardHeader className="pb-2"><CardTitle className="text-sm flex items-center gap-2">TPS histogram <Badge variant="outline" className="font-mono text-[11px]">avg {tpsAvg.toFixed(1)} tok/s</Badge></CardTitle></CardHeader><CardContent className="h-64" role="img" aria-label="Tokens per second histogram"><ResponsiveContainer width="100%" height="100%"><BarChart data={runDetails.tps_histogram}><CartesianGrid strokeDasharray="3 3" stroke="var(--chart-grid)" /><XAxis dataKey="TPS Range" stroke="var(--chart-axis)" fontSize={11} /><YAxis stroke="var(--chart-axis)" fontSize={11} /><Tooltip /><Bar isAnimationActive={!REDUCED_MOTION} dataKey="Count" fill="var(--chart-tps)" /></BarChart></ResponsiveContainer></CardContent></Card>
-                ) : <Card><CardHeader><CardTitle className="text-sm">TPS histogram</CardTitle></CardHeader><CardContent className="h-64"><ChartEmpty message="No samples yet" className="h-full" /></CardContent></Card>}
-
-                {runDetails.category_chart?.length>0 ? (
-                  <Card><CardHeader><CardTitle className="text-sm">Category scores</CardTitle></CardHeader><CardContent className="h-64" role="img" aria-label="Accuracy by category"><ResponsiveContainer width="100%" height="100%"><BarChart data={runDetails.category_chart}><CartesianGrid strokeDasharray="3 3" stroke="var(--chart-grid)" /><XAxis dataKey="Category" stroke="var(--chart-axis)" fontSize={11} /><YAxis stroke="var(--chart-axis)" fontSize={11} /><Tooltip /><Bar isAnimationActive={!REDUCED_MOTION} dataKey="Accuracy" fill="var(--chart-category)" /></BarChart></ResponsiveContainer></CardContent></Card>
-                ) : <Card><CardHeader><CardTitle className="text-sm">Category scores</CardTitle></CardHeader><CardContent className="h-64"><ChartEmpty message="Single-category benchmark" className="h-full" /></CardContent></Card>}
-
-                {depthData.length>0 && (
-                  <Card><CardHeader><CardTitle className="text-sm">NIAHS — success by depth</CardTitle></CardHeader><CardContent className="h-64" role="img" aria-label="NIAHS success rate by haystack depth"><ResponsiveContainer width="100%" height="100%"><BarChart data={depthData}><CartesianGrid strokeDasharray="3 3" stroke="var(--chart-grid)" /><XAxis dataKey="Depth" stroke="var(--chart-axis)" /><YAxis stroke="var(--chart-axis)" domain={[0,100]} /><Tooltip formatter={(v)=>`${v}%`} /><Bar isAnimationActive={!REDUCED_MOTION} dataKey="Accuracy">{depthData.map((d,i)=><Cell key={i} fill={d.Accuracy>=80?'var(--success)':d.Accuracy>=50?'var(--warning)':'var(--danger)'} />)}</Bar></BarChart></ResponsiveContainer></CardContent></Card>
-                )}
-              </div>
+              <RunChartsGrid
+                runDetails={runDetails}
+                tokenStats={tokenStats}
+                ttftAvg={ttftAvg}
+                tpsAvg={tpsAvg}
+                depthData={depthData}
+              />
             </CardContent>
           </Card>
         </div>
       )}
 
-      <Card>
-        <CardHeader id="batch-summary"><CardTitle className="text-sm">Batch summary</CardTitle></CardHeader>
-        <CardContent className="space-y-3">
-          <div className="flex gap-2">
-            <Input placeholder="Batch ID (or click “batch” on a run above)" value={batchId} onChange={e=>setBatchId(e.target.value)} className="h-8 text-xs" />
-            <Button size="sm" onClick={()=>loadBatch()}>Load</Button>
-          </div>
-          {batchSummaryData && (
-            <div className="overflow-auto rounded-lg border max-h-[320px]">
-              <table className="w-full text-xs">
-                <thead className="bg-muted sticky top-0"><tr>{Array.isArray(batchSummaryData.summary) && batchSummaryData.summary.length>0 && Object.keys(batchSummaryData.summary[0] as Record<string,unknown>).map(k=><th key={k} className="p-2 text-left font-semibold">{k}</th>)}</tr></thead>
-                <tbody className="divide-y">{Array.isArray(batchSummaryData.summary) && batchSummaryData.summary.map((r:unknown,i:number)=>{ const row=r as Record<string,unknown>; return <tr key={i} className="hover:bg-muted/40">{Object.values(row).map((v:unknown,j:number)=><td key={j} className="p-2 font-mono">{String(v ?? '—')}</td>)}</tr>})}</tbody>
-              </table>
-            </div>
-          )}
-        </CardContent>
-      </Card>
+      <BatchSummaryPanel
+        batchId={batchId}
+        onBatchIdChange={setBatchId}
+        onLoad={() => loadBatch()}
+        summary={batchSummary}
+      />
 
-      <Card>
-        <CardHeader><CardTitle className="text-sm">Cross-run comparison</CardTitle></CardHeader>
-        <CardContent className="space-y-3">
-          <div className="flex gap-2">
-            <Input placeholder="Run IDs, e.g. 1,2,3" value={compareIds} onChange={e=>setCompareIds(e.target.value)} className="h-8 text-xs" />
-            <Button size="sm" onClick={handleCompare}>Compare</Button>
-            {compareIds.trim() && <Button variant="outline" size="sm" title={exportFormat === 'MD' ? 'Comparison export supports CSV/JSON/Excel only — exporting CSV' : undefined} onClick={() =>
-              api.downloadAuthorized(
-                `/export/comparison?run_ids=${encodeURIComponent(compareIds)}&format=${exportFormat === 'MD' ? 'CSV' : exportFormat}`,
-                `comparison.${exportFormat === 'XLSX' ? 'xlsx' : exportFormat === 'MD' ? 'csv' : exportFormat.toLowerCase()}`,
-              ).catch(err => toast({ title: 'Export failed', description: String(err?.message || err), variant: 'error' }))
-            }>Export</Button>}
-          </div>
-          {comparison && comparisonData && (
-              <div className="space-y-4">
-                {comparisonData.length>0 && (
-                  <div className="overflow-auto rounded-lg border max-h-[320px]">
-                    <table className="w-full text-xs whitespace-nowrap">
-                      <thead className="bg-muted sticky top-0"><tr>{([
-                        { h: 'Run', a: 'left' }, { h: 'Model', a: 'left' }, { h: 'Benchmark', a: 'left' }, { h: 'Status', a: 'left' },
-                        { h: 'Acc %', a: 'right' }, { h: 'Corr/Total', a: 'right' }, { h: 'Avg TPS', a: 'right' }, { h: 'TTFT (s)', a: 'right' },
-                        { h: 'Prompt TPS', a: 'right' }, { h: 'Thinking', a: 'right' }, { h: 'Response', a: 'right' }, { h: 'Total Tokens', a: 'right' },
-                        { h: 'Avg Tok/Sample', a: 'right' }, { h: 'Med Tok/Sample', a: 'right' }, { h: 'Skipped', a: 'right' },
-                      ] as { h: string; a: 'left' | 'right' }[]).map(({ h, a }) => <th key={h} className={`p-2 font-semibold ${a === 'right' ? 'text-right' : 'text-left'}`}>{h}</th>)}</tr></thead>
-                      <tbody className="divide-y">{comparisonData.map((r, i) => (
-                        <tr key={r['Run ID'] ?? i} className="hover:bg-muted/40">
-                          <td className="p-2 font-mono">#{r['Run ID'] ?? '—'}</td>
-                          <td className="p-2 max-w-[150px] truncate" title={r.Model}>{r.Model}</td>
-                          <td className="p-2 max-w-[150px] truncate" title={r.Benchmark}>{r.Benchmark}</td>
-                          <td className="p-2">{r.Status ?? '—'}</td>
-                          <td className={`p-2 font-semibold text-right tabular-nums ${accuracyTone(`${fmtMetric(r.Accuracy, 2)}%`)}`}>{fmtMetric(r.Accuracy, 2) === '—' ? '—' : `${fmtMetric(r.Accuracy, 2)}%`}</td>
-                          <td className="p-2 font-mono text-right tabular-nums">{r.Correct ?? '—'} / {r.Total ?? '—'}</td>
-                          <td className="p-2 font-mono text-right tabular-nums">{fmtMetric(r['Avg TPS'])}</td>
-                          <td className="p-2 font-mono text-right tabular-nums">{fmtMetric(r['Avg TTFT (s)'], 3)}</td>
-                          <td className="p-2 font-mono text-right tabular-nums">{fmtMetric(r['Avg Prompt TPS (t/s)'])}</td>
-                          <td className="p-2 font-mono text-right tabular-nums">{intMetric(r.Thinking)}</td>
-                          <td className="p-2 font-mono text-right tabular-nums">{intMetric(r.Response)}</td>
-                          <td className="p-2 font-mono text-right tabular-nums">{intMetric(r['Total Tokens'])}</td>
-                          <td className="p-2 font-mono text-right tabular-nums">{fmtMetric(r['Avg Tokens/Sample'])}</td>
-                          <td className="p-2 font-mono text-right tabular-nums">{fmtMetric(r['Median Tokens/Sample'])}</td>
-                          <td className="p-2 font-mono text-right tabular-nums">{r.Skipped ?? 0}</td>
-                        </tr>
-                      ))}</tbody>
-                    </table>
-                  </div>
-                )}
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                  {comparison.accuracy?.length>0 && <Card><CardHeader className="pb-2"><CardTitle className="text-sm">Accuracy</CardTitle></CardHeader><CardContent className="h-64" role="img" aria-label="Accuracy per run in comparison"><ResponsiveContainer width="100%" height="100%"><BarChart data={comparison.accuracy}><CartesianGrid strokeDasharray="3 3" stroke="var(--chart-grid)" /><XAxis dataKey="Run" stroke="var(--chart-axis)" fontSize={11} /><YAxis stroke="var(--chart-axis)" fontSize={11} domain={[0,100]} /><Tooltip /><Bar isAnimationActive={!REDUCED_MOTION} dataKey="Accuracy" name="Accuracy %" fill="var(--chart-accuracy)" /></BarChart></ResponsiveContainer></CardContent></Card>}
-                  {comparison.tokens?.length>0 && <Card><CardHeader className="pb-2"><CardTitle className="text-sm">Tokens / sample</CardTitle></CardHeader><CardContent className="h-64" role="img" aria-label="Average and median tokens per sample per run"><ResponsiveContainer width="100%" height="100%"><BarChart data={comparison.tokens}><CartesianGrid strokeDasharray="3 3" stroke="var(--chart-grid)" /><XAxis dataKey="Run" stroke="var(--chart-axis)" fontSize={11} /><YAxis stroke="var(--chart-axis)" fontSize={11} /><Tooltip /><Legend /><Bar isAnimationActive={!REDUCED_MOTION} dataKey="Avg Tokens/Sample" name="Avg" fill="var(--chart-tokens)" /><Bar isAnimationActive={!REDUCED_MOTION} dataKey="Median Tokens/Sample" name="Median" fill="var(--chart-thinking)" /></BarChart></ResponsiveContainer></CardContent></Card>}
-                  {comparison.latency?.length>0 && <Card><CardHeader className="pb-2"><CardTitle className="text-sm">Speed (avg TPS)</CardTitle></CardHeader><CardContent className="h-64" role="img" aria-label="Average tokens per second per run"><ResponsiveContainer width="100%" height="100%"><BarChart data={comparison.latency}><CartesianGrid strokeDasharray="3 3" stroke="var(--chart-grid)" /><XAxis dataKey="Run" stroke="var(--chart-axis)" fontSize={11} /><YAxis stroke="var(--chart-axis)" fontSize={11} /><Tooltip /><Bar isAnimationActive={!REDUCED_MOTION} dataKey="Avg TPS" fill="var(--chart-latency-tps)" /></BarChart></ResponsiveContainer></CardContent></Card>}
-                  {comparison.latency?.length>0 && <Card><CardHeader className="pb-2"><CardTitle className="text-sm">Time to first token</CardTitle></CardHeader><CardContent className="h-64" role="img" aria-label="Average time to first token per run"><ResponsiveContainer width="100%" height="100%"><BarChart data={comparison.latency}><CartesianGrid strokeDasharray="3 3" stroke="var(--chart-grid)" /><XAxis dataKey="Run" stroke="var(--chart-axis)" fontSize={11} /><YAxis stroke="var(--chart-axis)" fontSize={11} /><Tooltip /><Bar isAnimationActive={!REDUCED_MOTION} dataKey="Avg TTFT (s)" name="Avg TTFT (s)" fill="var(--chart-latency-ttft)" /></BarChart></ResponsiveContainer></CardContent></Card>}
-                </div>
-              </div>
-          )}
-        </CardContent>
-      </Card>
+      <ComparisonPanel
+        compareIds={compareIds}
+        onCompareIdsChange={setCompareIds}
+        onCompare={handleCompare}
+        comparison={comparison}
+        comparisonData={comparisonData}
+        exportFormat={exportFormat}
+        onExport={handleExportComparison}
+      />
 
-      <Card>
-        <CardHeader><CardTitle className="text-sm">Danger zone</CardTitle></CardHeader>
-        <CardContent className="flex gap-2">
-          <Input placeholder='Type "CONFIRM" to clear all history' value={clearConfirm} onChange={e=>setClearConfirm(e.target.value)} className="h-8 text-xs" />
-          <Button variant="destructive" size="sm" onClick={handleClear} disabled={clearConfirm!=='CONFIRM'}>Clear all</Button>
-        </CardContent>
-      </Card>
+      <DangerZone
+        clearConfirm={clearConfirm}
+        onClearConfirmChange={setClearConfirm}
+        onClear={handleClear}
+      />
       </aside>
       </div>{/* ── end master–detail grid ── */}
 
       <ConfirmDialog open={deleteTarget!==null} onOpenChange={o=>{ if(!o) setDeleteTarget(null)}} onConfirm={()=>{ if(deleteTarget!==null) handleDeleteRun(deleteTarget)}} title="Delete run" description={`Delete run #${deleteTarget}? It will be removed after an 8-second grace period — you can undo from the banner.`} confirmText="Delete" />
       <ConfirmDialog open={deleteTargets!==null} onOpenChange={o=>{ if(!o) setDeleteTargets(null)}} onConfirm={()=>{ if(deleteTargets!==null) handleDeleteRuns(deleteTargets)}} title={`Delete ${deleteTargets?.length || 0} runs`} description={`Delete runs ${deleteTargets?.join(', ')}? They will be removed after an 8-second grace period — you can undo from the banner.`} confirmText="Delete" />
 
-      {/* Confirmation dialog with an inline dry-run choice. ConfirmDialog's
-          description is string-only, so this uses the same Radix primitives
-          and styling to keep the checkbox inside the (focus-trapped) dialog
-          instead of aria-hidden behind it. */}
-      <DialogPrimitive.Root open={rescoreOpen} onOpenChange={o => { if (!o) setRescoreOpen(false) }}>
-        <DialogPrimitive.Portal>
-          <DialogPrimitive.Overlay className="fixed inset-0 z-50 bg-black/60 backdrop-blur-sm" />
-          <DialogPrimitive.Content className="fixed inset-0 z-50 flex items-center justify-center">
-            <div className="w-full max-w-md mx-4 rounded-xl border border-primary/20 bg-card/95 p-6 shadow-2xl backdrop-blur-md animate-fadeInUp">
-              <DialogPrimitive.Title className="text-lg font-bold text-foreground">Rescore stored responses</DialogPrimitive.Title>
-              <DialogPrimitive.Description className="mt-2 text-sm text-muted-foreground">
-                Re-grade stored responses with current scorers, no model calls.{' '}
-                {rescorePreview?.result_count ?? 0} stored responses · mode {rescorePreview?.mode ?? '—'}.{' '}
-                {rescoreDryRun
-                  ? 'Dry run: nothing will be saved — review the counts before running for real.'
-                  : 'This updates correctness and scoring details in place.'}
-              </DialogPrimitive.Description>
-              <label className="mt-4 flex items-center gap-2 text-xs text-foreground">
-                <input
-                  type="checkbox"
-                  aria-label="Dry run first"
-                  checked={rescoreDryRun}
-                  onChange={e => setRescoreDryRun(e.target.checked)}
-                />
-                Dry run first
-              </label>
-              <div className="mt-6 flex justify-end gap-3">
-                <DialogPrimitive.Close asChild><Button variant="outline" size="sm">Cancel</Button></DialogPrimitive.Close>
-                <Button variant="destructive" size="sm" onClick={confirmRescore} loading={rescoreBusy} loadingText={rescoreDryRun ? 'Running dry run…' : 'Rescoring…'}>
-                  {rescoreDryRun ? 'Dry run' : 'Rescore'}
-                </Button>
-              </div>
-            </div>
-          </DialogPrimitive.Content>
-        </DialogPrimitive.Portal>
-      </DialogPrimitive.Root>
+      <RescoreDialog
+        open={rescoreOpen}
+        onOpenChange={setRescoreOpen}
+        preview={rescorePreview}
+        dryRun={rescoreDryRun}
+        onDryRunChange={setRescoreDryRun}
+        onConfirm={confirmRescore}
+        busy={rescoreBusy}
+      />
 
       <SampleInspectorDrawer
         open={inspected !== null}
@@ -1492,23 +1022,13 @@ export default function HistoryResultsTab({ onRerun }: { onRerun?: (model: strin
       />
 
       {pendingDelete && (
-        <div role="alert" aria-live="assertive" className="fixed bottom-4 left-4 z-50 w-[320px] rounded-xl border border-amber-400/60 dark:border-amber-700 bg-card shadow-xl text-xs p-3 flex flex-col gap-2">
-          <div className="flex items-start gap-2">
-            <span aria-hidden className="mt-0.5 text-sm leading-none text-amber-500">⚠</span>
-            <div className="min-w-0">
-              <div className="font-semibold text-amber-700 dark:text-amber-400">
-                {pendingDelete.kind === 'clear'
-                  ? 'All history pending deletion'
-                  : `${pendingDelete.ids.length} ${pendingDelete.ids.length === 1 ? 'run' : 'runs'} pending deletion`}
-              </div>
-              <div className="mt-0.5 text-muted-foreground">Server deletion in {pendingSeconds}s — undo to keep {pendingDelete.kind === 'clear' ? 'everything' : 'them'}.</div>
-            </div>
-          </div>
-          <div className="flex items-center justify-end gap-2">
-            <Button variant="outline" size="xs" onClick={undoPendingDelete}>Undo</Button>
-            <Button variant="destructive" size="xs" onClick={flushPendingDeleteNow}>Delete now ({pendingSeconds}s)</Button>
-          </div>
-        </div>
+        <PendingDeleteBar
+          kind={pendingDelete.kind}
+          count={pendingDelete.ids.length}
+          seconds={pendingSeconds}
+          onUndo={undoPendingDelete}
+          onDeleteNow={flushPendingDeleteNow}
+        />
       )}
     </div>
   )
