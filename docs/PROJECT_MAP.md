@@ -32,7 +32,7 @@
 | **Stack** | Python 3.11 (FastAPI, SQLAlchemy, httpx) · React 19 + TypeScript + Vite + Recharts · SQLite (WAL) · Docker (`benchmax-sandbox`) for code grading |
 | **Shape** | Single-process web app mounted at `http://localhost:8000` — FastAPI serves the built SPA and the REST API on one port |
 | **Repo** | `github.com/7amzaRando/BenchMax`, branch `main` |
-| **Scale** | 39 built-in benchmarks (+ user-authored custom JSON benchmarks) · 88 REST handlers in `api.py` (90 incl. health/shutdown) · 77 unique paths · 64 CLI commands · 31 MCP tools · 1,785 backend (95 files) + 282 frontend (42 files) tests · 6 frontend tabs |
+| **Scale** | 39 built-in benchmarks (+ user-authored custom JSON benchmarks) · 88 REST handlers in `api.py` (90 incl. health/shutdown) · 77 unique paths · 64 CLI commands · 31 MCP tools · 1,785 backend (95 files) + 307 frontend (44 files) tests · 6 frontend tabs |
 | **What it is NOT** | Not a training framework, not a model server, not a cloud service. |
 
 ### The 30-second mental model
@@ -327,7 +327,7 @@ flowchart TB
 ```
 
 - Served by FastAPI from `frontend/dist/` — **rebuild (`npm run build`) after any `frontend/src/` change** or the browser keeps the stale bundle.
-- Styling: Tailwind + CSS-variable themes selected in Settings (dark default, no header toggle). Tests: vitest + React Testing Library (282 tests across 42 files).
+- Styling: Tailwind + CSS-variable themes selected in Settings (dark default, no header toggle). Tests: vitest + React Testing Library (307 tests across 44 files).
 
 ---
 
@@ -418,7 +418,7 @@ Both are **single-source state** in `ops/state.py` (never redefine those globals
 | Dev run | `run.bat` → `.venv\Scripts\uvicorn backend.main:app --port 8000` | `BENCHMAX_RELOAD=1` for auto-reload |
 | Verify after edit | `.venv\Scripts\python -c "from backend.main import app"` | Fast import sanity check |
 | Backend tests | `.venv\Scripts\python -m pytest` | 1,785 tests / 95 files; Docker-marked tests skip without the image; CI gates ≥70% coverage (`fail_under = 70` in `pyproject.toml` and `--cov-fail-under=70` in the workflow) |
-| Frontend tests | `cd frontend && npm run test:coverage` | vitest + RTL, 282 tests / 42 files; coverage thresholds enforced in CI |
+| Frontend tests | `cd frontend && npm run test:coverage` | vitest + RTL, 307 tests / 44 files; coverage thresholds enforced in CI |
 
 Test counts are refreshed on release; when docs and the tree disagree, the tree wins.
 | Frontend build | `npm run build` | **Required** after any `frontend/src/` change |
@@ -507,6 +507,6 @@ C:\Main\BenchMax\
 
 ---
 
-*Generated 2026-11-16 · counts re-verified 2026-12-17 (1,785 backend tests / 95 files, 282 frontend tests / 42 files; 88 api.py handlers / 90 incl. health/shutdown; 75 unique paths in api.py / 77 incl. health/shutdown; 64 CLI commands; 31 MCP tools; 6 frontend tabs) and otherwise taken from `PROJECT_STATE.md` v3.1.0. Counts are refreshed on release; when code and this file disagree, the code wins — then update this file.*
+*Generated 2026-11-16 · counts re-verified 2026-12-17 (1,785 backend tests / 95 files, 307 frontend tests / 44 files; 88 api.py handlers / 90 incl. health/shutdown; 75 unique paths in api.py / 77 incl. health/shutdown; 64 CLI commands; 31 MCP tools; 6 frontend tabs) and otherwise taken from `PROJECT_STATE.md` v3.1.0. Counts are refreshed on release; when code and this file disagree, the code wins — then update this file.*
 
 
