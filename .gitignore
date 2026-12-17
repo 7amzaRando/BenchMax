@@ -179,3 +179,4 @@ data/gaia_attachments/
 
 # Aider-native benchmark checkouts (vendored upstream repos, not source)
 .aider-bench/
+frontend/coverage/

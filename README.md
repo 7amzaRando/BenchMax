@@ -185,7 +185,7 @@ A deeper map â€” module boundaries, run lifecycle, invariants, and sharp edges â
 .venv\Scripts\python -m pytest -q -m docker      # Docker-graded tests skip without benchmax-sandbox
 .venv\Scripts\ruff check .
 
-# Frontend (282 tests across 42 files)
+# Frontend (307 tests across 44 files)
 cd frontend
 npm test
 npx tsc --noEmit
