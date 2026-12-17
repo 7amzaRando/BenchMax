@@ -1,10 +1,13 @@
 """Tests for Epoch AI Chess Puzzles (move extraction + scoring)."""
 import asyncio
+from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
 from tests.conftest import GEN_SHAPES, make_gen
+
+FULL_PATH = Path(__file__).resolve().parents[1] / "data" / "chess_puzzles_full.json"
 
 START_FEN = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1"
 PUZZLE_FEN = "6k1/3R4/2N3p1/PpPp4/1P1r4/5r2/6K1/8 b - - 3 56"
@@ -133,6 +136,7 @@ class TestEvaluate:
 
 
 class TestDataset:
+    @pytest.mark.skipif(not FULL_PATH.exists(), reason="full chess puzzle dataset not installed")
     def test_full_has_100_puzzles(self):
         data = _bench(quick_test=False).load_dataset()
         assert len(data) == 100

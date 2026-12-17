@@ -1,11 +1,14 @@
 """Tests for MAST SCT (official parser/scorer port + benchmark wiring)."""
 import asyncio
 import json
+from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
 from tests.conftest import GEN_SHAPES, make_gen
+
+FULL_PATH = Path(__file__).resolve().parents[1] / "data" / "mast_sct_full.json"
 
 DIST = [0.0, 0.4, 0.8, 1.0, 0.2]  # expert weights for ratings -2..+2
 
@@ -145,6 +148,7 @@ class TestEvaluate:
 
 
 class TestDataset:
+    @pytest.mark.skipif(not FULL_PATH.exists(), reason="full MAST SCT dataset not installed")
     def test_full_has_174_items(self):
         data = _bench(quick_test=False).load_dataset()
         assert len(data) == 174
