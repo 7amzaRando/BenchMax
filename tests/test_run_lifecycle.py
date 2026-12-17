@@ -41,14 +41,15 @@ class TestInstantiateBenchmark:
 class TestBuildRunParams:
     def test_basic_params(self):
         from backend.operations import _build_run_params
-        params = _build_run_params(
+        from backend.ops.run_options import RunOptions
+        params = _build_run_params(RunOptions(
             api_url="http://127.0.0.1:1234/v1",
             max_tokens=4096,
-            sys_prompt="You are helpful.",
-            temp=0.7,
+            system_prompt="You are helpful.",
+            temperature=0.7,
             quick_test=True,
-            disable_rep_detection=False,
-        )
+            disable_repetition_detection=False,
+        ))
         assert params["api_url"] == "http://127.0.0.1:1234/v1"
         assert params["max_completion_tokens"] == 4096
         assert params["system_prompt"] == "You are helpful."
@@ -57,47 +58,50 @@ class TestBuildRunParams:
 
     def test_none_temp(self):
         from backend.operations import _build_run_params
-        params = _build_run_params(
+        from backend.ops.run_options import RunOptions
+        params = _build_run_params(RunOptions(
             api_url="http://127.0.0.1:1234/v1",
             max_tokens=2048,
-            sys_prompt="",
-            temp=None,
+            system_prompt="",
+            temperature=None,
             quick_test=False,
-            disable_rep_detection=False,
-        )
+            disable_repetition_detection=False,
+        ))
         assert "temperature" not in params
 
     def test_stream_opts_default(self):
         from backend.operations import _build_run_params
-        params = _build_run_params(
-            api_url="http://x/v1", max_tokens=2048, sys_prompt="",
-            temp=0.0, quick_test=False, disable_rep_detection=False,
-        )
+        from backend.ops.run_options import RunOptions
+        params = _build_run_params(RunOptions(
+            api_url="http://x/v1", max_tokens=2048, system_prompt="",
+            temperature=0.0, quick_test=False, disable_repetition_detection=False,
+        ))
         assert params["stream_timeout"] == 300.0
         assert params["stream_retries"] == 1
 
     def test_stream_opts_passthrough_and_clamp(self):
         from backend.operations import _build_run_params
-        params = _build_run_params(
-            api_url="http://x/v1", max_tokens=2048, sys_prompt="",
-            temp=0.0, quick_test=False, disable_rep_detection=False,
+        from backend.ops.run_options import RunOptions
+        params = _build_run_params(RunOptions(
+            api_url="http://x/v1", max_tokens=2048, system_prompt="",
+            temperature=0.0, quick_test=False, disable_repetition_detection=False,
             stream_timeout=120.0, stream_retries=3,
-        )
+        ))
         assert params["stream_timeout"] == 120.0
         assert params["stream_retries"] == 3
         # Out-of-range and garbage clamp to bounds/defaults, never crash.
-        params = _build_run_params(
-            api_url="http://x/v1", max_tokens=2048, sys_prompt="",
-            temp=0.0, quick_test=False, disable_rep_detection=False,
+        params = _build_run_params(RunOptions(
+            api_url="http://x/v1", max_tokens=2048, system_prompt="",
+            temperature=0.0, quick_test=False, disable_repetition_detection=False,
             stream_timeout=99999, stream_retries=99,
-        )
+        ))
         assert params["stream_timeout"] == 3600.0
         assert params["stream_retries"] == 5
-        params = _build_run_params(
-            api_url="http://x/v1", max_tokens=2048, sys_prompt="",
-            temp=0.0, quick_test=False, disable_rep_detection=False,
+        params = _build_run_params(RunOptions(
+            api_url="http://x/v1", max_tokens=2048, system_prompt="",
+            temperature=0.0, quick_test=False, disable_repetition_detection=False,
             stream_timeout="garbage", stream_retries=-2,
-        )
+        ))
         assert params["stream_timeout"] == 300.0
         assert params["stream_retries"] == 0
 

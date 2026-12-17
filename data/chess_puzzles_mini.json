@@ -1,0 +1,32 @@
+[
+  {
+    "task_id": "chess/1",
+    "fen": "6k1/3R4/2N3p1/PpPp4/1P1r4/5r2/6K1/8 b - - 3 56",
+    "best_move": "d4d3",
+    "side_to_move": "black"
+  },
+  {
+    "task_id": "chess/21",
+    "fen": "rn1qk2r/1B2pp2/2p5/p4p1p/N1pb1Pn1/N5P1/PP5P/R1BQK2R w KQq - 0 15",
+    "best_move": "a3c2",
+    "side_to_move": "white"
+  },
+  {
+    "task_id": "chess/41",
+    "fen": "r6k/1p2p2p/3p1ppn/q7/P2NP1b1/1Br2NQP/1n3PP1/R4RK1 b - - 1 25",
+    "best_move": "g4f3",
+    "side_to_move": "black"
+  },
+  {
+    "task_id": "chess/61",
+    "fen": "4rk1r/3p2p1/pp3p2/2p5/1PP1bq1N/B2P1Nb1/P5B1/1RQ2R1K b - - 2 24",
+    "best_move": "h8h4",
+    "side_to_move": "black"
+  },
+  {
+    "task_id": "chess/81",
+    "fen": "3r4/3qp1bk/5Bpp/1Np2p2/1nQ2P2/4P3/5KbP/1R1B2R1 b - - 0 25",
+    "best_move": "g2d5",
+    "side_to_move": "black"
+  }
+]

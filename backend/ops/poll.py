@@ -5,8 +5,11 @@ the SQL stats/progress helpers; stats re-exports ``poll`` lazily so
 ``from backend.ops.stats import poll`` keeps working without an import cycle.
 """
 
+import asyncio
+import json
 import logging
 import time
+from typing import Callable
 
 import pandas as pd
 
@@ -33,18 +36,38 @@ from backend.ops.stats import (
 logger = logging.getLogger(__name__)
 
 
+def _diag_history_enabled() -> bool:
+    """Whether the telemetry ring buffer has a consumer.
+
+    Only ``GET /api/diag/telemetry`` reads it, and that endpoint is registered
+    only when ``backend.main.ENABLE_DIAG`` is on (default: off). Imported
+    lazily to avoid an import cycle; any failure means "off" because the
+    buffer is diagnostic-only.
+    """
+    try:
+        from backend.main import ENABLE_DIAG
+        return bool(ENABLE_DIAG)
+    except Exception:
+        return False
+
+
 def _update_telemetry_history() -> tuple[dict, float, float]:
     """Append a smoothed telemetry sample to the history ring buffer.
 
     EMA state lives in the module-level `_ema_state` dict so smoothing
     survives across API calls (the previous parameter-passing approach
     discarded the smoothed values on every call, making the EMA inert).
+
+    When the diag endpoint is disabled nothing ever reads the ring buffer or
+    the EMA, so both are skipped (the raw metrics are still returned).
     """
     # Read through the stats module binding so existing patch paths
     # (backend.ops.stats.get_system_metrics) keep working unchanged.
     metrics = _stats.get_system_metrics()
     raw_cpu = metrics.get("cpu_percent", 0.0)
     raw_gpu = metrics.get("gpu_load", 0.0)
+    if not _diag_history_enabled():
+        return metrics, raw_cpu, raw_gpu
     # Single lock acquisition (threading.Lock is NOT re-entrant): the ring
     # cap is done inline rather than via a helper taking this same lock,
     # which would deadlock here.
@@ -131,6 +154,42 @@ def build_poll_payload(result: dict):
     }
 
 
+def poll_event_stream(
+    active_run_id: int | None,
+    *,
+    poll_fn: Callable[[int | None], dict],
+    build_payload_fn: Callable[[dict], dict],
+    serialize_fn: Callable[[dict], dict] = lambda payload: payload,
+    interval_sec: float = 3.0,
+):
+    """Yield the ``GET /api/poll/stream`` SSE frames (retry hint + 3s updates).
+
+    The router injects ``poll``, ``build_poll_payload`` and
+    ``sanitize_for_json``: this module must not import the API layer (which
+    imports poll itself), and keeping the functions as arguments preserves the
+    router-level patch targets the stream tests rely on.
+    """
+
+    async def gen():
+        yield "retry: 3000\n\n"
+        while True:
+            try:
+                result = await asyncio.to_thread(poll_fn, active_run_id)
+                payload = build_payload_fn(result)
+                # Match GET /api/poll: NaN/Inf from external telemetry must
+                # become 0.0 before serialization (allow_nan=False rejects them).
+                data = json.dumps(serialize_fn(payload), allow_nan=False)
+                yield f"data: {data}\n\n"
+            except asyncio.CancelledError:
+                break
+            except Exception:
+                logger.exception("poll/stream iteration failed")
+                yield 'event: error\ndata: {"error":"poll failed"}\n\n'
+            await asyncio.sleep(interval_sec)
+
+    return gen()
+
+
 def poll(active_run_id: int | None = None) -> dict:
     """Returns telemetry + run_progress + batch_progress. GPU/PowerShell telemetry cached with 2s TTL; CPU/RAM always fresh. When a batch run completes and another is PENDING, fires active_run_override to show its live progress."""
     metrics, _, _ = _update_telemetry_history()
@@ -150,11 +209,14 @@ def poll(active_run_id: int | None = None) -> dict:
         # the SQL aggregate when the run has no live stats (legacy/terminal).
         stats = None
         try:
-            from backend.ops.state import get_live_stats
             _ls = get_live_stats(run.id)
             if _ls is not None and _ls.get("total", 0) > 0:
                 stats = live_stats_to_display(_ls)
         except Exception:
+            # A malformed live-stats snapshot must not break the poll, but it
+            # is a bug worth seeing in the log before falling back to SQL.
+            logger.debug("live stats unavailable for run %s — falling back to SQL",
+                         run.id, exc_info=True)
             stats = None
         if stats is None:
             stats = _compute_run_stats_sql(db, run.id)
@@ -170,12 +232,7 @@ def poll(active_run_id: int | None = None) -> dict:
         run_prog["anti_loop"] = _anti_loop_for_poll(run, db)
         # Mid-run Docker-loss wait: surface it in the structured payload and
         # in the status line the UI already renders, so the pause is visible.
-        docker_wait = None
-        try:
-            from backend.ops.state import get_docker_wait
-            docker_wait = get_docker_wait(run.id)
-        except Exception:
-            docker_wait = None
+        docker_wait = _state.get_docker_wait(run.id)
         run_prog["docker_wait"] = docker_wait
         if docker_wait:
             msg = docker_wait.get("message", "Waiting for Docker")
@@ -193,6 +250,23 @@ def poll(active_run_id: int | None = None) -> dict:
     active_runs: list[dict] = []
     docker_notice = None
     bid, bst = _state.get_active_batch()
+
+    # Resume-queue snapshot — queued resumes are intentionally invisible in run
+    # history, so the poll payload is the one place the UI can show them (with a
+    # cancel affordance) without a separate fetch. The in-memory mirror is
+    # checked first: it is empty on the common tick, so list_queued_resumes()
+    # (which opens the persisted queue in the DB) only runs when something is
+    # actually queued. Read BEFORE the session below so the queue lock is never
+    # taken while holding a DB connection (lock order: queue locks -> DB).
+    resume_queue: list[dict] = []
+    try:
+        with _state._resume_queue_lock:
+            queued = bool(_state._resume_queue)
+        if queued:
+            from backend.ops.lifecycle import list_queued_resumes
+            resume_queue = list_queued_resumes()
+    except Exception:
+        logger.debug("resume-queue snapshot failed", exc_info=True)
 
     # Use a single DB session for all queries
     with get_db() as db:
@@ -232,17 +306,7 @@ def poll(active_run_id: int | None = None) -> dict:
                         _ls = get_live_stats(r.id)
                         if _ls is not None and _ls.get("total", 0) > 0:
                             stats = live_stats_to_display(_ls)
-                    rows.append({
-                        "Run ID": r.id,
-                        "Benchmark": r.benchmark_name,
-                        "Status": r.status,
-                        "Correct": stats["correct"],
-                        "Total": stats["total"],
-                        "Accuracy": f"{stats['accuracy']}%" if stats["total"] else "0%",
-                        "Avg TPS": stats["avg_tps"],
-                        "Avg TTFT": f"{stats['avg_ttft']}s" if stats["avg_ttft"] else "0s",
-                        "Total Tokens": stats["total_tk"],
-                    })
+                    rows.append(_stats._batch_summary_row(r, stats))
                 batch_summary_df = pd.DataFrame(rows) if rows else pd.DataFrame()
 
             # active_run_override: if active run is done but batch continues
@@ -277,16 +341,6 @@ def poll(active_run_id: int | None = None) -> dict:
                 })
         except Exception:
             active_runs = []
-        # Resume-queue snapshot — queued resumes are intentionally invisible
-        # in run history, so the poll payload is the one place the UI can
-        # show them (with a cancel affordance) without a separate fetch.
-        try:
-            from backend.ops.lifecycle import list_queued_resumes
-            resume_queue = list_queued_resumes()
-        except Exception:
-            logger.debug("resume-queue snapshot failed", exc_info=True)
-            resume_queue = []
-
         # Latest Docker-aborted run: the UI turns this into a dismissible
         # popup explaining why a benchmark stopped. Dismissal is per run id
         # on the client, so the same notice never nags twice.

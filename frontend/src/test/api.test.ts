@@ -1,7 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { deleteRuns, health, pollStreamUrl, updateRunNotes, downloadAuthorized, getRunSampleDetail, getSchedule } from '@/lib/api'
 
-// Tests the REAL fetchJson layer in lib/api.ts (no '@/lib/api' mock here).
+// Tests the REAL fetchJson layer in lib/api/http.ts (no '@/lib/api' mock here).
 // Regression context: fetchJson must merge caller headers AFTER the default
 // ({ 'Content-Type': 'application/json', ...options?.headers }) so a
 // caller-supplied header (e.g. Authorization) survives. updateRunNotes is the
@@ -95,6 +95,7 @@ describe('downloadAuthorized', () => {
 
   beforeEach(() => {
     localStorage.clear()
+    sessionStorage.clear()
     clicked = []
     URL.createObjectURL = vi.fn(() => 'blob:mock-url') as typeof URL.createObjectURL
     URL.revokeObjectURL = vi.fn() as typeof URL.revokeObjectURL
@@ -110,7 +111,7 @@ describe('downloadAuthorized', () => {
   })
 
   it('sends the LAN Bearer token and honours the server filename', async () => {
-    localStorage.setItem('bm_lan_token', 'tok-123')
+    sessionStorage.setItem('bm_lan_token', 'tok-123')
     fetchMock.mockResolvedValue(new Response('a,b\n1,2', {
       status: 200,
       headers: { 'Content-Disposition': 'attachment; filename="history.csv"' },
@@ -125,6 +126,18 @@ describe('downloadAuthorized', () => {
     expect(clicked).toHaveLength(1)
     expect(clicked[0].download).toBe('history.csv')
     expect(clicked[0].href).toBe('blob:mock-url')
+  })
+
+  it('migrates a legacy localStorage token into sessionStorage once', async () => {
+    localStorage.setItem('bm_lan_token', 'legacy-tok')
+    fetchMock.mockResolvedValue(new Response('{}', { status: 200 }))
+
+    await downloadAuthorized('/export/history?format=JSON', 'history.json')
+
+    const [, init] = fetchMock.mock.calls[0] as [string, RequestInit]
+    expect((init.headers as Record<string, string>)['Authorization']).toBe('Bearer legacy-tok')
+    expect(sessionStorage.getItem('bm_lan_token')).toBe('legacy-tok')
+    expect(localStorage.getItem('bm_lan_token')).toBeNull()
   })
 
   it('falls back to the provided filename when the server sends none', async () => {

@@ -2,7 +2,7 @@ import * as DialogPrimitive from '@radix-ui/react-dialog'
 import type { RescorePreview } from '@/lib/api'
 import { Button } from '@/components/ui/button'
 
-export interface RescoreDialogProps {
+interface RescoreDialogProps {
   open: boolean
   onOpenChange: (open: boolean) => void
   preview: RescorePreview | null

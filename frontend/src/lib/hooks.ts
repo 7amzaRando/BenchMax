@@ -3,7 +3,7 @@ import * as api from './api'
 import type { HardwareMetrics, PollResponse } from './api'
 import { useAppDispatch, useAppSelector, useAppStore } from './context'
 import { isDarkTheme, THEME_STORAGE_KEY, LAST_DARK_KEY, LAST_LIGHT_KEY } from './themes'
-import { useToast } from '@/components/ui/toast-provider'
+import { useToast } from './toast'
 
 type ToastFn = (message: { title?: string; description?: string; variant?: 'default' | 'success' | 'error' | 'warning' }) => void
 
@@ -15,7 +15,7 @@ function sanitizeStatusMd(s: string): string {
 const ACTIVE_RUN_STATUSES = /^(RUNNING|PAUSED|PENDING|QUEUED)$/
 const TERMINAL_RUN_STATUSES = /^(COMPLETED|FAILED|HALTED)$/
 /** Dedupe sets only need to remember recent terminal events — never grow forever. */
-export const NOTIFY_DEDUPE_MAX = 200
+const NOTIFY_DEDUPE_MAX = 200
 
 function addCapped(set: Set<string>, key: string) {
   set.add(key)
@@ -26,7 +26,7 @@ function addCapped(set: Set<string>, key: string) {
 }
 
 /** One hardware-history point from either telemetry source (SSE tick or REST). */
-export function hardwareTickFromMetrics(m: HardwareMetrics) {
+function hardwareTickFromMetrics(m: HardwareMetrics) {
   return {
     cpu: m.cpu_percent || 0,
     ram: m.ram_percent || 0,

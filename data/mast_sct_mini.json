@@ -1,0 +1,82 @@
+[
+  {
+    "task_id": "sct/1",
+    "item_id": "1",
+    "scenario": "A 66-year-old male is in hospital for an elective total hip replacement. He is 1 day post-op. During the night the patient complains of shortness of breath of 1 hour in duration. He has a past medical history of COPD and heart failure. His respiratory rate is 24 and O2 saturation is 93% on 10L of O2 via a non-rebreather mask. He has a temperature of 37.5\u00cb\u009aC.",
+    "hypothesis": "If you were thinking of: Ordering a blood culture",
+    "new_information": "And then you find: He has diffuse coarse crackles in both lungs",
+    "source": "Adelaide SCT",
+    "source_short": "Adelaide SCT",
+    "expert_distribution": [
+      0.0,
+      0.4,
+      0.8,
+      1.0,
+      0.2
+    ]
+  },
+  {
+    "task_id": "sct/2",
+    "item_id": "2",
+    "scenario": "A 66-year-old male is in hospital for an elective total hip replacement. He is 1 day post-op. During the night the patient complains of shortness of breath of 1 hour in duration. He has a past medical history of COPD and heart failure. His respiratory rate is 24 and O2 saturation is 93% on 10L of O2 via a non-rebreather mask. He has a temperature of 37.5\u00cb\u009aC.",
+    "hypothesis": "If you were thinking of: Ordering a CTPA",
+    "new_information": "And then you find: CXR demonstrates no abnormalities",
+    "source": "Adelaide SCT",
+    "source_short": "Adelaide SCT",
+    "expert_distribution": [
+      0.0,
+      0.0,
+      0.8,
+      0.6,
+      1.0
+    ]
+  },
+  {
+    "task_id": "sct/3",
+    "item_id": "3",
+    "scenario": "A 67-year-old female is brought to the emergency department after a witnessed unconscious collapse. She reports that she was walking up a hill when she began to feel dizzy before \u00e2\u0080\u009cblacking out\u00e2\u0080\u009d and awakening on the ground. Her friend who witnessed the collapse reports observing that she lost consciousness for \u00e2\u0080\u009ca few seconds\u00e2\u0080\u009d, during which she \u00e2\u0080\u009cmade a few jerking movements\u00e2\u0080\u009d.",
+    "hypothesis": "If you were thinking of: Ordering an EEG",
+    "new_information": "And then you find: Her friend reports the patient went very pale before losing consciousness",
+    "source": "Adelaide SCT",
+    "source_short": "Adelaide SCT",
+    "expert_distribution": [
+      0.0,
+      1.0,
+      0.2,
+      0.0,
+      0.0
+    ]
+  },
+  {
+    "task_id": "sct/287",
+    "item_id": "287",
+    "scenario": "You are called to the newborn nursery by the labor and delivery nurse to examine a newborn infant with abnormal tone, dysmorphic facial features and a heart murmur.",
+    "hypothesis": "If you were considering a diagnosis of:   Trisomy 21",
+    "new_information": "And then you find: Epicanthal folds",
+    "source": "Open Medical SCT",
+    "source_short": "Open Medical SCT",
+    "expert_distribution": [
+      0.0,
+      0.0,
+      0.0,
+      4.0,
+      7.0
+    ]
+  },
+  {
+    "task_id": "sct/288",
+    "item_id": "288",
+    "scenario": "You are called to the newborn nursery by the labor and delivery nurse to examine a newborn infant with abnormal tone, dysmorphic facial features and a heart murmur.",
+    "hypothesis": "If you were considering a diagnosis of:   Prenatal Alcohol Exposure",
+    "new_information": "And then you find: A smooth philtrum",
+    "source": "Open Medical SCT",
+    "source_short": "Open Medical SCT",
+    "expert_distribution": [
+      0.0,
+      0.0,
+      0.0,
+      3.0,
+      8.0
+    ]
+  }
+]

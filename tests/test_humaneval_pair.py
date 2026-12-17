@@ -17,6 +17,7 @@ from backend.benchmarks.humaneval import HumanEvalBenchmark
 from backend.benchmarks.humaneval_plus import HumanEvalPlusBenchmark
 from backend.ops import bench as bench_ops
 from backend.ops import lifecycle
+from backend.ops.run_options import RunOptions
 
 
 TOKEN = "test-pair-token"
@@ -398,7 +399,10 @@ class TestChainSkipsUnavailableCompanion:
                 primary.status = "HALTED"
                 db.commit()
 
-            lifecycle._chain_batch([secondary_id], "url", "", 0.0, 10, "", True, None)
+            lifecycle._chain_batch(
+                [secondary_id],
+                RunOptions(api_url="url", temperature=0.0, max_tokens=10,
+                           quick_test=True))
 
             with get_db() as db:
                 secondary = db.query(Run).filter(Run.id == secondary_id).first()
@@ -426,7 +430,7 @@ class TestTriggerPairedRuns:
              patch.object(lifecycle, "_drain_resume_queue", return_value=[100]), \
              patch.object(lifecycle._state, "get_active_batch", return_value=(None, None)):
             run_id, msg = lifecycle.trigger_run(
-                "model", "HumanEval+", "url", quick_test=True)
+                "model", "HumanEval+", RunOptions(api_url="url", quick_test=True))
 
         assert run_id == 100
         assert [r[0] for r in rows] == ["HumanEval+", "HumanEval"]
@@ -455,7 +459,8 @@ class TestTriggerPairedRuns:
              patch.object(lifecycle, "_enqueue_request", return_value=0), \
              patch.object(lifecycle, "_drain_resume_queue", return_value=[7]), \
              patch.object(lifecycle._state, "get_active_batch", return_value=(None, None)):
-            run_id, _ = lifecycle.trigger_run("model", "MMLU-Pro", "url")
+            run_id, _ = lifecycle.trigger_run(
+                "model", "MMLU-Pro", RunOptions(api_url="url"))
 
         assert run_id == 7
         assert len(rows) == 1

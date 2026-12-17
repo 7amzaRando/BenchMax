@@ -20,22 +20,61 @@ Coverage map (which modules each test file covers):
 - test_database.py ....... backend/database.py (models, params JSON, migrations)
 - test_telemetry.py ...... backend/telemetry/monitor.py (sanitize, cache, metrics shape)
 - test_bfcl_checker.py ... backend/sandbox/bfcl_checker.py (AST single/parallel/multiple)
-- test_benchmark_smoke.py  all 30 benchmark registrations (dataset + evaluate_sample shape)
+- test_benchmark_smoke.py  all 39 benchmark registrations (dataset + evaluate_sample shape)
 - test_ops_extended.py ... backend/operations.py (pause/halt/resume/delete/export/diff),
                            backend/benchmarks/base.py + multi_turn_base.py loops
 """
+import subprocess
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+
+_docker_probe_cache: dict = {}
+
+
+@pytest.fixture(scope="session")
+def docker_image_available() -> bool:
+    """True when the benchmax-sandbox Docker image is built locally.
+
+    Probed at most once per session with a plain ``docker image inspect``
+    subprocess (never at import/collection time).
+    """
+    if "value" not in _docker_probe_cache:
+        try:
+            result = subprocess.run(
+                ["docker", "image", "inspect", "benchmax-sandbox:latest"],
+                capture_output=True, timeout=10,
+            )
+            _docker_probe_cache["value"] = result.returncode == 0
+        except Exception:
+            _docker_probe_cache["value"] = False
+    return _docker_probe_cache["value"]
+
+
+@pytest.fixture(autouse=True)
+def _skip_without_docker(request):
+    """Skip ``@pytest.mark.docker`` tests when the sandbox image is missing.
+
+    Single source for the four per-file copies of this guard. The probe is
+    resolved lazily, only for docker-marked tests, so ordinary test files
+    never pay for it.
+    """
+    if request.node.get_closest_marker("docker") is None:
+        return
+    if not request.getfixturevalue("docker_image_available"):
+        pytest.skip("benchmax-sandbox Docker image not built")
+
 
 @pytest.fixture(scope="session", autouse=True)
 def _isolated_test_db(tmp_path_factory):
     """Redirect backend.database.SessionLocal to a tmp SQLite file.
 
-    backend.main imports init_db() at import time (production DB); every
-    test-time get_db() call looks up SessionLocal as a module global, so
-    patching it here steers ALL backend code (api.py, operations.py,
-    benchmarks) to the tmp DB without touching production code.
+    backend.main calls init_db() from its app lifespan (startup), not at
+    import time, so importing the app in tests never touches the production
+    DB. Every test-time get_db() call looks up SessionLocal as a module
+    global, so patching it here steers ALL backend code (api.py,
+    operations.py, benchmarks) to the tmp DB without touching production
+    code.
     """
     import backend.database as dbmod
     from sqlalchemy import create_engine

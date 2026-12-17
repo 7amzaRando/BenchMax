@@ -6,7 +6,6 @@ import { Badge } from '@/components/ui/badge'
 import { CopyButton } from '@/components/ui/copy-button'
 import { LineChart, Line, BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer, Legend } from 'recharts'
 import * as api from '@/lib/api'
-import { BENCHMARK_COUNT } from '@/lib/version'
 import { useAppDispatch, useAppSelector } from '@/lib/context'
 import { REDUCED_MOTION } from '@/lib/motion'
 import { LoadingState } from '@/components/ui/loading-state'
@@ -32,6 +31,7 @@ const COLS: { key: keyof api.LeaderboardEntry; label: string; sortable: boolean 
 export default function LeaderboardTab({ onDelete }: { onDelete?: () => void }) {
   const dispatch = useAppDispatch()
   const historyRefreshKey = useAppSelector(s => s.historyRefreshKey)
+  const benchmarkCount = useAppSelector(s => s.benchmarkCount)
   const [entries, setEntries] = useState<api.LeaderboardEntry[]>([])
   const [sortCol, setSortCol] = useState<keyof api.LeaderboardEntry>('Accuracy')
   const [sortDir, setSortDir] = useState<'asc'|'desc'>('desc')
@@ -111,7 +111,7 @@ export default function LeaderboardTab({ onDelete }: { onDelete?: () => void }) 
         </div>
         <div className="ml-auto flex items-center gap-2">
           <Badge variant="soft">{entries.length} entries</Badge>
-          <Badge variant="outline" className="hidden sm:inline-flex font-mono">{BENCHMARK_COUNT} benchmarks</Badge>
+          <Badge variant="outline" className="hidden sm:inline-flex font-mono">{benchmarkCount ?? '…'} benchmarks</Badge>
         </div>
       </div>
 

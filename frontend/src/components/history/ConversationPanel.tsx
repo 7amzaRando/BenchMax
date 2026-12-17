@@ -3,13 +3,13 @@ import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { ConversationViewer, TurnCharts } from '@/components/TurnCharts'
 
-export interface ConversationState {
+interface ConversationState {
   turns: TurnMessage[]
   assistantTurns: TurnMessage[]
   parseError: boolean
 }
 
-export interface ConversationPanelProps {
+interface ConversationPanelProps {
   conversation: ConversationState | null
   selectedTask: string
   showConversation: boolean

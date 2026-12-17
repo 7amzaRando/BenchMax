@@ -18,7 +18,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 
 import _atomic_io  # noqa: E402
-from backend.ops import datasets as ds  # noqa: E402
+from backend.ops import dataset_install as ds  # noqa: E402
 from backend.ops import secrets as secret_store  # noqa: E402
 from backend.ops import webhooks as wh  # noqa: E402
 

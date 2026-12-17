@@ -3,10 +3,15 @@
 Why this module exists (architecture audit M6): ``backend/operations.py``
 control-plane functions historically returned plain strings
 (``"Run not found."``, ``"Cannot pause …"``), so the API layer could only
-return HTTP 200 with error text. New code raises these typed errors;
-``backend/api.py`` maps them to HTTP status codes (404/409/400), while the
-legacy string-returning functions are kept for back-compat and translated
-by message content at the API boundary.
+return HTTP 200 with error text. Service code now raises these typed errors;
+``backend/api.py`` maps them to HTTP status codes (404/409/400) through
+``handle_api_errors``/``_map_service_error``.
+
+Migration status (2026-12-15): ``cancel_queued_resume``,
+``move_queued_resume``, ``retry_failed_samples``, ``update_run_notes`` and
+``pause_run`` / ``resume_run`` / ``halt_run`` all raise typed errors. The
+string classifier that used to decode legacy prose at the API boundary is
+gone; success paths still return their human-readable status strings.
 """
 
 
@@ -48,7 +53,12 @@ class NothingToExportError(BenchMaxError):
 
 
 class RunControlError(BenchMaxError):
-    """Unexpected control-plane outcome (maps to HTTP 500 via the API decorator)."""
+    """Unexpected control-plane failure (maps to HTTP 500).
+
+    Run-control helpers wrap unexpected exceptions in this class after
+    logging them, so the API still answers with the generic 500 instead of
+    leaking raw exception text.
+    """
 
 
 class ScheduleNotFoundError(BenchMaxError, ValueError):
@@ -64,38 +74,3 @@ class ScheduleStateError(BenchMaxError):
 
     def __init__(self, message: str) -> None:
         super().__init__(message)
-
-
-def normalize_run_control_result(result, run_id=None) -> str:
-    """Normalize a run-control outcome to a success string, or raise a typed error.
-
-    Run-control helpers historically returned prose strings ("Run not found.",
-    "Cannot pause — status is …", "Run 12 paused."). They are being migrated to
-    raise the typed errors above. This helper accepts BOTH shapes so the API
-    boundary can map either form to 404/409/500 without decoding prose itself:
-
-    * a typed exception (raised or returned) is re-raised as-is;
-    * a legacy status string is converted to ``RunNotFoundError`` /
-      ``RunStateError`` / ``RunControlError``;
-    * a successful legacy status string is returned unchanged.
-
-    When lifecycle.py finishes its migration, callers only need to pass the
-    exception through — the same API mapping continues to work.
-    """
-    if isinstance(result, BenchMaxError):
-        raise result
-    if isinstance(result, Exception):
-        raise result
-    if not isinstance(result, str):
-        raise RunControlError(
-            f"Unexpected run-control result for run {run_id}: {result!r}"
-        )
-    text = result.strip()
-    if text == "Run not found.":
-        raise RunNotFoundError(run_id)
-    if text.startswith("Cannot ") or "could not resume" in text.lower():
-        raise RunStateError(text)
-    if text.startswith("Run "):
-        return result
-    # Unknown prose means the service hit an unexpected failure — never a 200.
-    raise RunControlError(text or f"Empty run-control result for run {run_id}")

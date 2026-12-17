@@ -107,10 +107,11 @@ def test_dpapi_roundtrip_or_graceful_fallback():
 
 def test_legacy_plaintext_hf_token_read(tmp_path, monkeypatch):
     from backend.ops import datasets as ds
+    from backend.ops import dataset_install
 
     fake = tmp_path / ".hf_token"
     fake.write_text("legacy_token_abc", encoding="utf-8")
-    monkeypatch.setattr(ds, "HF_TOKEN_FILE", fake)
+    monkeypatch.setattr(dataset_install, "HF_TOKEN_FILE", fake)
     assert ds._load_hf_token() == "legacy_token_abc"
 
 

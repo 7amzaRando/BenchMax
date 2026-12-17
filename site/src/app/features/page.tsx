@@ -9,13 +9,13 @@ import { providers } from '@/lib/providers-data'
 
 export const metadata: Metadata = {
   title: 'Features',
-  description: 'What BenchMax can do: 36 benchmarks, 8 providers, safe code testing, live results, batch runs, and more.',
+  description: 'What BenchMax can do: 39 benchmarks, 8 providers, safe code testing, live results, batch runs, and more.',
 }
 
 const SECTIONS = [
   {
     icon: Layers,
-    title: '36 benchmarks in 12 categories',
+    title: '39 benchmarks in 12 categories',
     description: 'One place to test every skill that matters: coding, knowledge, math, reasoning, following instructions, safety, tool use, vision, long documents, truthfulness, speed, and overall ability.',
     highlights: [
       'Coding: Python tasks, real-world projects, and editing across 6 languages',

@@ -53,6 +53,43 @@ class TestMMLUProBenchmark:
         result = _run_async(bench.evaluate_sample(sample, {"temperature": 0.0, "max_completion_tokens": 100}, "test"))
         assert result["correct"] is False
 
+    def test_scoring_details_persisted_to_real_db(self):
+        """evaluate_sample → Result row round-trip on the real test DB session.
+
+        Uses the conftest-isolated SQLite session instead of MagicMock, so the
+        scoring_details JSON column is actually serialized and read back.
+        """
+        import json
+        from backend.benchmarks.mmlu_pro import MMLUProBenchmark
+        from backend.database import Result, Run, get_db
+
+        client = MagicMock()
+        client.generate_completion = AsyncMock(return_value=_mock_gen("B"))
+        sample = {"task_id": "mmlu/db-0", "question": "What is 2+2?",
+                  "options": ["A. 3", "B. 4", "C. 5", "D. 6"],
+                  "answer": "B", "category": "math"}
+        params = {"temperature": 0.0, "max_completion_tokens": 100}
+
+        with get_db() as db:
+            run = Run(model_name="test-model", benchmark_name="MMLU-Pro",
+                      status="RUNNING", total_samples=1, current_index=0,
+                      parameters=json.dumps(params))
+            db.add(run)
+            db.commit()
+            db.refresh(run)
+
+            bench = MMLUProBenchmark(db, client, quick_test=True)
+            result = _run_async(bench.evaluate_sample(sample, params, "test-model"))
+            db.add(bench._result_to_record(run.id, sample, 0, result, params))
+            db.commit()
+
+            stored = db.query(Result).filter(Result.run_id == run.id).one()
+            assert stored.task_id == "mmlu/db-0"
+            assert stored.correct is True
+            assert stored.tps == 50.0
+            details = json.loads(stored.scoring_details)
+            assert details["category"] == "math"
+
 
 # ── HumanEval (code execution) ────────────────────────────────────
 

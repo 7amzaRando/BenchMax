@@ -15,29 +15,36 @@ from backend.benchmarks.multi_turn_base import (
     _TurnRunState,
 )
 from backend.ops import lifecycle, modelqueue
+from backend.ops.run_options import RunOptions
 
 
 class TestModelQueueInvariants:
     def test_public_start_model_queue_signature_unchanged(self):
         assert list(inspect.signature(modelqueue.start_model_queue).parameters) == [
-            "model_benchmarks", "api_url", "api_key", "temp", "max_tokens",
-            "sys_prompt", "quick_test", "disable_rep_detection", "context_length",
-            "stream_timeout", "stream_retries",
+            "model_benchmarks", "options",
         ]
 
     def test_positional_worker_entry_builds_config(self):
         seen = {}
+        options = RunOptions(
+            api_url="url", api_key="key", temperature=0.5, max_tokens=99,
+            system_prompt="sp", quick_test=True, disable_repetition_detection=True,
+            context_length=4096, stream_timeout=30, stream_retries=2,
+        )
         with patch.object(modelqueue, "_run_model_queue_worker",
                           side_effect=lambda cfg: seen.setdefault("cfg", cfg)):
             modelqueue._run_model_queue_in_thread(
-                "q", [("m", ["MMLU-Pro"])], "url", "key", 0.5, 99, "sp", True,
-                True, 4096, 30, 2,
+                "q", [("m", ["MMLU-Pro"])], options,
             )
         cfg = seen["cfg"]
         assert isinstance(cfg, modelqueue._QueueConfig)
-        assert (cfg.queue_id, cfg.api_url, cfg.api_key, cfg.temp, cfg.max_tokens,
-                cfg.sys_prompt, cfg.quick_test, cfg.disable_rep_detection,
-                cfg.context_length, cfg.stream_timeout, cfg.stream_retries) == (
+        assert cfg.options is options
+        assert (cfg.queue_id, cfg.options.api_url, cfg.options.api_key,
+                cfg.options.temperature, cfg.options.max_tokens,
+                cfg.options.system_prompt, cfg.options.quick_test,
+                cfg.options.disable_repetition_detection,
+                cfg.options.context_length, cfg.options.stream_timeout,
+                cfg.options.stream_retries) == (
             "q", "url", "key", 0.5, 99, "sp", True, True, 4096, 30, 2,
         )
         assert cfg.model_benchmarks == [("m", ["MMLU-Pro"])]
@@ -53,14 +60,14 @@ class TestModelQueueInvariants:
              patch.object(modelqueue._state, "model_queue_is_live", return_value=False), \
              patch.object(modelqueue.threading, "Thread") as fake_thread:
             qid, _msg = modelqueue.start_model_queue(
-                [("m", ["MMLU-Pro"])], "url", quick_test=True)
+                [("m", ["MMLU-Pro"])], RunOptions(api_url="url", quick_test=True))
         assert qid
         kwargs = fake_thread.call_args.kwargs
         # The worker now takes one config snapshot (persisted before start).
         assert kwargs["target"] is modelqueue._run_model_queue_worker
         cfg = kwargs["args"][0]
         assert isinstance(cfg, modelqueue._QueueConfig)
-        assert cfg.queue_id == qid and cfg.quick_test is True
+        assert cfg.queue_id == qid and cfg.options.quick_test is True
         assert cfg.model_benchmarks == [("m", ["MMLU-Pro"])]
 
 
@@ -137,24 +144,22 @@ class TestMultiTurnInvariants:
 class TestLifecycleInvariants:
     def test_public_signatures_unchanged(self):
         expected = {
-            "trigger_run": ["selected_model", "benchmark_name", "api_url", "api_key",
-                            "temp", "max_tokens", "sys_prompt", "quick_test",
-                            "disable_rep_detection", "context_length",
-                            "stream_timeout", "stream_retries"],
-            "start_batch": ["selected_model", "selected_benchmarks", "api_url", "api_key",
-                            "temp", "max_tokens", "sys_prompt", "quick_test",
-                            "disable_rep_detection", "context_length",
-                            "stream_timeout", "stream_retries"],
-            "resume_run": ["run_id", "api_url", "api_key", "temp", "max_tokens",
-                           "sys_prompt", "quick_test", "disable_rep_detection",
-                           "context_length", "stream_timeout", "stream_retries"],
+            # The ~10-field option block is now one RunOptions carrier
+            # (trigger_run also accepts the legacy keyword spellings until its
+            # in-tree callers migrate).
+            "trigger_run": ["selected_model", "benchmark_name", "options",
+                            "legacy_options"],
+            "start_batch": ["selected_model", "selected_benchmarks", "options"],
+            "resume_run": ["run_id", "options"],
         }
         for name, params in expected.items():
             assert list(inspect.signature(getattr(lifecycle, name)).parameters) == params
 
     def test_request_entry_shape_unchanged(self):
         request = lifecycle._RunRequest(
-            "url", "key", 0.0, 10, "sp", False, 4096,
+            RunOptions(api_url="url", api_key="key", temperature=0.0,
+                       max_tokens=10, system_prompt="sp", quick_test=False,
+                       context_length=4096),
             benchmark_name="MMLU-Pro", remaining_ids=[2],
             marker_batch_id="batch", previous_status="PAUSED",
         )
@@ -167,7 +172,9 @@ class TestLifecycleInvariants:
         }
 
     def test_enqueue_request_delegates_to_resume_queue(self):
-        request = lifecycle._RunRequest("url", "key", 0.0, 10, "sp", False, None)
+        request = lifecycle._RunRequest(
+            RunOptions(api_url="url", api_key="key", temperature=0.0,
+                       max_tokens=10, system_prompt="sp", quick_test=False))
         with patch.object(lifecycle, "_enqueue_resume", return_value=3) as enqueue:
             assert lifecycle._enqueue_request(request, 7) == 3
         assert enqueue.call_args.args[0]["run_id"] == 7
@@ -192,7 +199,8 @@ class TestLifecycleInvariants:
              patch.object(lifecycle, "_enqueue_request", return_value=0) as trigger_enq, \
              patch.object(lifecycle, "_drain_resume_queue", return_value=[42]), \
              patch.object(lifecycle._state, "get_active_batch", return_value=(None, None)):
-            run_id, msg = lifecycle.trigger_run("m", "MMLU-Pro", "url", quick_test=True)
+            run_id, msg = lifecycle.trigger_run(
+                "m", "MMLU-Pro", RunOptions(api_url="url", quick_test=True))
         assert run_id == 42 and "started" in msg
         assert isinstance(trigger_enq.call_args.args[0], lifecycle._RunRequest)
 
@@ -206,5 +214,5 @@ class TestLifecycleInvariants:
              patch.object(lifecycle._state, "_model_queue_state", {"status": "running"}), \
              patch.object(lifecycle, "_enqueue_request", return_value=0) as resume_enq, \
              patch.object(lifecycle, "_drain_resume_queue", return_value=[]):
-            lifecycle.resume_run(7, api_url="url")
+            lifecycle.resume_run(7, RunOptions(api_url="url"))
         assert isinstance(resume_enq.call_args.args[0], lifecycle._RunRequest)

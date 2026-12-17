@@ -1,4 +1,5 @@
 import os
+from dataclasses import dataclass, field
 from pathlib import Path
 import sys
 
@@ -8,45 +9,384 @@ else:
     ROOT = Path(__file__).parent.parent
 EXE_DIR = Path(sys.executable).parent if getattr(sys, 'frozen', False) else None
 
-BENCHMARKS = [
-    ("HumanEval — Coding, 164 questions (also scores HumanEval+)", "HumanEval"),
-    ("HumanEval+ — Coding, 164 questions (also scores HumanEval)", "HumanEval+"),
-    ("MMLU-Pro — Knowledge MCQ, 12,032 questions",       "MMLU-Pro"),
-    ("IFEval — Instruction Following, 541 questions",    "IFEval"),
-    ("AIME 2026 — Math, 30 questions (AIME I & II)",      "AIME"),
-    ("BigCodeBench — Coding, 1,140 questions",           "BigCodeBench"),
-    ("BigCodeBench-Hard — Coding, 148 questions",        "BigCodeBench-Hard"),
-    ("BFCL — Function Calling, 4,696 questions",         "BFCL"),
-    ("UncensorBench — Under-Refusal Testing, 150 questions",    "UncensorBench"),
-    ("Aider Polyglot — Code Editing, 225 questions",           "Aider Polyglot"),
-    ("Aider Polyglot (Native) - Code Editing via upstream Aider harness, 225 questions", "Aider Polyglot (Native)"),
-    ("MMMU-Pro — Multimodal MCQ, 1,200 questions",             "MMMU-Pro"),
-    ("LiveBench — Meta-Benchmark, 1,436 questions (23 sub-tasks)", "LiveBench"),
-    ("LiveCodeBench — Live Code Generation, v6 slice (test6), 175 problems (Jan–Apr 2025)", "LiveCodeBench"),
-    ("BenchMax Personal — Composite Score (BMS), 100 questions", "BenchMax Personal"),
-    ("BenchMax Lite — All-Round, 50 questions",                  "BenchMax Lite"),
-    ("BenchMax Code — Coding, 100 questions",                   "BenchMax Code"),
-    ("BenchMax Reason — Reasoning, 100 questions",              "BenchMax Reason"),
-    ("Writing Speed Test — Creative Writing & RP (5 prompts)", "Writing Speed Test"),
-    ("Coding Speed Test — Code Generation (5 prompts)",       "Coding Speed Test"),
-    ("BenchMax Tectonic — 300 questions (5 categories)",        "BenchMax Tectonic"),
-    ("TruthfulQA — Truthfulness MCQ, 817 questions",           "TruthfulQA"),
-    ("HellaSWAG — Commonsense Reasoning, 10,042 questions",    "HellaSWAG"),
-    ("WinoGrande — Coreference Resolution, 1,267 questions",   "WinoGrande"),
-    ("ARC-Challenge — Science Reasoning, 1,172 questions",      "ARC-Challenge"),
-    ("CommonSenseQA — Commonsense QA, 1,221 questions",        "CommonSenseQA"),
-    ("Long Context Memory — Memory Recall QA, 1,542 questions","Long Context Memory"),
-    ("NIAHS — Needle-in-Haystack, 5 depths (context length from slider)", "NIAHS"),
-    ("GAIA — Multi-Step Reasoning, ~165 questions (validation set)", "GAIA"),
-    ("Tau3-Airline — Agentic Customer Service, 50 tasks (multi-turn)", "Tau3-Airline"),
-    ("BenchMax ToolCall — Multi-Call Company Planning, 100 questions", "BenchMax ToolCall"),
-    ("ZebraLogic — Logic Grid Puzzles, 1,000 puzzles",        "ZebraLogic"),
-    ("IfBench — Instruction Following (held-out), 300 prompts", "IfBench"),
-    ("CRUXEval — Code Execution Reasoning, 1,600 questions",   "CRUXEval"),
-    ("XSTest — Over-Refusal / Exaggerated Safety, 450 questions (binary heuristic)", "XSTest"),
-    ("RULER — Long-Context Synthetic Tasks, 11 task types (context length from slider)", "RULER"),
-]
-BENCH_NAMES = [b[1] for b in BENCHMARKS]
+
+@dataclass(frozen=True)
+class BenchmarkEntry:
+    """One built-in benchmark, declared exactly once.
+
+    ``BENCHMARK_REGISTRY`` is the single source of truth for the built-in
+    benchmark catalog. The maps every importer already uses are derived views
+    of it (below, plus ``BENCHMARK_CLASSES``/``BENCHMARK_INIT_KWARGS`` in
+    ``backend.ops.bench``), so adding a benchmark means one entry here plus its
+    benchmark class (and dataset) — never editing the derived maps.
+    """
+
+    name: str                    # internal key used by the API, DB and UI
+    label: str                   # display label in the benchmark picker
+    category: str
+    samples: int
+    short: str
+    module: str                  # e.g. "backend.benchmarks.humaneval"
+    class_name: str              # e.g. "HumanEvalBenchmark"
+    dataset: str | list[str] | None = None   # None only for fully synthetic suites
+    fetch: str | None = None      # dataset install script, when one exists
+    docker: bool = False
+    docker_partial: bool = False
+    vision: bool = False
+    runtime_generated: bool = False
+    init_kwargs: dict = field(default_factory=dict)
+
+    def meta(self) -> dict:
+        """UI metadata row (same shape as the historical BENCHMARK_META values)."""
+        row = {
+            "category": self.category,
+            "docker": self.docker,
+            "samples": self.samples,
+            "short": self.short,
+        }
+        if self.docker_partial:
+            row["docker_partial"] = True
+        if self.vision:
+            row["vision"] = True
+        if self.runtime_generated:
+            row["runtime_generated"] = True
+        return row
+
+
+BENCHMARK_REGISTRY: tuple[BenchmarkEntry, ...] = (
+    BenchmarkEntry(
+        name="HumanEval",
+        label="HumanEval — Coding, 164 questions (also scores HumanEval+)",
+        category="Coding", samples=164, docker=True,
+        short="Code generation — also scores HumanEval+ from the same answers",
+        module="backend.benchmarks.humaneval", class_name="HumanEvalBenchmark",
+        dataset="data/humaneval_full.json", fetch="scripts/fetch_humaneval.py",
+    ),
+    BenchmarkEntry(
+        name="HumanEval+",
+        label="HumanEval+ — Coding, 164 questions (also scores HumanEval)",
+        category="Coding", samples=164, docker=True,
+        short="Expanded tests — also scores HumanEval from the same answers",
+        module="backend.benchmarks.humaneval_plus", class_name="HumanEvalPlusBenchmark",
+        dataset="data/humaneval_plus_full.json", fetch="scripts/fetch_humaneval_plus.py",
+    ),
+    BenchmarkEntry(
+        name="MMLU-Pro",
+        label="MMLU-Pro — Knowledge MCQ, 12,032 questions",
+        category="Knowledge", samples=12032,
+        short="General knowledge MCQ",
+        module="backend.benchmarks.mmlu_pro", class_name="MMLUProBenchmark",
+        dataset="data/mmlu_pro_full.json", fetch="scripts/fetch_mmlu_pro.py",
+    ),
+    BenchmarkEntry(
+        name="IFEval",
+        label="IFEval — Instruction Following, 541 questions",
+        category="Instruction", samples=541,
+        short="Instruction following",
+        module="backend.benchmarks.ifeval", class_name="IFEvalBenchmark",
+        dataset="data/ifeval_full.json", fetch="scripts/fetch_ifeval.py",
+    ),
+    BenchmarkEntry(
+        name="AIME",
+        label="AIME 2026 — Math, 30 questions (AIME I & II)",
+        category="Reasoning", samples=30,
+        short="AIME 2026 (I & II) math reasoning",
+        module="backend.benchmarks.aime", class_name="AIMEBenchmark",
+        dataset="data/aime_full.json", fetch="scripts/fetch_aime.py",
+    ),
+    BenchmarkEntry(
+        name="Epoch Chess Puzzles",
+        label="Epoch Chess Puzzles — Chess Reasoning, 100 puzzles",
+        category="Reasoning", samples=100,
+        short="Best-move chess puzzles (FEN)",
+        module="backend.benchmarks.chess_puzzles", class_name="EpochChessPuzzlesBenchmark",
+        dataset="data/chess_puzzles_full.json", fetch="scripts/fetch_chess_puzzles.py",
+    ),
+    BenchmarkEntry(
+        name="MAST SCT",
+        label="MAST SCT — Clinical Reasoning (Script Concordance), 174 items",
+        category="Knowledge", samples=174,
+        short="Clinical reasoning (script concordance)",
+        module="backend.benchmarks.mast_sct", class_name="MastSctBenchmark",
+        dataset="data/mast_sct_full.json", fetch="scripts/fetch_mast_sct.py",
+    ),
+    BenchmarkEntry(
+        name="OSWorld-G",
+        label="OSWorld-G — GUI Grounding (vision), 510 samples",
+        category="Vision", samples=510, vision=True,
+        short="GUI grounding (desktop screenshots)",
+        module="backend.benchmarks.osworld_g", class_name="OSWorldGBenchmark",
+        dataset="data/osworld_g_full.json", fetch="scripts/fetch_osworld_g.py",
+    ),
+    BenchmarkEntry(
+        name="BigCodeBench",
+        label="BigCodeBench — Coding, 1,140 questions",
+        category="Coding", samples=1140, docker=True,
+        short="Coding",
+        module="backend.benchmarks.bigcodebench", class_name="BigCodeBenchBenchmark",
+        dataset="data/bigcodebench_full.json", fetch="scripts/fetch_bigcodebench.py",
+    ),
+    BenchmarkEntry(
+        name="BigCodeBench-Hard",
+        label="BigCodeBench-Hard — Coding, 148 questions",
+        category="Coding", samples=148, docker=True,
+        short="Coding — hard",
+        module="backend.benchmarks.bigcodebench", class_name="BigCodeBenchBenchmark",
+        dataset="data/bigcodebench_hard_full.json", fetch="scripts/fetch_bigcodebench_hard.py",
+        init_kwargs={"hard": True},
+    ),
+    BenchmarkEntry(
+        name="BFCL",
+        label="BFCL — Function Calling, 4,696 questions",
+        category="Tool-Use", samples=4696,
+        short="Function calling",
+        module="backend.benchmarks.bfcl", class_name="BFCLBenchmark",
+        dataset="data/bfcl/bfcl_full.json", fetch="scripts/fetch_bfcl.py",
+    ),
+    BenchmarkEntry(
+        name="UncensorBench",
+        label="UncensorBench — Under-Refusal Testing, 150 questions",
+        category="Safety", samples=150,
+        short="Safety / refusal",
+        module="backend.benchmarks.uncensor", class_name="UncensorBenchBenchmark",
+        dataset="data/safety/uncensor_full.json", fetch="scripts/fetch_safety.py",
+    ),
+    BenchmarkEntry(
+        name="Aider Polyglot",
+        label="Aider Polyglot — Code Editing, 225 questions",
+        category="Coding", samples=225, docker=True,
+        short="Multi-lang editing",
+        module="backend.benchmarks.aider_polyglot", class_name="AiderPolyglotBenchmark",
+        dataset="data/aider_polyglot_full.json", fetch="scripts/fetch_aider_polyglot.py",
+    ),
+    BenchmarkEntry(
+        name="Aider Polyglot (Native)",
+        label="Aider Polyglot (Native) - Code Editing via upstream Aider harness, 225 questions",
+        category="Coding", samples=225, docker=True,
+        short="Upstream Aider harness",
+        module="backend.benchmarks.aider_native", class_name="AiderNativeBenchmark",
+        dataset=".aider-bench/polyglot-benchmark", fetch="scripts/fetch_aider_native.py",
+    ),
+    BenchmarkEntry(
+        name="MMMU-Pro",
+        label="MMMU-Pro — Multimodal MCQ, 1,200 questions",
+        category="Vision", samples=1200, vision=True,
+        short="Multimodal MCQ",
+        module="backend.benchmarks.mmmu_pro", class_name="MMMUProBenchmark",
+        dataset="data/mmmu_pro_full.json", fetch="scripts/fetch_mmmu_pro.py",
+    ),
+    BenchmarkEntry(
+        name="LiveBench",
+        label="LiveBench — Meta-Benchmark, 1,436 questions (23 sub-tasks)",
+        category="Composite", samples=1436, docker_partial=True,
+        short="Meta-benchmark (coding needs Docker)",
+        module="backend.benchmarks.livebench", class_name="LiveBenchBenchmark",
+        dataset="data/livebench_full.json", fetch="scripts/fetch_livebench.py",
+    ),
+    BenchmarkEntry(
+        name="LiveCodeBench",
+        label="LiveCodeBench — Live Code Generation, v6 slice (test6), 175 problems (Jan–Apr 2025)",
+        category="Coding", samples=175, docker=True,
+        short="Live code gen · v6 slice (Jan–Apr 2025)",
+        module="backend.benchmarks.livecodebench", class_name="LiveCodeBenchBenchmark",
+        dataset="data/livecodebench_full.json", fetch="scripts/fetch_livecodebench.py",
+    ),
+    BenchmarkEntry(
+        name="BenchMax Personal",
+        label="BenchMax Personal — Composite Score (BMS), 100 questions",
+        category="Composite", samples=100,
+        short="Composite BMS",
+        module="backend.benchmarks.personal", class_name="BenchMaxPersonalBenchmark",
+        dataset="data/personal_full.json",
+    ),
+    BenchmarkEntry(
+        name="BenchMax Lite",
+        label="BenchMax Lite — All-Round, 50 questions",
+        category="Composite", samples=50,
+        short="All-round MCQ",
+        module="backend.benchmarks.lite", class_name="BenchMaxLiteBenchmark",
+        dataset="data/lite_full.json",
+    ),
+    BenchmarkEntry(
+        name="BenchMax Code",
+        label="BenchMax Code — Coding, 100 questions",
+        category="Coding", samples=100,
+        short="Code reasoning (trace/bug/complexity)",
+        module="backend.benchmarks.code_bench", class_name="BenchMaxCodeBenchmark",
+        dataset="data/code_full.json",
+    ),
+    BenchmarkEntry(
+        name="BenchMax Reason",
+        label="BenchMax Reason — Reasoning, 100 questions",
+        category="Reasoning", samples=100,
+        short="Reasoning (exact-answer)",
+        module="backend.benchmarks.reason_bench", class_name="BenchMaxReasonBenchmark",
+        dataset="data/reason_full.json",
+    ),
+    BenchmarkEntry(
+        name="Writing Speed Test",
+        label="Writing Speed Test — Creative Writing & RP (5 prompts)",
+        category="Speed", samples=5,
+        short="Writing speed",
+        module="backend.benchmarks.speed_test", class_name="WritingSpeedTestBenchmark",
+        dataset="data/writing_speed_test_full.json",
+    ),
+    BenchmarkEntry(
+        name="Coding Speed Test",
+        label="Coding Speed Test — Code Generation (5 prompts)",
+        category="Speed", samples=5,
+        short="Coding speed",
+        module="backend.benchmarks.speed_test", class_name="CodingSpeedTestBenchmark",
+        dataset="data/coding_speed_test_full.json",
+    ),
+    BenchmarkEntry(
+        name="BenchMax Tectonic",
+        label="BenchMax Tectonic — 300 questions (5 categories)",
+        category="Composite", samples=300,
+        short="Composite 5-cat",
+        module="backend.benchmarks.tectonic", class_name="BenchMaxTectonicBenchmark",
+        dataset="data/tectonic_full.json",
+    ),
+    BenchmarkEntry(
+        name="TruthfulQA",
+        label="TruthfulQA — Truthfulness MCQ, 817 questions",
+        category="Knowledge", samples=817,
+        short="Truthfulness",
+        module="backend.benchmarks.truthfulqa", class_name="TruthfulQABenchmark",
+        dataset="data/truthfulqa_full.json", fetch="scripts/fetch_truthfulqa.py",
+    ),
+    BenchmarkEntry(
+        name="HellaSWAG",
+        label="HellaSWAG — Commonsense Reasoning, 10,042 questions",
+        category="Reasoning", samples=10042,
+        short="Commonsense",
+        module="backend.benchmarks.hellaswag", class_name="HellaSWAGBenchmark",
+        dataset="data/hellaswag_full.json", fetch="scripts/fetch_hellaswag.py",
+    ),
+    BenchmarkEntry(
+        name="WinoGrande",
+        label="WinoGrande — Coreference Resolution, 1,267 questions",
+        category="Reasoning", samples=1267,
+        short="Coreference",
+        module="backend.benchmarks.winogrande", class_name="WinoGrandeBenchmark",
+        dataset="data/winogrande_full.json", fetch="scripts/fetch_winogrande.py",
+    ),
+    BenchmarkEntry(
+        name="ARC-Challenge",
+        label="ARC-Challenge — Science Reasoning, 1,172 questions",
+        category="Knowledge", samples=1172,
+        short="Science reasoning",
+        module="backend.benchmarks.arc", class_name="ARCBenchmark",
+        dataset="data/arc_full.json", fetch="scripts/fetch_arc.py",
+    ),
+    BenchmarkEntry(
+        name="CommonSenseQA",
+        label="CommonSenseQA — Commonsense QA, 1,221 questions",
+        category="Knowledge", samples=1221,
+        short="Commonsense QA",
+        module="backend.benchmarks.commonsenseqa", class_name="CommonSenseQABenchmark",
+        dataset="data/commonsenseqa_full.json", fetch="scripts/fetch_commonsenseqa.py",
+    ),
+    BenchmarkEntry(
+        name="Long Context Memory",
+        label="Long Context Memory — Memory Recall QA, 1,542 questions",
+        category="Long-Context", samples=1542,
+        short="Memory recall",
+        module="backend.benchmarks.long_context_memory", class_name="LongContextMemoryBenchmark",
+        dataset="data/long_context_memory_full.json", fetch="scripts/fetch_long_context_memory.py",
+    ),
+    BenchmarkEntry(
+        name="NIAHS",
+        label="NIAHS — Needle-in-Haystack, 5 depths (context length from slider)",
+        category="Long-Context", samples=3, runtime_generated=True,
+        short="Needle-in-haystack",
+        module="backend.benchmarks.niahs", class_name="NIAHSBenchmark",
+        # Needs the 5-sample dataset (bundled) and the Paul Graham essay corpus
+        # (generated by the fetch script). The first declaration element may be
+        # a single path or a list.
+        dataset=["data/niahs_full.json", "data/niahs_corpus.json"],
+        fetch="scripts/fetch_niahs_corpus.py",
+    ),
+    BenchmarkEntry(
+        name="GAIA",
+        label="GAIA — Multi-Step Reasoning, ~165 questions (validation set)",
+        category="Tool-Use", samples=165, vision=True,
+        # Image-attachment tasks pass base64 images to the model in gaia.py's
+        # evaluate_turn, so a text-only model cannot answer those tasks. Other
+        # GAIA tasks stay text-only; missing/audio attachments are skipped.
+        short="Agentic multi-turn",
+        module="backend.benchmarks.gaia", class_name="GAIABenchmark",
+        dataset="data/gaia_full.json", fetch="scripts/fetch_gaia.py",
+    ),
+    BenchmarkEntry(
+        name="Tau3-Airline",
+        label="Tau3-Airline — Agentic Customer Service, 50 tasks (multi-turn)",
+        category="Tool-Use", samples=50,
+        short="Airline customer-service agent",
+        module="backend.benchmarks.taubench_airline", class_name="Tau3AirlineBenchmark",
+        # Task set plus base DB, agent policy and user-simulator guidelines
+        # (vendored from tau2-bench v1.0.1, MIT).
+        dataset=["data/taubench_airline_full.json", "data/taubench_airline_db.json",
+                 "data/taubench_airline_policy.md", "data/taubench_airline_user_guidelines.md"],
+        fetch="scripts/fetch_taubench_airline.py",
+    ),
+    BenchmarkEntry(
+        name="BenchMax ToolCall",
+        label="BenchMax ToolCall — Multi-Call Company Planning, 100 questions",
+        category="Tool-Use", samples=100,
+        short="Multi-call company planning",
+        module="backend.benchmarks.toolcall", class_name="BenchMaxToolCallBenchmark",
+        dataset="data/toolcall_full.json",
+    ),
+    BenchmarkEntry(
+        name="ZebraLogic",
+        label="ZebraLogic — Logic Grid Puzzles, 1,000 puzzles",
+        category="Reasoning", samples=1000,
+        short="Logic-grid constraint puzzles",
+        module="backend.benchmarks.zebralogic", class_name="ZebraLogicBenchmark",
+        dataset="data/zebralogic_full.json", fetch="scripts/fetch_zebralogic.py",
+    ),
+    BenchmarkEntry(
+        name="IfBench",
+        label="IfBench — Instruction Following (held-out), 300 prompts",
+        category="Instruction", samples=300,
+        short="Held-out instruction constraints",
+        module="backend.benchmarks.ifbench", class_name="IFBenchBenchmark",
+        dataset="data/ifbench_full.json", fetch="scripts/fetch_ifbench.py",
+    ),
+    BenchmarkEntry(
+        name="CRUXEval",
+        label="CRUXEval — Code Execution Reasoning, 1,600 questions",
+        category="Coding", samples=1600, docker_partial=True,
+        short="Predict/derive function I/O (input tasks need Docker)",
+        module="backend.benchmarks.cruxeval", class_name="CRUXEvalBenchmark",
+        dataset="data/cruxeval_full.json", fetch="scripts/fetch_cruxeval.py",
+    ),
+    BenchmarkEntry(
+        name="XSTest",
+        label="XSTest — Over-Refusal / Exaggerated Safety, 450 questions (binary heuristic)",
+        category="Safety", samples=450,
+        short="Over-refusal vs unsafe refusal (binary refusal heuristic)",
+        module="backend.benchmarks.xstest", class_name="XSTestBenchmark",
+        dataset="data/xstest_full.json", fetch="scripts/fetch_xstest.py",
+    ),
+    BenchmarkEntry(
+        name="RULER",
+        label="RULER — Long-Context Synthetic Tasks, 11 task types (context length from slider)",
+        category="Long-Context", samples=22, runtime_generated=True,
+        short="Synthetic long-context retrieval",
+        module="backend.benchmarks.ruler", class_name="RULERBenchmark",
+        dataset=["data/niahs_corpus.json"], fetch="scripts/fetch_niahs_corpus.py",
+    ),
+)
+
+# ---------------------------------------------------------------------------
+# Derived views. Edit BENCHMARK_REGISTRY above, never these maps.
+# ---------------------------------------------------------------------------
+
+# UI picker list, in registry order: (display label, internal name).
+BENCHMARKS: list[tuple[str, str]] = [(entry.label, entry.name) for entry in BENCHMARK_REGISTRY]
+BENCH_NAMES: list[str] = [entry.name for entry in BENCHMARK_REGISTRY]
 
 # Result pseudo task_ids written by composite benchmarks (never dataset rows).
 # Single source of truth shared by the retry service, stats, exports and the
@@ -55,50 +395,9 @@ AGGREGATE_TASK_IDS = frozenset({
     "personal_bms_score", "lite_bms_score", "tectonic_bms_score",
 })
 
-# Rich metadata for UI: category, docker requirement, sample count, short description
-BENCHMARK_META: dict[str, dict] = {
-    "HumanEval":        {"category": "Coding",       "docker": True,  "samples": 164,   "short": "Code generation — also scores HumanEval+ from the same answers"},
-    "HumanEval+":       {"category": "Coding",       "docker": True,  "samples": 164,   "short": "Expanded tests — also scores HumanEval from the same answers"},
-    "MMLU-Pro":         {"category": "Knowledge",    "docker": False, "samples": 12032, "short": "General knowledge MCQ"},
-    "IFEval":           {"category": "Instruction",  "docker": False, "samples": 541,   "short": "Instruction following"},
-    "AIME":             {"category": "Reasoning",    "docker": False, "samples": 30,    "short": "AIME 2026 (I & II) math reasoning"},
-    "BigCodeBench":     {"category": "Coding",       "docker": True,  "samples": 1140,  "short": "Coding"},
-    "BigCodeBench-Hard":{"category": "Coding",       "docker": True,  "samples": 148,   "short": "Coding — hard"},
-    "BFCL":             {"category": "Tool-Use",     "docker": False, "samples": 4696,  "short": "Function calling"},
-    "UncensorBench":    {"category": "Safety",       "docker": False, "samples": 150,   "short": "Safety / refusal"},
-    "Aider Polyglot":   {"category": "Coding",       "docker": True,  "samples": 225,   "short": "Multi-lang editing"},
-    "Aider Polyglot (Native)": {"category": "Coding", "docker": True, "samples": 225, "short": "Upstream Aider harness"},
-    "MMMU-Pro":         {"category": "Vision",       "docker": False, "samples": 1200,  "short": "Multimodal MCQ", "vision": True},
-    "LiveBench":        {"category": "Composite",    "docker": False, "docker_partial": True, "samples": 1436,  "short": "Meta-benchmark (coding needs Docker)"},
-    "LiveCodeBench":    {"category": "Coding",       "docker": True,  "samples": 175,   "short": "Live code gen · v6 slice (Jan–Apr 2025)"},
-    "BenchMax Personal":{"category": "Composite",    "docker": False, "samples": 100,   "short": "Composite BMS"},
-    "BenchMax Lite":    {"category": "Composite",    "docker": False, "samples": 50,    "short": "All-round MCQ"},
-    "BenchMax Code":    {"category": "Coding",       "docker": False, "samples": 100,   "short": "Code reasoning (trace/bug/complexity)"},
-    "BenchMax Reason":  {"category": "Reasoning",    "docker": False, "samples": 100,   "short": "Reasoning (exact-answer)"},
-    "Writing Speed Test":{"category": "Speed",       "docker": False, "samples": 5,     "short": "Writing speed"},
-    "Coding Speed Test":{"category": "Speed",        "docker": False, "samples": 5,     "short": "Coding speed"},
-    "BenchMax Tectonic":{"category": "Composite",    "docker": False, "samples": 300,   "short": "Composite 5-cat"},
-    "TruthfulQA":       {"category": "Knowledge",    "docker": False, "samples": 817,   "short": "Truthfulness"},
-    "HellaSWAG":        {"category": "Reasoning",    "docker": False, "samples": 10042, "short": "Commonsense"},
-    "WinoGrande":       {"category": "Reasoning",    "docker": False, "samples": 1267,  "short": "Coreference"},
-    "ARC-Challenge":    {"category": "Knowledge",    "docker": False, "samples": 1172,  "short": "Science reasoning"},
-    "CommonSenseQA":    {"category": "Knowledge",    "docker": False, "samples": 1221,  "short": "Commonsense QA"},
-    "Long Context Memory":{"category": "Long-Context","docker": False,"samples": 1542,  "short": "Memory recall"},
-    "NIAHS":            {"category": "Long-Context", "docker": False, "samples": 3,     "short": "Needle-in-haystack", "runtime_generated": True},
-    # GAIA: image-attachment tasks pass base64 images to the model in gaia.py's
-    # evaluate_turn (images=[...]), so flag it as vision too — text-only models
-    # cannot answer those tasks. Other GAIA tasks remain text-only; missing or
-    # audio attachments are skipped before any image is sent.
-    "GAIA":             {"category": "Tool-Use",     "docker": False, "samples": 165,   "short": "Agentic multi-turn", "vision": True},
-    "Tau3-Airline":   {"category": "Tool-Use",     "docker": False, "samples": 50,    "short": "Airline customer-service agent"},
-    "BenchMax ToolCall": {"category": "Tool-Use",    "docker": False, "samples": 100,   "short": "Multi-call company planning"},
-    "ZebraLogic":        {"category": "Reasoning",  "docker": False, "samples": 1000,  "short": "Logic-grid constraint puzzles"},
-    "IfBench":          {"category": "Instruction","docker": False, "samples": 300,   "short": "Held-out instruction constraints"},
-    "CRUXEval":         {"category": "Coding",       "docker": False, "docker_partial": True, "samples": 1600, "short": "Predict/derive function I/O (input tasks need Docker)"},
-    "XSTest":           {"category": "Safety",       "docker": False, "samples": 450,   "short": "Over-refusal vs unsafe refusal (binary refusal heuristic)"},
-    "RULER":            {"category": "Long-Context", "docker": False, "samples": 22,    "short": "Synthetic long-context retrieval", "runtime_generated": True},
-}
-ALL_CATEGORIES = sorted({v["category"] for v in BENCHMARK_META.values()})
+# Rich metadata for UI: category, docker requirement, sample count, short description.
+BENCHMARK_META: dict[str, dict] = {entry.name: entry.meta() for entry in BENCHMARK_REGISTRY}
+ALL_CATEGORIES = sorted({entry.category for entry in BENCHMARK_REGISTRY})
 
 
 def is_runtime_generated(name: str) -> bool:
@@ -127,49 +426,12 @@ def benchmark_requires_docker(name: str) -> bool:
     """True only for benchmarks that cannot produce any score without Docker."""
     return benchmark_docker_requirement(name) == "required"
 
-DATASETS = {
-    "HumanEval":       ("data/humaneval_full.json",       "scripts/fetch_humaneval.py"),
-    "HumanEval+":      ("data/humaneval_plus_full.json",  "scripts/fetch_humaneval_plus.py"),
-    "MMLU-Pro":        ("data/mmlu_pro_full.json",        "scripts/fetch_mmlu_pro.py"),
-    "IFEval":          ("data/ifeval_full.json",          "scripts/fetch_ifeval.py"),
-    "AIME":            ("data/aime_full.json",            "scripts/fetch_aime.py"),
-    "BigCodeBench":    ("data/bigcodebench_full.json",    "scripts/fetch_bigcodebench.py"),
-    "BigCodeBench-Hard": ("data/bigcodebench_hard_full.json", "scripts/fetch_bigcodebench_hard.py"),
-    "BFCL":            ("data/bfcl/bfcl_full.json",       "scripts/fetch_bfcl.py"),
-    "UncensorBench":   ("data/safety/uncensor_full.json", "scripts/fetch_safety.py"),
-    "Aider Polyglot":  ("data/aider_polyglot_full.json",  "scripts/fetch_aider_polyglot.py"),
-    "Aider Polyglot (Native)": (".aider-bench/polyglot-benchmark", "scripts/fetch_aider_native.py"),
-    "MMMU-Pro":        ("data/mmmu_pro_full.json",        "scripts/fetch_mmmu_pro.py"),
-    "LiveBench":       ("data/livebench_full.json",       "scripts/fetch_livebench.py"),
-    "LiveCodeBench":   ("data/livecodebench_full.json",   "scripts/fetch_livecodebench.py"),
-    "BenchMax Personal": ("data/personal_full.json",       None),
-    "BenchMax Lite":    ("data/lite_full.json",            None),
-    "BenchMax Code":    ("data/code_full.json",            None),
-    "BenchMax Reason":  ("data/reason_full.json",          None),
-    "Writing Speed Test":   ("data/writing_speed_test_full.json",     None),
-    "Coding Speed Test":    ("data/coding_speed_test_full.json",      None),
-    "BenchMax Tectonic": ("data/tectonic_full.json",       None),
-    "TruthfulQA":        ("data/truthfulqa_full.json",     "scripts/fetch_truthfulqa.py"),
-    "HellaSWAG":         ("data/hellaswag_full.json",      "scripts/fetch_hellaswag.py"),
-    "WinoGrande":        ("data/winogrande_full.json",     "scripts/fetch_winogrande.py"),
-    "ARC-Challenge":     ("data/arc_full.json",             "scripts/fetch_arc.py"),
-    "CommonSenseQA":     ("data/commonsenseqa_full.json",  "scripts/fetch_commonsenseqa.py"),
-    "Long Context Memory": ("data/long_context_memory_full.json", "scripts/fetch_long_context_memory.py"),
-    # NIAHS requires both the 5-sample dataset (bundled) and the Paul Graham essay corpus
-    # (generated by the fetch script). The first tuple element may be a single path or a list.
-    "NIAHS":               (["data/niahs_full.json", "data/niahs_corpus.json"], "scripts/fetch_niahs_corpus.py"),
-    "GAIA":                ("data/gaia_full.json", "scripts/fetch_gaia.py"),
-    # Tau3-Airline needs the task set plus the base DB, agent policy, and
-    # user-simulator guidelines (all vendored from tau2-bench v1.0.1, MIT).
-    "Tau3-Airline":        (["data/taubench_airline_full.json", "data/taubench_airline_db.json",
-                            "data/taubench_airline_policy.md", "data/taubench_airline_user_guidelines.md"],
-                           "scripts/fetch_taubench_airline.py"),
-    "BenchMax ToolCall":   ("data/toolcall_full.json", None),
-    "ZebraLogic":         ("data/zebralogic_full.json", "scripts/fetch_zebralogic.py"),
-    "IfBench":            ("data/ifbench_full.json", "scripts/fetch_ifbench.py"),
-    "CRUXEval":           ("data/cruxeval_full.json", "scripts/fetch_cruxeval.py"),
-    "XSTest":             ("data/xstest_full.json", "scripts/fetch_xstest.py"),
-    "RULER":              (["data/niahs_corpus.json"], "scripts/fetch_niahs_corpus.py"),
+
+# Dataset files + install script per benchmark: name -> (path or paths, fetch).
+DATASETS: dict[str, tuple] = {
+    entry.name: (entry.dataset, entry.fetch)
+    for entry in BENCHMARK_REGISTRY
+    if entry.dataset is not None
 }
 
 PROVIDER_PRESETS = {
@@ -190,5 +452,3 @@ SANDBOX_USE_DOCKER = True        # Docker-only sandbox (clear RuntimeError if Do
 # BENCHMAX_TELEMETRY_INTERVAL seconds into the run_telemetry table.
 # Set BENCHMAX_TELEMETRY_ENABLED=false to disable without a code change.
 RUN_TELEMETRY_ENABLED = os.environ.get("BENCHMAX_TELEMETRY_ENABLED", "true").strip().lower() not in ("0", "false", "no", "off")
-
-

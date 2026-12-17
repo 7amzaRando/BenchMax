@@ -1,6 +1,7 @@
 import logging
 import time
 import math
+import json
 import psutil
 import subprocess
 import shutil
@@ -29,19 +30,18 @@ try:
 except ImportError:
     WINREG_AVAILABLE = False
 
-# Try to import GPUtil. If it fails, we fall back gracefully.
-GPUTIL_AVAILABLE = False
-try:
-    import GPUtil
-    GPUTIL_AVAILABLE = True
-except ImportError:
-    logger.warning("GPUtil module not available. GPU monitoring will be disabled or mocked.")
-
 # Telemetry cache to avoid expensive GPU counter queries every call
 _telemetry_cache: dict = {}
 _telemetry_cache_ttl = 5.0  # seconds — covers 1-2 frontend poll intervals (3s each)
 import threading  # noqa: E402
 _telemetry_cache_lock = threading.Lock()
+
+# Single-flight for the expensive gather: on a cold cache, concurrent pollers
+# would each spawn the same GPU probe subprocesses. One caller gathers while
+# the others wait for its result; the event is set when no gather is running.
+_gather_in_flight = threading.Event()
+_gather_in_flight.set()  # set == idle
+_GATHER_WAIT_TIMEOUT = 30.0  # safety valve; longest probe chain is a few seconds
 
 # Last real CPU reading, used only to paper over psutil's non-blocking 0.0
 # artifact (see _sample_cpu_percent). Guarded by its own lock so sampling
@@ -278,39 +278,15 @@ def _gather_system_metrics_fresh(cpu_percent: float | None = None) -> dict:
     except Exception as e:
         logger.error(f"Error gathering CPU/RAM telemetry: {e}")
 
-    # 2. GPU via GPUtil (cheap — local library call)
-    gpu_list = []
-    if GPUTIL_AVAILABLE:
-        try:
-            gpu_list = GPUtil.getGPUs()
-        except Exception as e:
-            logger.debug(f"GPUtil.getGPUs() failed (expected if no NVIDIA GPU is active): {e}")
-
-    if gpu_list:
-        try:
-            gpu = gpu_list[0]
-            metrics["gpu_available"] = True
-            metrics["gpu_name"] = gpu.name
-            metrics["gpu_load"] = round(gpu.load * 100, 1)
-            metrics["vram_total_mb"] = gpu.memoryTotal
-            metrics["vram_used_mb"] = gpu.memoryUsed
-            metrics["vram_percent"] = min(round(gpu.memoryUtil * 100, 1), 100.0) if gpu.memoryTotal > 0 else 0.0
-            try:
-                metrics["gpu_temp_c"] = float(gpu.temperature) if gpu.temperature else None
-            except Exception:
-                metrics["gpu_temp_c"] = None
-            return metrics
-        except Exception as e:
-            logger.error(f"Error reading GPUtil data: {e}")
-
-    # 3. Fallback: nvidia-smi (subprocess — medium cost)
-    if not metrics["gpu_available"] and shutil.which("nvidia-smi"):
+    # 2. NVIDIA via nvidia-smi (primary NVIDIA source). The driver ships it on
+    # every NVIDIA install; when it is missing (or fails) we fall through to
+    # the vendor-neutral WMI/typeperf path below, which also covers AMD/Intel.
+    if shutil.which("nvidia-smi"):
         try:
             cmd = ["nvidia-smi", "--query-gpu=name,utilization.gpu,memory.total,memory.used,temperature.gpu", "--format=json"]
             res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=2.0)
             if res.returncode == 0 and res.stdout.strip():
-                import json as _json
-                info = _json.loads(res.stdout.strip())
+                info = json.loads(res.stdout.strip())
                 gpus = info.get("gpus", [])
                 if gpus:
                     gpu = gpus[0]
@@ -326,9 +302,9 @@ def _gather_system_metrics_fresh(cpu_percent: float | None = None) -> dict:
                         metrics["gpu_temp_c"] = None
                     return metrics
         except Exception as e:
-            logger.debug(f"Direct nvidia-smi query fallback failed: {e}")
+            logger.debug(f"nvidia-smi query failed: {e}")
 
-    # 4. Fallback: AMD/Intel via WMI + PowerShell (expensive — cached separately)
+    # 3. Fallback: vendor-neutral WMI + typeperf (expensive — cached separately)
     if not metrics["gpu_available"] and platform.system() == "Windows":
         wmi_info = _get_wmi_gpu_static()
         if wmi_info.get("gpu_name"):
@@ -357,6 +333,21 @@ def _gather_system_metrics_fresh(cpu_percent: float | None = None) -> dict:
     return metrics
 
 
+def _merge_fresh_cpu(metrics: dict, cpu_percent: float) -> dict:
+    """Copy a cached snapshot, refreshing CPU (always sampled) and RAM (cheap)."""
+    out = dict(metrics)
+    out["cpu_percent"] = cpu_percent
+    out["cpu_load"] = cpu_percent
+    try:
+        vm = psutil.virtual_memory()
+        out["ram_total_gb"] = _sanitize_float(round(vm.total / (1024 ** 3), 2))
+        out["ram_used_gb"] = _sanitize_float(round(vm.used / (1024 ** 3), 2))
+        out["ram_percent"] = _sanitize_float(vm.percent)
+    except Exception:
+        logger.debug("Failed to gather fresh CPU/RAM metrics", exc_info=True)
+    return out
+
+
 def get_system_metrics() -> dict:
     """
     Returns system metrics with a short-lived cache to avoid spawning
@@ -366,38 +357,48 @@ def get_system_metrics() -> dict:
     CPU is sampled exactly once per call and written to both ``cpu_percent`` and
     ``cpu_load`` on the cache-hit and fresh paths, so the two can never diverge
     (``cpu_load`` used to lag by the full cache TTL on hits).
+
+    On a cold cache only one caller runs the gather; concurrent callers wait for
+    its result instead of each spawning the same GPU probes (single-flight).
     """
     global _telemetry_cache
-    now = time.time()
     cpu_percent = _sample_cpu_percent()
-    with _telemetry_cache_lock:
-        cached = _telemetry_cache.get("last_result")
-        cached_at = _telemetry_cache.get("cached_at", 0)
-        hit = dict(cached) if cached and (now - cached_at) < _telemetry_cache_ttl else None
-    if hit is not None:
-        # Return a copy to avoid mutating the cached object across callers
-        out = hit
-        out["cpu_percent"] = cpu_percent
-        out["cpu_load"] = cpu_percent
-        try:
-            vm = psutil.virtual_memory()
-            out["ram_total_gb"] = _sanitize_float(round(vm.total / (1024 ** 3), 2))
-            out["ram_used_gb"] = _sanitize_float(round(vm.used / (1024 ** 3), 2))
-            out["ram_percent"] = _sanitize_float(vm.percent)
-        except Exception:
-            logger.debug("Failed to gather fresh CPU/RAM metrics", exc_info=True)
-        return out
+    deadline = time.monotonic() + _GATHER_WAIT_TIMEOUT
+    while True:
+        with _telemetry_cache_lock:
+            cached = _telemetry_cache.get("last_result")
+            cached_at = _telemetry_cache.get("cached_at", 0)
+            hit = dict(cached) if cached and (time.time() - cached_at) < _telemetry_cache_ttl else None
+            if hit is None:
+                if _gather_in_flight.is_set():
+                    _gather_in_flight.clear()
+                    owner = True
+                else:
+                    owner = False
+                    wait_event = _gather_in_flight
+        if hit is not None:
+            return _merge_fresh_cpu(hit, cpu_percent)
+        if owner or time.monotonic() >= deadline:
+            break
+        # Wait for the gathering caller, then re-check the cache. Sliced waits
+        # keep a crashed gatherer from wedging pollers past the deadline.
+        wait_event.wait(timeout=max(0.05, min(1.0, deadline - time.monotonic())))
 
     # Gather OUTSIDE the lock: the GPU probe can spawn subprocesses with a
     # multi-second timeout, and every poller would otherwise queue behind it.
-    fresh = _gather_system_metrics_fresh(cpu_percent=cpu_percent)
+    try:
+        fresh = _gather_system_metrics_fresh(cpu_percent=cpu_percent)
+    finally:
+        if owner:
+            with _telemetry_cache_lock:
+                _gather_in_flight.set()
     with _telemetry_cache_lock:
         # Another caller may have refreshed while we gathered; never overwrite
         # a newer snapshot with this one.
         cached = _telemetry_cache.get("last_result")
         cached_at = _telemetry_cache.get("cached_at", 0)
         if cached and (time.time() - cached_at) < _telemetry_cache_ttl:
-            return dict(cached) | {"cpu_percent": cpu_percent, "cpu_load": cpu_percent}
+            return _merge_fresh_cpu(dict(cached), cpu_percent)
         _telemetry_cache = {"last_result": fresh, "cached_at": time.time()}
         return fresh
 

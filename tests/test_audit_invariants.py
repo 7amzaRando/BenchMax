@@ -174,55 +174,54 @@ def test_coc_audit_protocol_present():
 def test_response_tokens_exclusive_of_thinking():
     """response_tokens must be the answer-only share: thinking + response
     reconstructs the completion total (capped at the clamp edge)."""
-    from backend.lm_studio.client import LMStudioClient
+    from backend.lm_studio.client import LMStudioClient, _StreamStats
+
+    def assemble(full_text, thinking_content, completion_tokens, total_time,
+                 parse_fn=None, **stats_kw):
+        return LMStudioClient._assemble_result(
+            "m", full_text, thinking_content,
+            _StreamStats(prompt_tokens=8, completion_tokens=completion_tokens,
+                         ttft=0.5, first_chunk_received=True,
+                         total_time=total_time, **stats_kw),
+            parse_fn or (lambda t: ("", t)),
+        )
 
     # API reported usage + server-side reasoning split (the common path).
-    out = LMStudioClient._assemble_result(
-        "m", "final answer", "t" * 400, 8, 400, 0.5, True, 2.0, lambda t: ("", t))
+    out = assemble("final answer", "t" * 400, 400, 2.0)
     assert out["thinking_tokens"] + out["response_tokens"] == 400
     assert out["response_tokens"] < 400, "response_tokens re-absorbed the thinking share"
 
     # Exact API split: completion_tokens_details.reasoning_tokens wins over
     # the character ratio (reasoning_tokens is a subset of completion_tokens).
-    out = LMStudioClient._assemble_result(
-        "m", "answer", "t" * 400, 8, 400, 0.5, True, 2.0, lambda t: ("", t),
-        reasoning_tokens=150)
+    out = assemble("answer", "t" * 400, 400, 2.0, reasoning_tokens=150)
     assert (out["thinking_tokens"], out["response_tokens"]) == (150, 250)
 
     # Broken backend: reasoning_tokens > completion_tokens is clamped.
-    out = LMStudioClient._assemble_result(
-        "m", "answer", "t" * 400, 8, 100, 0.5, True, 2.0, lambda t: ("", t),
-        reasoning_tokens=180)
+    out = assemble("answer", "t" * 400, 100, 2.0, reasoning_tokens=180)
     assert (out["thinking_tokens"], out["response_tokens"]) == (100, 0)
 
     # Contradiction guard: reasoning_tokens=0 with streamed reasoning text
     # falls back to the length split instead of reporting 0 thinking tokens.
-    out = LMStudioClient._assemble_result(
-        "m", "answer", "t" * 400, 8, 400, 0.5, True, 2.0, lambda t: ("", t),
-        reasoning_tokens=0)
+    out = assemble("answer", "t" * 400, 400, 2.0, reasoning_tokens=0)
     assert out["thinking_tokens"] >= 1 and out["response_tokens"] >= 1
 
     # Usage + no reasoning: everything is answer.
-    out = LMStudioClient._assemble_result(
-        "m", "hello", "", 8, 4, 0.5, True, 1.0, lambda t: ("", t))
+    out = assemble("hello", "", 4, 1.0)
     assert (out["thinking_tokens"], out["response_tokens"]) == (0, 4)
 
     # No usage (char-estimate path): non-empty parts never report 0 tokens.
-    out = LMStudioClient._assemble_result(
-        "m", "OK", "", 8, 0, 0.5, True, 1.0, lambda t: ("", t))
+    out = assemble("OK", "", 0, 1.0)
     assert out["response_tokens"] == 1
-    out = LMStudioClient._assemble_result(
-        "m", "", "why", 8, 0, 0.5, True, 1.0, lambda t: ("", t))
+    out = assemble("", "why", 0, 1.0)
     assert out["thinking_tokens"] == 1 and out["response_tokens"] == 0
 
-    # No usage + literal <think> tags recovered by the parser: both shares >= 1.
-    full = "<think>reasoning here</think>The answer is 42"
-    out = LMStudioClient._assemble_result(
-        "m", full, "", 8, 0, 0.5, True, 1.0,
-        lambda t: (t.split("</think>")[0].replace("<think>", ""),
+    # No usage + literal  thinking tags recovered by the parser: both shares >= 1.
+    full = " thinkingreasoning here</think>The answer is 42"
+    out = assemble(
+        full, "", 0, 1.0,
+        lambda t: (t.split("</think>")[0].replace(" thinking", ""),
                    t.split("</think>")[1].strip()))
     assert out["thinking_tokens"] >= 1 and out["response_tokens"] >= 1
-
 
 def test_accuracy_display_keeps_two_decimals():
     """A benchmark score like 67.69% must never round to 67.7% (or 67.6%)."""
@@ -269,8 +268,8 @@ def test_ui_rendered_backend_strings_have_no_markdown():
     """The React UI renders these strings as plain text, so ** and ` would
     print as literal characters (see invariant 9 in the module docstring)."""
     chunks = {
-        "reads.summary": _source_lines("backend/ops/reads.py", "summary = (", 14),
-        "stats.status_md": _source_lines("backend/ops/stats.py", '"status_md": f"', 4),
+        "history.summary": _source_lines("backend/ops/history.py", "summary = (", 14),
+        "stats.status_md": _source_lines("backend/ops/stats/run_reads.py", '"status_md": f"', 4),
     }
     for label, chunk in chunks.items():
         assert "**" not in chunk, f"{label} carries markdown bold"

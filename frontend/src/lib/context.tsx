@@ -1,8 +1,9 @@
 import { createContext, useCallback, useContext, useMemo, useRef, useSyncExternalStore, type ReactNode } from 'react'
 import type { PollResponse, ModelMetadata } from './api'
 import { isThemeId, THEME_STORAGE_KEY, type ThemeId } from './themes'
+import { shallowEqual } from './utils'
 
-export interface ConnectionState {
+interface ConnectionState {
   apiUrl: string
   apiKey: string
   connected: boolean
@@ -35,7 +36,7 @@ export interface Settings {
   notifyOnRunComplete: boolean
 }
 
-export interface BenchMaxState {
+interface BenchMaxState {
   activeTab: string
   activeRunId: number | null
   activeBatchId: string | null
@@ -53,6 +54,8 @@ export interface BenchMaxState {
   pendingRerun: { model: string; benchmark: string; params: Record<string, unknown> } | null
   historyRefreshKey: number
   showShortcuts: boolean
+  /** Size of the live catalog from GET /api/benchmarks; null until it loads. */
+  benchmarkCount: number | null
   settings: Settings
 }
 
@@ -72,6 +75,7 @@ export type Action =
   | { type: 'SET_PENDING_RERUN'; payload: { model: string; benchmark: string; params: Record<string, unknown> } | null }
   | { type: 'INCREMENT_HISTORY_REFRESH' }
   | { type: 'SET_SHOW_SHORTCUTS'; payload: boolean }
+  | { type: 'SET_BENCHMARK_COUNT'; payload: number }
   | { type: 'SET_SETTINGS'; payload: Omit<Partial<Settings>, 'runDefaults'> & { runDefaults?: Partial<RunDefaults> } }
   | { type: 'RESET_SETTINGS' }
 
@@ -216,6 +220,7 @@ const initialState: BenchMaxState = {
   pendingRerun: null,
   historyRefreshKey: 0,
   showShortcuts: false,
+  benchmarkCount: null,
   settings: loadedSettings,
 }
 
@@ -240,7 +245,11 @@ function reducer(state: BenchMaxState, action: Action): BenchMaxState {
     case 'SET_CONNECTION':
       return { ...state, connection: { ...state.connection, ...action.payload } }
     case 'SET_RUN_STATUS':
-      return state.runStatus === action.payload ? state : { ...state, runStatus: action.payload }
+      // Polls rebuild the payload every tick; keep the previous object (and
+      // therefore every selector's cached value) when nothing actually changed.
+      return shallowEqual(state.runStatus, action.payload)
+        ? state
+        : { ...state, runStatus: action.payload }
     case 'SET_THEME':
       return { ...state, theme: action.payload }
     case 'SET_TELEMETRY_PAUSED':
@@ -267,6 +276,8 @@ function reducer(state: BenchMaxState, action: Action): BenchMaxState {
       return { ...state, historyRefreshKey: state.historyRefreshKey + 1 }
     case 'SET_SHOW_SHORTCUTS':
       return { ...state, showShortcuts: action.payload }
+    case 'SET_BENCHMARK_COUNT':
+      return state.benchmarkCount === action.payload ? state : { ...state, benchmarkCount: action.payload }
     case 'SET_SETTINGS': {
       const { runDefaults, ...rest } = action.payload
       return {

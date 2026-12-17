@@ -34,7 +34,8 @@ text                   MMLU-Pro, IFEval, AIME, UncensorBench, XSTest,
                        BenchMax Code, BenchMax Reason, BenchMax Tectonic,
                        ZebraLogic, IfBench, BenchMax ToolCall,
                        Long Context Memory, Writing Speed Test,
-                       Coding Speed Test, BFCL, GAIA, custom benchmarks
+                       Coding Speed Test, BFCL, GAIA, Epoch Chess Puzzles,
+                       MAST SCT, custom benchmarks
                                   One generation per sample (GAIA: one per turn),
                                   all grading offline. BFCL multi-turn reuses the
                                   stored ``per_turn_output``; GAIA reuses the stored
@@ -50,6 +51,9 @@ sandbox                HumanEval, HumanEval+, BigCodeBench, BigCodeBench-Hard,
                                   reproducible, so ``attempts`` lineage is preserved).
 unsupported            MMMU-Pro
                                   Vision sample; base64 image payloads are not in
+                                  Result rows.
+unsupported            OSWorld-G
+                                  Vision sample; image payloads are not stored in
                                   Result rows.
 unsupported            Tau3-Airline
                                   ``score()`` needs the mutated in-memory airline DB
@@ -71,6 +75,7 @@ from backend.config import AGGREGATE_TASK_IDS
 from backend.database import Run, Result, get_db
 from backend.ops.bench import BENCHMARK_CLASSES, _instantiate_benchmark, _run_async
 from backend.ops.errors import RunNotFoundError, RunStateError
+from backend.ops.json_fields import is_non_gradeable, parse_json_dict
 from backend.observability import SCORER_REV
 
 logger = logging.getLogger(__name__)
@@ -108,6 +113,8 @@ _TEXT_SUPPORT: Dict[str, str] = {
     "Coding Speed Test": "Single generation, non-empty answer check.",
     "BFCL": "Single-turn AST grading is offline; multi-turn uses stored per_turn_output with the official simplified checker.",
     "GAIA": "score() needs only the stored (think-stripped) assistant texts and dataset ground_truth — no tools re-run.",
+    "Epoch Chess Puzzles": "Single generation, offline chess move scorer (UCI/SAN normalized via python-chess).",
+    "MAST SCT": "Single generation, offline expert-distribution scorer; the run-meta aggregate is recomputed from stored scoring_details.",
 }
 
 _STORED_TRUTH_SUPPORT: Dict[str, str] = {
@@ -128,6 +135,7 @@ _SANDBOX_SUPPORT: Dict[str, str] = {
 
 _UNSUPPORTED_SUPPORT: Dict[str, str] = {
     "MMMU-Pro": "Multimodal benchmark — the base64 image payloads are not stored in Result rows, so the scorer cannot be replayed faithfully.",
+    "OSWorld-G": "Vision benchmark — the image payload is not stored in Result rows, so the scorer cannot be replayed faithfully. Re-run the benchmark instead.",
     "Tau3-Airline": "Multi-turn agentic run with 14 tools and a simulated user; score() needs the mutated in-memory airline DB, which is not persisted in Result rows.",
     "Aider Polyglot (Native)": "Runs upstream Aider's harness inside a container; its model calls happen there rather than through the BenchMax client, so stored answers cannot be replayed. Re-run the benchmark instead.",
 }
@@ -317,13 +325,8 @@ def _json_equal(a: Any, b: Any) -> bool:
 
 
 def _details_dict(raw: Any) -> dict:
-    if isinstance(raw, dict):
-        return dict(raw)
-    try:
-        parsed = json.loads(raw) if raw else {}
-        return parsed if isinstance(parsed, dict) else {}
-    except (TypeError, ValueError):
-        return {}
+    """Parse a scoring_details value with the canonical fallback policy."""
+    return parse_json_dict(raw)
 
 
 def _sample_index(dataset: List[Any]) -> Dict[str, dict]:
@@ -353,24 +356,14 @@ def _synthesize_sample(row: dict) -> Optional[dict]:
 def _non_gradeable(row: dict, *, allow_docker_skipped: bool = False) -> bool:
     """Skip rows that were never graded — replay must not promote them.
 
-    ``allow_docker_skipped`` is the explicit opt-in that re-grades Docker-
-    unavailable skips: the model answer is stored, it was simply never graded.
-    Repetition/halted rows stay excluded either way, and a skip without an
-    explicit ``docker_unavailable`` reason is still never promoted.
+    Delegates to the canonical predicate in backend/ops/json_fields.py (shared
+    with the stats/export/queue skip semantics). ``allow_docker_skipped`` is
+    the explicit opt-in that re-grades Docker-unavailable skips: the model
+    answer is stored, it was simply never graded. Repetition/halted rows stay
+    excluded either way, and a skip without an explicit ``docker_unavailable``
+    reason is still never promoted.
     """
-    details = _details_dict(row.get("scoring_details"))
-    if details.get("repetition") or details.get("halted"):
-        return True
-    if details.get("skipped"):
-        if not (allow_docker_skipped
-                and details.get("skip_reason") == "docker_unavailable"):
-            return True
-    if row.get("finish_reason") == "repetition" or row.get("error_category") == "repetition":
-        return True
-    err = (row.get("error_message") or "").strip()
-    if err.startswith("Skipped:"):
-        return not (allow_docker_skipped and "docker" in err.lower())
-    return err.startswith(("Repetition detected", "Halted"))
+    return is_non_gradeable(row, allow_docker_skipped=allow_docker_skipped)
 
 
 def _rescore_stored_truth(bench, row: dict, sample: dict, gen: dict) -> Optional[dict]:

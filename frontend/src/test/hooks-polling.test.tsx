@@ -9,7 +9,7 @@ import type { PollResponse } from '@/lib/api'
 
 const toastMock = vi.fn()
 
-vi.mock('@/components/ui/toast-provider', () => ({
+vi.mock('@/lib/toast', () => ({
   useToast: () => ({ toast: toastMock }),
   ToastProvider: ({ children }: { children: React.ReactNode }) => <>{children}</>,
 }))

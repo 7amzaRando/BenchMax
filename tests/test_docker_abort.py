@@ -195,12 +195,14 @@ class TestMidRunRecovery:
 class TestBatchChainSkip:
     def _chain(self, run_id):
         from backend.ops.lifecycle import _chain_batch
+        from backend.ops.run_options import RunOptions
         with patch("backend.sandbox.docker_executor.is_sandbox_usable_cached",
                    return_value=False), \
              patch("backend.sandbox.docker_executor.wait_for_docker",
                    return_value=False), \
              patch("backend.ops.lifecycle._start_benchmark_thread") as start:
-            _chain_batch([run_id], "", "", 0.0, 2048, "", True)
+            _chain_batch([run_id], RunOptions(
+                api_url="", temperature=0.0, max_tokens=2048, quick_test=True))
         return start
 
     def test_docker_sibling_is_skipped(self):

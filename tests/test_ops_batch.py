@@ -38,17 +38,20 @@ def _cleanup(path):
 class TestStartBatch:
     def test_empty_guard(self):
         from backend.operations import start_batch
-        rid, bid, msg, df, disp = start_batch("m", [], "http://127.0.0.1:1234/v1")
+        from backend.ops.run_options import RunOptions
+        rid, bid, msg, df, disp = start_batch(
+            "m", [], RunOptions(api_url="http://127.0.0.1:1234/v1"))
         assert rid is None and bid == "" and "No benchmarks" in msg
 
     def test_creates_shared_batch_without_threads(self):
         from backend.operations import start_batch
+        from backend.ops.run_options import RunOptions
         from backend.database import Run, get_db
         with patch("backend.ops.lifecycle._start_benchmark_thread",
                    return_value=MagicMock()) as starter:
             first, bid, msg, _df, disp = start_batch(
-                "m", ["MMLU-Pro", "TruthfulQA"], "http://127.0.0.1:1234/v1",
-                quick_test=True)
+                "m", ["MMLU-Pro", "TruthfulQA"],
+                RunOptions(api_url="http://127.0.0.1:1234/v1", quick_test=True))
             assert starter.called
         assert first is not None and len(bid) == 36 and disp == bid[:8]
         assert "2 benchmarks" in msg
@@ -64,11 +67,14 @@ class TestStartBatch:
 class TestModelQueue:
     def test_empty_guard(self):
         from backend.operations import start_model_queue
-        qid, msg = start_model_queue([], "http://127.0.0.1:1234/v1")
+        from backend.ops.run_options import RunOptions
+        qid, msg = start_model_queue(
+            [], RunOptions(api_url="http://127.0.0.1:1234/v1"))
         assert qid == "" and "No models" in msg
 
     def test_start_captures_thread_without_running(self):
         from backend.operations import start_model_queue
+        from backend.ops.run_options import RunOptions
         captured = {}
 
         class FakeThread:
@@ -81,7 +87,8 @@ class TestModelQueue:
 
         with patch("backend.ops.lifecycle.threading.Thread", FakeThread):
             qid, msg = start_model_queue(
-                [("m", ["MMLU-Pro"])], "http://127.0.0.1:1234/v1", quick_test=True)
+                [("m", ["MMLU-Pro"])],
+                RunOptions(api_url="http://127.0.0.1:1234/v1", quick_test=True))
         assert len(qid) == 36 and "1 model(s), 1 benchmark(s)" in msg
         assert captured.get("started") is True
         assert captured["args"][0].queue_id == qid

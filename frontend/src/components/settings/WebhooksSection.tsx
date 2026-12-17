@@ -8,7 +8,7 @@ import { Section, inputCls, type ToastFn } from './primitives'
 
 // Webhook destinations often carry a secret token in the path — show only
 // the origin so the list stays readable without leaking the full URL.
-export function maskWebhookUrl(url: string): string {
+function maskWebhookUrl(url: string): string {
   try {
     const u = new URL(url)
     const suffix = u.pathname && u.pathname !== '/' ? '/…' : ''

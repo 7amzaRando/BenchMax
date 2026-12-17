@@ -75,7 +75,7 @@ echo [4/5] Checking PyInstaller...
 if %errorlevel% neq 0 (
     echo [4/5] Installing PyInstaller...
     ".venv\Scripts\python.exe" -m pip install "pyinstaller==6.22.3" -q
-    if %errorlevel% neq 0 (
+    if errorlevel 1 (
         echo ERROR: Failed to install PyInstaller.
         pause
         exit /b 1

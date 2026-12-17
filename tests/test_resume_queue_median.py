@@ -11,6 +11,8 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from backend.ops.run_options import RunOptions
+
 
 def _seed_run(status="PAUSED", benchmark="MMLU-Pro", model="m", total=5, index=0):
     from backend.database import Run, get_db
@@ -227,7 +229,9 @@ class TestUnifiedQueue:
         from backend.database import Run, get_db
         _put_fake_thread()
         try:
-            run_id, msg = trigger_run("m", "MMLU-Pro", "http://127.0.0.1:1234/v1", "", quick_test=True)
+            run_id, msg = trigger_run(
+                "m", "MMLU-Pro",
+                RunOptions(api_url="http://127.0.0.1:1234/v1", quick_test=True))
             assert run_id is not None
             assert "queued" in msg.lower()
             with get_db() as db:
@@ -245,7 +249,9 @@ class TestUnifiedQueue:
         _put_fake_thread()
         try:
             resume_run(run_a)
-            run_b, msg = trigger_run("mB", "MMLU-Pro", "http://127.0.0.1:1234/v1", "", quick_test=True)
+            run_b, msg = trigger_run(
+                "mB", "MMLU-Pro",
+                RunOptions(api_url="http://127.0.0.1:1234/v1", quick_test=True))
             assert [e["run_id"] for e in list_queued_resumes()] == [run_a, run_b]
         finally:
             _clear_fake_thread()
@@ -256,7 +262,9 @@ class TestUnifiedQueue:
     def test_idle_fresh_run_starts_immediately(self):
         from backend.operations import trigger_run
         with patch("backend.ops.lifecycle._start_benchmark_thread", return_value=MagicMock()):
-            run_id, msg = trigger_run("m", "MMLU-Pro", "http://127.0.0.1:1234/v1", "", quick_test=True)
+            run_id, msg = trigger_run(
+                "m", "MMLU-Pro",
+                RunOptions(api_url="http://127.0.0.1:1234/v1", quick_test=True))
             assert "started" in msg.lower()
 
     def test_move_queued_up_and_down(self):
@@ -293,7 +301,9 @@ class TestUnifiedQueue:
         from backend.database import Run, get_db
         _put_fake_thread()
         try:
-            run_id, msg = trigger_run("m", "MMLU-Pro", "http://127.0.0.1:1234/v1", "", quick_test=True)
+            run_id, msg = trigger_run(
+                "m", "MMLU-Pro",
+                RunOptions(api_url="http://127.0.0.1:1234/v1", quick_test=True))
         finally:
             _clear_fake_thread()
         cancel_queued_resume(run_id)
@@ -306,7 +316,8 @@ class TestUnifiedQueue:
         _put_fake_thread()
         try:
             first_id, batch_id, msg, _df, _disp = start_batch(
-                "m", ["MMLU-Pro", "AIME"], "http://127.0.0.1:1234/v1", "", quick_test=True
+                "m", ["MMLU-Pro", "AIME"],
+                RunOptions(api_url="http://127.0.0.1:1234/v1", quick_test=True),
             )
         finally:
             _clear_fake_thread()

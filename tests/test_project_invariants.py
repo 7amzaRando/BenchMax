@@ -21,6 +21,8 @@ def _read(p):
 def _config():
     import ast
 
+    from backend import config as config_mod
+
     tree = ast.parse(_read("backend/config.py"))
     out = {}
     for node in tree.body:
@@ -31,7 +33,28 @@ def _config():
                         out[t.id] = ast.literal_eval(node.value)
                     except Exception:
                         pass
+    # BENCHMARKS/BENCHMARK_META/DATASETS are derived views of
+    # BENCHMARK_REGISTRY, not literal assignments, so read them live.
+    for key in ("BENCHMARKS", "BENCHMARK_META", "DATASETS"):
+        if key not in out and hasattr(config_mod, key):
+            out[key] = getattr(config_mod, key)
     return out
+
+
+def test_benchmark_registry_entries_are_complete():
+    """The single declarative registry: every entry carries everything the
+    derived views need, and names are unique."""
+    from backend.config import BENCHMARK_REGISTRY
+
+    names = [entry.name for entry in BENCHMARK_REGISTRY]
+    assert len(names) == len(set(names)), "duplicate names in BENCHMARK_REGISTRY"
+    for entry in BENCHMARK_REGISTRY:
+        assert entry.label and entry.category and entry.short, entry.name
+        assert entry.samples > 0, entry.name
+        assert entry.module.startswith("backend.benchmarks."), entry.name
+        assert entry.class_name, entry.name
+        if not entry.runtime_generated:
+            assert entry.dataset, f"{entry.name}: no dataset declared"
 
 
 # ---------------------------------------------------------------- A: registry
@@ -50,8 +73,8 @@ def test_benchmark_count_and_sample_total():
     from backend.config import BENCHMARK_META
 
     cfg = _config()
-    assert len(cfg["BENCHMARKS"]) == 36
-    assert sum(v["samples"] for v in BENCHMARK_META.values()) == 42737
+    assert len(cfg["BENCHMARKS"]) == 39
+    assert sum(v["samples"] for v in BENCHMARK_META.values()) == 43521
 
 
 def test_every_mapped_class_is_in_config():

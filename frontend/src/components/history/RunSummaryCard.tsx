@@ -2,7 +2,7 @@ import { Fragment } from 'react'
 import { Button } from '@/components/ui/button'
 import ExportFormatSelect, { type ExportFormatValue } from '@/components/ui/export-format-select'
 
-export interface RunSummaryCardProps {
+interface RunSummaryCardProps {
   summaryPairs: { title?: string; pairs: [string, string][] }
   exportFormat: ExportFormatValue
   onExportFormatChange: (value: ExportFormatValue) => void

@@ -16,12 +16,14 @@
 #
 # Build (from the repo root, context = repo root):
 #   docker build -t benchmax-aider-bench -f backend/docker/Dockerfile.aider-bench .
+# Override the mutable sandbox base with --build-arg BASE_IMAGE=<tag or digest>.
 #
 # The vendored checkouts under .aider-bench/ are mounted at run time by
 # scripts/aider_native.py; the aider source is also baked here so the venv can
 # be installed at build time (a run-time mount shadows it with the same tree).
 
-FROM benchmax-sandbox:latest
+ARG BASE_IMAGE=benchmax-sandbox:latest
+FROM ${BASE_IMAGE}
 
 USER root
 

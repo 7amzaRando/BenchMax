@@ -21,7 +21,7 @@ class TestRegistration:
         # Exact count: a benchmark accidentally dropped from the registry
         # fails here instead of passing a ">= 35" floor. Update this number
         # when intentionally adding/removing one.
-        assert len(names) == 36
+        assert len(names) == 39
         assert len(names) == len(set(names)), "duplicate benchmark names"
         assert "HumanEval+" in names
         assert "Tau2-Telecom" not in names  # removed: cannot be leaderboard-comparable locally

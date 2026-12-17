@@ -1,7 +1,8 @@
-# Build context for backend/docker/Dockerfile (docker build -f ... .).
-# Keep the sandbox image small and avoid leaking local state into layers.
+# Build context for backend/docker/Dockerfile and Dockerfile.aider-bench
+# (docker build -f backend/docker/<file> .). Keep local state and large
+# regeneratable files out of the context; the Dockerfiles COPY only code.
 
-# Local Python environment and caches
+# ── Local Python environment and caches ──────────────────────────────
 .venv/
 venv/
 ENV/
@@ -10,8 +11,9 @@ __pycache__/
 *.pyc
 .pytest_cache/
 .mypy_cache/
+.ruff_cache/
 
-# Runtime data, secrets, exports, DBs
+# ── Runtime state, secrets, databases ────────────────────────────────
 records/
 *.db
 *.db-wal
@@ -20,8 +22,10 @@ records/
 .env.*
 *.pem
 *.key
+*.log
+logs/
 
-# Node / frontend build artifacts
+# ── Node / frontend build artifacts ──────────────────────────────────
 node_modules/
 **/node_modules/
 frontend/dist/
@@ -29,25 +33,33 @@ site/node_modules/
 site/.next/
 site/out/
 
-# Large / regeneratable datasets (mini datasets stay in the context for tests)
-data/*_full.json
-data/*_images/
-data/gaia_attachments/
+# ── Large / regeneratable datasets ───────────────────────────────────
+# Nothing in either Dockerfile COPYs from data/; datasets are installed by
+# the host app at runtime.
+data/
 
-# Logs, VCS, scratch
-*.log
-logs/
+# ── Build output, VCS, scratch ───────────────────────────────────────
+dist/
+build/
 .git/
 .gitignore
 tmp/
 .tmp_*
 Testing-*/
+.opencode/
+looplab/
 
-# Explicitly REQUIRED by the Dockerfile COPY lines — never exclude these.
+# ── Explicitly REQUIRED by the Dockerfile COPY lines — never exclude ──
+# backend/docker/Dockerfile:
+#   COPY backend/sandbox/container_runner.py ...
+#   COPY backend/benchmarks/evalplus_official/ ...
 !backend/sandbox/container_runner.py
 !backend/benchmarks/evalplus_official/
 !backend/benchmarks/evalplus_official/**
 
-# Aider-native checkouts: keep VCS and run output out of the build context
+# Aider-native checkouts: Dockerfile.aider-bench COPYs .aider-bench/aider and
+# .aider-bench/polyglot-benchmark/java/exercises/practice/affine-cipher from the
+# context, so those trees stay. Only VCS metadata and run output are excluded
+# (.dockerignore cannot reliably re-include files under an excluded parent).
 .aider-bench/**/.git/
 .aider-bench/benchmarks/

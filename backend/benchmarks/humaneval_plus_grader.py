@@ -134,16 +134,33 @@ def load_problems(quick_test: bool = False) -> List[Dict[str, Any]]:
     return problems
 
 
+def _official_problem(problem: Dict[str, Any], quick_test: bool) -> Dict[str, Any]:
+    """Return the hash-validated official row for ``problem["task_id"]``.
+
+    ``compute_expected`` exec()s ``canonical_solution`` in the host process, so
+    a caller-supplied dict must never reach ``trusted_exec``: resolving the row
+    through ``load_problems`` makes the ``OFFICIAL_ROWS_SHA256`` gate
+    structural instead of a check that can be bypassed by building the dict
+    directly.
+    """
+    task_id = problem.get("task_id")
+    for row in load_problems(quick_test):
+        if row["task_id"] == task_id:
+            return row
+    raise ValueError(f"{task_id}: not an official v0.1.10 task — refusing to execute")
+
+
 def compute_expected(problem: Dict[str, Any], quick_test: bool = False) -> Dict[str, Any]:
     """Official ``get_groundtruth`` for one task, cached by dataset hash."""
-    key = (dataset_hash(quick_test), problem["task_id"])
+    official = _official_problem(problem, quick_test)
+    key = (dataset_hash(quick_test), official["task_id"])
     if key in _expected_cache:
         return _expected_cache[key]
 
-    code = problem["prompt"] + problem["canonical_solution"]
-    entry_point = problem["entry_point"]
-    base, base_time = trusted_exec(code, problem["base_input"], entry_point, record_time=True)
-    plus, plus_time = trusted_exec(code, problem["plus_input"], entry_point, record_time=True)
+    code = official["prompt"] + official["canonical_solution"]
+    entry_point = official["entry_point"]
+    base, base_time = trusted_exec(code, official["base_input"], entry_point, record_time=True)
+    plus, plus_time = trusted_exec(code, official["plus_input"], entry_point, record_time=True)
     oracle = {
         "base": base, "base_time": base_time,
         "plus": plus, "plus_time": plus_time,

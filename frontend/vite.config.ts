@@ -1,8 +1,8 @@
+/// <reference types="vitest/config" />
 import { defineConfig } from 'vite'
 import react from '@vitejs/plugin-react'
 import path from 'path'
 
-/// <reference types="vitest/config" />
 export default defineConfig({
   plugins: [react()],
   resolve: {
@@ -31,10 +31,11 @@ export default defineConfig({
     // still parallel (CI runners have fewer cores anyway).
     maxWorkers: 4,
     // Coverage thresholds run in CI via `npm run test:coverage`; they are
-    // scoped by glob to the pure lib modules; chart and other presentational
-    // components plus test files are reported but not gated.
+    // scoped by glob so a whole area cannot silently lose its tests while the
+    // global average stays green. Every floor sits a few points below the
+    // measured value (see frontend coverage report) so CI is not flaky.
     // api.ts/hooks.ts are large accessors whose suites are still growing, so
-    // they get a regression floor (70/60) until they reach the 80/80 target
+    // they get a regression floor (70/58) until they reach the 80/80 target
     // already held by the small, fully covered modules.
     coverage: {
       provider: 'v8',
@@ -45,7 +46,11 @@ export default defineConfig({
         // Ratchet: api/hooks function coverage currently sits just under 60%,
         // so the floor is pinned at the measured level until its suites grow.
         'src/lib/{api,hooks}.ts': { lines: 70, functions: 58 },
-        'src/lib/{context,themes,utils,version}.{ts,tsx}': { lines: 80, functions: 80 },
+        'src/lib/{context,themes,utils,version,motion}.{ts,tsx}': { lines: 80, functions: 80 },
+        // Directory floors: measured 73.4% lines / 67.3% functions across all
+        // of components (incl. history/settings/ui), and 59.2% / 45.8% for pages.
+        'src/components/**': { lines: 70, functions: 64 },
+        'src/pages/**': { lines: 56, functions: 43 },
       },
     },
   },

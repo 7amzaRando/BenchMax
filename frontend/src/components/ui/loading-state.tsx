@@ -1,7 +1,7 @@
 import { cn } from '@/lib/utils'
 import { Spinner, type SpinnerProps } from './spinner'
 
-export interface LoadingStateProps {
+interface LoadingStateProps {
   label?: string
   size?: SpinnerProps['size']
   className?: string

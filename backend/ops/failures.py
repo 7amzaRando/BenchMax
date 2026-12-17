@@ -11,9 +11,8 @@ The bucket names are stable API values: they are what
 ``GET /api/runs/{id}`` returns in ``failure_breakdown``. Do not rename them.
 """
 
-import json
-
 from backend.config import AGGREGATE_TASK_IDS  # noqa: F401  (re-export: one literal set in config.py)
+from backend.ops.json_fields import parse_json_dict
 
 # Stable, ordered bucket list (also the documented set of valid `failure_types`).
 FAILURE_TYPES = (
@@ -99,14 +98,11 @@ _EXECUTION_MARKERS = (
 
 
 def _parse_details(scoring_details) -> dict:
-    """Best-effort parse of the ``Result.scoring_details`` JSON column."""
-    if isinstance(scoring_details, dict):
-        return scoring_details
-    try:
-        parsed = json.loads(scoring_details or "{}")
-        return parsed if isinstance(parsed, dict) else {}
-    except Exception:
-        return {}
+    """Best-effort parse of the ``Result.scoring_details`` JSON column.
+
+    Canonical fallback policy (backend/ops/json_fields.py): malformed -> {}.
+    """
+    return parse_json_dict(scoring_details)
 
 
 def classify_failure(scoring_details, error_message) -> str:

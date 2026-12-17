@@ -21,6 +21,7 @@ beforeEach(() => {
   fetchMock.mockReset()
   vi.stubGlobal('fetch', fetchMock)
   localStorage.clear()
+  sessionStorage.clear()
 })
 
 afterEach(() => {
@@ -70,7 +71,9 @@ describe('LanLoginGate', () => {
     fireEvent.change(screen.getByLabelText('LAN password'), { target: { value: 's3cret' } })
     fireEvent.click(screen.getByRole('button', { name: 'Unlock' }))
     expect(await screen.findByText('secret-child')).toBeInTheDocument()
-    expect(localStorage.getItem('bm_lan_token')).toBe('abc123')
+    // Tab-scoped: the token lives in sessionStorage, never in localStorage.
+    expect(sessionStorage.getItem('bm_lan_token')).toBe('abc123')
+    expect(localStorage.getItem('bm_lan_token')).toBeNull()
   })
 
   it('isLanUnauthorized detects LAN 401 errors only', () => {
@@ -92,7 +95,7 @@ describe('LanLoginGate', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Unlock' }))
     expect(await screen.findByText(/Wrong password/)).toBeInTheDocument()
     expect(screen.queryByText('secret-child')).not.toBeInTheDocument()
-    expect(localStorage.getItem('bm_lan_token')).toBeNull()
+    expect(sessionStorage.getItem('bm_lan_token')).toBeNull()
     await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2))
   })
 })

@@ -331,11 +331,15 @@ class TestRetryByFailureType:
         by_type = self._task_ids(rid)
         assert by_flag == by_type == ["t/skip"]
 
-    def test_multiple_types_union_in_first_seen_order(self):
+    def test_multiple_types_union_selects_both_types(self):
         rid = self._seed_mixed()
         out = self._retry(rid, failure_types=["no_answer", "extraction"])
         assert out["retried"] == 2
-        assert self._task_ids(rid) == ["t/noans", "t/extract"]
+        # Row order is not contractual: the selection query has no ORDER BY, so
+        # it follows whatever index SQLite picks. After the schema-v7 migration
+        # dropped the redundant run_id index, that is the (run_id, task_id)
+        # unique index. Assert the union, not an incidental scan order.
+        assert set(self._task_ids(rid)) == {"t/noans", "t/extract"}
 
     def test_no_filter_retries_all_failed(self):
         rid = self._seed_mixed()

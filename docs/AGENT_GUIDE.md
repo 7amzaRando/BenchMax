@@ -63,7 +63,7 @@ py cli.py results --run-id 1 --json
 
 | Command | What it does | Example |
 |---------|-------------|---------|
-| `benchmarks` | List all 36 benchmarks | `py cli.py benchmarks` |
+| `benchmarks` | List all 39 benchmarks | `py cli.py benchmarks` |
 | `datasets` | Show install status | `py cli.py datasets` |
 
 ### Run a Benchmark
@@ -240,6 +240,9 @@ py cli.py telemetry    # CPU/RAM/GPU stats
 | `GAIA` | Multi-Step Reasoning | ~165 |
 | `Tau3-Airline` | Agentic Tool Use | 50 |
 | `BenchMax ToolCall` | Tool Use | 100 |
+| `Epoch Chess Puzzles` | Chess Reasoning | 100 |
+| `MAST SCT` | Clinical Reasoning (Script Concordance) | 174 |
+| `OSWorld-G` | GUI Grounding (vision) | 510 |
 
 ---
 

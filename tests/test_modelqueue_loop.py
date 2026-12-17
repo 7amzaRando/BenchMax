@@ -83,6 +83,7 @@ def _make_fake_bench(behaviors, calls):
 def _run_queue(models, behaviors, unload_fail=False):
     """Run the queue loop synchronously with all I/O mocked. Returns (qid, client, calls)."""
     from backend.operations import _run_model_queue_in_thread
+    from backend.ops.run_options import RunOptions
 
     client = _FakeClient(unload_fail=unload_fail)
     calls = []
@@ -95,13 +96,15 @@ def _run_queue(models, behaviors, unload_fail=False):
     with patch("backend.ops.modelqueue._make_client", return_value=client), \
          patch("backend.ops.modelqueue._instantiate_benchmark", side_effect=_fake_instantiate), \
          patch("backend.ops.modelqueue.time.sleep", return_value=None):
-        _run_model_queue_in_thread(qid, models, API_URL, "", 0.0, 2048, "", True)
+        _run_model_queue_in_thread(
+            qid, models, RunOptions(api_url=API_URL, quick_test=True))
     return qid, client, calls
 
 
 def _run_queue_load_failure(model_id, body="boom"):
     """Run the queue loop with a client whose load_model returns HTTP 500."""
     from backend.operations import _run_model_queue_in_thread
+    from backend.ops.run_options import RunOptions
 
     class _FailLoadClient:
         def __init__(self):
@@ -119,7 +122,9 @@ def _run_queue_load_failure(model_id, body="boom"):
     qid = str(uuid.uuid4())
     with patch("backend.ops.modelqueue._make_client", return_value=_FailLoadClient()), \
          patch("backend.ops.modelqueue.time.sleep", return_value=None):
-        _run_model_queue_in_thread(qid, [(model_id, ["MMLU-Pro"])], API_URL, "", 0.0, 2048, "", True)
+        _run_model_queue_in_thread(
+            qid, [(model_id, ["MMLU-Pro"])],
+            RunOptions(api_url=API_URL, quick_test=True))
     return qid
 
 
@@ -228,8 +233,11 @@ class TestModelQueueLoop:
             def start(self):
                 captured["started"] = True
 
+        from backend.ops.run_options import RunOptions
         with patch("backend.ops.modelqueue.threading.Thread", _FakeThread):
-            qid, _msg = start_model_queue([("fresh-model", ["MMLU-Pro"])], API_URL, quick_test=True)
+            qid, _msg = start_model_queue(
+                [("fresh-model", ["MMLU-Pro"])],
+                RunOptions(api_url=API_URL, quick_test=True))
         assert captured.get("started") is True
         assert qid != failed_qid
 
@@ -285,7 +293,8 @@ class TestQueueRunControls:
         with get_db() as db:
             assert db.query(Run).filter(Run.id == rid).first().status == "PAUSED"
 
-        msg = resume_run(rid, api_url=API_URL)
+        from backend.ops.run_options import RunOptions
+        msg = resume_run(rid, RunOptions(api_url=API_URL))
         assert "resumed in model queue" in msg
         assert get_model_queue_state()["status"] == "running"
         with _state._pause_events_lock:
@@ -297,6 +306,7 @@ class TestQueueRunControls:
     def test_resumed_queue_run_loads_and_unloads_its_model(self):
         from backend.database import Run, get_db
         from backend.operations import _start_benchmark_thread
+        from backend.ops.run_options import RunOptions
 
         with get_db() as db:
             rec = Run(model_name="m-resume-load", benchmark_name="MMLU-Pro", status="PENDING",
@@ -323,8 +333,9 @@ class TestQueueRunControls:
         with patch("backend.ops.lifecycle._make_client", return_value=client), \
              patch("backend.ops.lifecycle._instantiate_benchmark", side_effect=_DoneBench):
             thread = _start_benchmark_thread(
-                rid, API_URL, "", None, 2048, "",
-                benchmark_name="MMLU-Pro", quick_test=True)
+                rid, RunOptions(api_url=API_URL, temperature=None,
+                                max_tokens=2048, quick_test=True),
+                benchmark_name="MMLU-Pro")
             if thread is not None:
                 thread.join(timeout=10)
         assert client.loaded == ["m-resume-load"]
@@ -373,21 +384,42 @@ def test_wait_for_idle_blocks_while_a_finishing_thread_chains(monkeypatch):
     pop → chain → drain; ``_queue_wait_for_idle`` checks idleness under the
     same lock, so it can never decide "idle" inside that window and start
     loading the next model under a chained benchmark.
+
+    Coordination is event-based (no sleeps): a signaling lock wrapper reports
+    the moment the waiter starts acquiring the lock, and the main thread holds
+    the real lock until the assertion is done.
     """
     import threading
-    import time as time_mod
 
     from backend.ops import modelqueue, state
+
+    class _SignalingLock:
+        """Set ``attempted`` when entered, then block on the real lock."""
+
+        def __init__(self, inner, attempted):
+            self._inner = inner
+            self._attempted = attempted
+
+        def __enter__(self):
+            self._attempted.set()
+            return self._inner.__enter__()
+
+        def __exit__(self, *exc):
+            return self._inner.__exit__(*exc)
 
     monkeypatch.setattr(state, "_active_threads", {})  # no run is active
     with state._model_queue_lock:
         saved = dict(state._model_queue_state)
         state._model_queue_state.update(status="idle", message="")
+    real_lock = state._resume_drain_lock
+    attempted = threading.Event()
+    monkeypatch.setattr(
+        state, "_resume_drain_lock", _SignalingLock(real_lock, attempted))
     try:
         waiter = threading.Thread(target=modelqueue._queue_wait_for_idle, daemon=True)
-        with state._resume_drain_lock:  # held = a finishing thread is chaining
+        with real_lock:  # held = a finishing thread is chaining
             waiter.start()
-            time_mod.sleep(0.2)
+            assert attempted.wait(timeout=5), "waiter never tried to acquire the lock"
             with state._model_queue_lock:
                 assert state._model_queue_state["status"] == "pending"
         waiter.join(timeout=5)
@@ -404,6 +436,7 @@ def test_staging_reuses_existing_run_rows():
     """Resume staging is idempotent: no duplicate rows for the same benchmark."""
     from backend.database import Run, get_db
     from backend.ops.modelqueue import _QueueConfig, _stage_model_runs
+    from backend.ops.run_options import RunOptions
 
     qid = str(uuid.uuid4())
     with get_db() as db:
@@ -414,7 +447,9 @@ def test_staging_reuses_existing_run_rows():
         db.refresh(rec)
         rid = rec.id
 
-    cfg = _QueueConfig(qid, [("m1", ["MMLU-Pro"])], API_URL, "", 0.0, 2048, "", True)
+    cfg = _QueueConfig(
+        qid, [("m1", ["MMLU-Pro"])],
+        RunOptions(api_url=API_URL, quick_test=True))
     assert _stage_model_runs(cfg, "m1", ["MMLU-Pro"]) == [rid]
     with get_db() as db:
         assert db.query(Run).filter(Run.batch_id == qid).count() == 1

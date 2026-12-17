@@ -3,7 +3,7 @@ import { Zap, Github, ExternalLink } from 'lucide-react'
 
 const FOOTER_LINKS: Record<string, { href: string; label: string; external?: boolean }[]> = {
   Product: [
-    { href: '/benchmarks/', label: '36 benchmarks' },
+    { href: '/benchmarks/', label: '39 benchmarks' },
     { href: '/features/', label: 'Features' },
     { href: '/results/', label: 'Results' },
   ],
@@ -38,7 +38,7 @@ export default function Footer() {
             </p>
             <div className="mt-4 flex flex-wrap gap-2">
               <span className="pill bg-white/[0.06] border-white/[0.08] text-muted-fg">AGPL v3</span>
-              <span className="pill bg-primary/10 border-primary/20 text-primary">v3.0.2</span>
+              <span className="pill bg-primary/10 border-primary/20 text-primary">v3.1.0</span>
             </div>
           </div>
 

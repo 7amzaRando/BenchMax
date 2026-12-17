@@ -21,8 +21,11 @@ Properties pinned here:
    region (Aider retry rows — see the file's ``reason`` field).
 
 ``_detect`` loads the tail into the same buffer the stream fills and runs the
-confirmation counter to its threshold (6 calls covers the content threshold of
-4 and the reasoning threshold of 3).
+confirmation counter past its threshold. The shipped v5 config confirms after
+2 consecutive events in both phases (``_rep_required_reasoning`` /
+``_rep_required_content``), and the call budget is derived from those
+attributes plus a margin for checks that don't flag (per-check cadence,
+strategy gating) instead of being hard-coded.
 """
 import json
 from pathlib import Path
@@ -56,12 +59,13 @@ def _phase(row: dict) -> str:
 
 
 def _detect(text: str, phase: str, *, old_d: bool = False, old_a: bool = False,
-            calls: int = 6) -> bool:
+            calls: int | None = None) -> bool:
     """Replay the final detector buffer and return whether it confirms a loop.
 
     ``old_d`` / ``old_a`` replay the pre-fix reasoning rules for one strategy.
     The current-code arm always uses the shipped defaults, so reverting a fix
-    breaks its test.
+    breaks its test. ``calls`` defaults to the configured confirmation
+    thresholds plus a 4-call margin (some checks don't flag even on a loop).
     """
     client = LMStudioClient(base_url="http://127.0.0.1:1234/v1")
     if old_d:
@@ -72,6 +76,9 @@ def _detect(text: str, phase: str, *, old_d: bool = False, old_a: bool = False,
         client._rep_a_reasoning_min = 2
         client._rep_c_min = 3
     client._rep_buffers[phase] = text[-client._rep_max_len:]
+    if calls is None:
+        calls = max(client._rep_required_reasoning,
+                    client._rep_required_content) + 4
     return any(client._check_repetition(phase) for _ in range(calls))
 
 

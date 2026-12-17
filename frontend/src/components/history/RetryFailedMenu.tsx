@@ -3,7 +3,7 @@ import { Button } from '@/components/ui/button'
 import type { FailureType } from '@/lib/api'
 import { RETRY_FAILURE_LABELS } from './format'
 
-export interface RetryFailedMenuProps {
+interface RetryFailedMenuProps {
   runtimeGenerated: boolean
   benchmarkName: string
   busy: boolean

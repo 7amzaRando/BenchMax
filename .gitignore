@@ -108,6 +108,10 @@ records/*.log
 # Mini datasets (5 samples) stay tracked for tests/.exe; full corpora are large
 data/mmmu_pro_images/
 data/mmmu_pro_full.json
+data/osworld_g_images/
+data/chess_puzzles_full.json
+data/mast_sct_full.json
+data/osworld_g_full.json
 data/livecodebench_full.json
 data/scicode_test_data.h5
 # 119 MB with full LOCOMO contexts - over GitHub's 100 MB file limit.
@@ -135,11 +139,15 @@ site/out/
 
 # ── Temporary / scratch ─────────────────────────────────────────────
 tmp/
+tmp_*.py
 .tmp_*
 Testing-*/
 *.tmp
 *.bak
 *.orig
+
+# ── Local-only anti-loop research suite (never committed) ───────────
+looplab/
 
 # ── Markdown docs ───────────────────────────────────────────────────
 # All markdown ignored except root README (project docs stay local)

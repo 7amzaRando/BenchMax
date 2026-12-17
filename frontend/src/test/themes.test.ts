@@ -6,7 +6,7 @@ import {
   THEMES, THEME_MAP, isThemeId, isDarkTheme, themeFamily,
   DEFAULT_LIGHT, DEFAULT_DARK,
 } from '@/lib/themes'
-import { APP_VERSION, BENCHMARK_COUNT } from '@/lib/version'
+import { APP_VERSION } from '@/lib/version'
 
 describe('themes registry', () => {
   it('has 7 themes with unique ids', () => {
@@ -57,14 +57,12 @@ describe('version constants', () => {
     expect(APP_VERSION).toBe(pkg.version)
   })
 
-  it('BENCHMARK_COUNT matches the live backend catalog size', () => {
-    // Derive from the server config (the API's source of truth) instead of
-    // duplicating a magic number in the test.
-    const configPath = join(process.cwd(), '..', 'backend', 'config.py')
-    const source = readFileSync(configPath, 'utf8')
-    const block = /^BENCHMARKS = \[([\s\S]*?)^\]/m.exec(source)?.[1] ?? ''
-    const catalogSize = [...block.matchAll(/^    \(/gm)].length
-    expect(catalogSize).toBeGreaterThan(0)
-    expect(BENCHMARK_COUNT).toBe(catalogSize)
+  it('version.ts carries no hardcoded benchmark count', () => {
+    // The count now comes from the live catalog (GET /api/benchmarks) through
+    // the app store, so there is no fallback constant left to drift from the
+    // single registry in backend/config.py. Keep it from creeping back in.
+    const versionPath = join(process.cwd(), 'src', 'lib', 'version.ts')
+    const source = readFileSync(versionPath, 'utf8')
+    expect(source).not.toMatch(/BENCHMARK_COUNT/)
   })
 })

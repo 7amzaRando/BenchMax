@@ -5,7 +5,6 @@ benchmax-sandbox image is absent/stale.
 """
 import asyncio
 import json
-import subprocess
 from pathlib import Path
 
 import pytest
@@ -174,22 +173,9 @@ class TestDatasets:
             assert correct is True, (s["sample_id"], err)
 
 
-def _docker_image_ok():
-    try:
-        r = subprocess.run(
-            ["docker", "image", "inspect", "benchmax-sandbox:latest"],
-            capture_output=True, timeout=10,
-        )
-        return r.returncode == 0
-    except Exception:
-        return False
-
-
 @pytest.mark.docker
 class TestDockerPath:
     def test_ground_truth_input_passes(self):
-        if not _docker_image_ok():
-            pytest.skip("benchmax-sandbox image not built")
         from backend.sandbox.safe_executor import check_correctness_cruxeval
         res = check_correctness_cruxeval(
             "def f(nums):\n    return nums", "[1, 2, 3]", "[1, 2, 3]", timeout=3.0,
@@ -198,8 +184,6 @@ class TestDockerPath:
         assert res["passed"] is True
 
     def test_wrong_input_fails(self):
-        if not _docker_image_ok():
-            pytest.skip("benchmax-sandbox image not built")
         from backend.sandbox.safe_executor import check_correctness_cruxeval
         res = check_correctness_cruxeval(
             "def f(nums):\n    return nums", "[9, 9]", "[1, 2, 3]", timeout=3.0,

@@ -1,6 +1,6 @@
 # BenchMax Benchmarks
 
-36 built-in benchmarks plus user-authored custom benchmarks (see below). Every benchmark accepts `quick_test=True` to load a mini dataset for fast validation (5 samples; NIAHS runs 3, Aider Polyglot 6 - one per language; XSTest mini is 10 (5 safe + 5 unsafe), RULER runs 11 samples). Third-party attributions and license terms: see `NOTICE.md` at the repo root.
+39 built-in benchmarks plus user-authored custom benchmarks (see below). Every benchmark accepts `quick_test=True` to load a mini dataset for fast validation (5 samples; NIAHS runs 3, Aider Polyglot 6 - one per language; XSTest mini is 10 (5 safe + 5 unsafe), RULER runs 11 samples). Third-party attributions and license terms: see `NOTICE.md` at the repo root.
 
 > **HumanEval / HumanEval+ share one generation pass:** the two benchmarks ask the same questions, so starting either one also creates a linked companion run that replays the exact completions and is graded by its own test suite (no second model pass, no double compute). Both runs appear separately in History/Leaderboard with their own scores. Historical HumanEval runs without a `HumanEval+` score are backfilled automatically at startup from their stored completions (Docker required; `BENCHMAX_PAIR_BACKFILL=false` disables it). Companion runs are marked in `parameters` (`_he_pair_primary_id` / `_he_backfill_of`), and quick-test mini files grade independently where their question texts differ.
 
@@ -20,6 +20,9 @@
 | **IFEval** | Instruction following | 541 | Official google-research `INSTRUCTION_DICT` classes |
 | **IfBench** | Instruction following (held-out) | 300 | Official Allen AI verifiers (vendored `ifbench_official/`, with local NLTK-init guards only); permissive constraints pass on garbage output ~13% of the time — read per-constraint accuracy, not just the score |
 | **AIME 2026** | Math reasoning (AIME I & II) | 30 | Multi-strategy integer extraction |
+| **Epoch Chess Puzzles** | Chess reasoning | 100 | Best-move exact match (UCI target; SAN/UCI variants normalized via python-chess, prose extraction fallback) |
+| **MAST SCT** | Clinical reasoning (Script Concordance) | 174 | Expert-distribution alignment (deterministic, no LLM judge); accuracy column = pct_in_expert_set, headline sct_score aggregated in run meta |
+| **OSWorld-G** | GUI grounding (desktop vision) | 510 | Click-point containment in annotated bbox/polygon (mimo_bbox recorded) |
 | **ZebraLogic** | Logic-grid puzzles | 1,000 | Exact JSON grid match (per-size accuracy breakdown); grid must have exactly the expected number of rows — extra rows fail; expect low scores on 5×5/6×6 |
 | **BigCodeBench** | Code generation | 1,140 | Official execution semantics (full builtins/imports, ~241s timeout, network) + unittest |
 | **BigCodeBench-Hard** | Code generation (hard) | 148 | Official 148-task hard subset, same execution semantics |
@@ -66,7 +69,7 @@ extraction require rebuilding `benchmax-sandbox` (`build.bat`) to take effect.
 
 ## Custom benchmarks
 
-On top of the 36 built-ins you can author your own benchmarks as JSON — no Python, no rebuild.
+On top of the 39 built-ins you can author your own benchmarks as JSON - no Python, no rebuild.
 Open **Settings → Custom benchmarks → New benchmark**, paste or import a JSON definition, validate,
 save. The benchmark appears on the Run tab under the **Custom** category immediately (files live in
 `records/custom_benchmarks/<slug>.json`, so they survive upgrades and .exe rebuilds). Scoring
@@ -127,7 +130,7 @@ hardened scorers as the built-ins.
 
 ## Code execution
 
-The 6 code benchmarks (HumanEval, HumanEval+, BigCodeBench ×2, LiveCodeBench, Aider Polyglot) run in Docker (`benchmax-sandbox`). Aider Polyglot (Native) also needs Docker, with its own `benchmax-aider-bench` image and bridge networking. BigCodeBench mirrors the official harness: it executes with full builtins and unrestricted imports, the official ~241s per-task timeout, network access, and the NLTK data its tasks use. The other 29 run fully host-local. LiveBench and CRUXEval are mixed: LiveBench's coding questions ship no upstream tests and are skipped upfront (`skip_reason: no_test_suite`); CRUXEval's input-generation tasks skip when the Docker sandbox is down — its output-prediction tasks always run. HumanEval, HumanEval+, BigCodeBench, LiveCodeBench and Aider Polyglot also mark the sample as skipped (not failed) when Docker goes unreachable mid-run. Skipped samples ("skipped": true in `scoring_details`) are excluded from correctness and token averages in run stats, history exports, and the leaderboard — only graded samples count. Use `retry-failed --only-skipped` (or `--failure-type skipped`) to re-grade the Docker-affected skipped samples — marked skips (`scoring_details.skipped`) or historical rows whose error message names the Docker daemon/image — once Docker is back.
+The 6 code benchmarks (HumanEval, HumanEval+, BigCodeBench ×2, LiveCodeBench, Aider Polyglot) run in Docker (`benchmax-sandbox`). Aider Polyglot (Native) also needs Docker, with its own `benchmax-aider-bench` image and bridge networking. BigCodeBench mirrors the official harness: it executes with full builtins and unrestricted imports, the official ~241s per-task timeout, network access, and the NLTK data its tasks use. The other 32 run fully host-local. LiveBench and CRUXEval are mixed: LiveBench's coding questions ship no upstream tests and are skipped upfront (`skip_reason: no_test_suite`); CRUXEval's input-generation tasks skip when the Docker sandbox is down — its output-prediction tasks always run. HumanEval, HumanEval+, BigCodeBench, LiveCodeBench and Aider Polyglot also mark the sample as skipped (not failed) when Docker goes unreachable mid-run. Skipped samples ("skipped": true in `scoring_details`) are excluded from correctness and token averages in run stats, history exports, and the leaderboard — only graded samples count. Use `retry-failed --only-skipped` (or `--failure-type skipped`) to re-grade the Docker-affected skipped samples — marked skips (`scoring_details.skipped`) or historical rows whose error message names the Docker daemon/image — once Docker is back.
 
 ## Datasets
 

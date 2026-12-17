@@ -1,4 +1,4 @@
-export interface HistoryStats {
+interface HistoryStats {
   total_runs: number
   completed_runs: number
   total_tokens_generated: number

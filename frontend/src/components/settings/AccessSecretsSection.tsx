@@ -60,7 +60,7 @@ export function AccessSecretsSection({ toast }: { toast: ToastFn }) {
     // Revoke server-side first so a copied token cannot outlive this click;
     // the local copy is removed even when the server is unreachable.
     try { await api.logout() } catch { /* offline: still log out locally */ }
-    try { localStorage.removeItem('bm_lan_token') } catch { /* ignore */ }
+    api.setLanToken(null)
     toast({ title: 'Logged out of this browser', description: 'This browser will ask for the LAN password again next visit. Other devices keep their pass.', variant: 'success' })
   }
 

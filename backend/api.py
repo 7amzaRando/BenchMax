@@ -1,11 +1,7 @@
-import asyncio
 import functools
 import inspect
 import logging
 import math
-import os
-import subprocess
-import sys
 from pathlib import Path
 from fastapi import APIRouter, HTTPException, Query, Body, Request
 from fastapi.responses import FileResponse, StreamingResponse, JSONResponse
@@ -18,7 +14,9 @@ _EXPORT_MIME = {
     "XLSX": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
 }
 from backend.telemetry.monitor import get_system_metrics  # noqa: E402
-from backend.ops.reads import get_sample_detail, get_sample_meta  # noqa: E402
+from backend.ops.history import get_sample_detail, get_sample_meta  # noqa: E402
+from backend.ops.poll import poll_event_stream  # noqa: E402
+from backend.ops.shell import open_folder  # noqa: E402
 from backend.operations import (  # noqa: E402
     connect_lm_studio, trigger_run, start_batch, pause_run, resume_run, halt_run,
     list_queued_resumes, cancel_queued_resume, move_queued_resume,
@@ -28,8 +26,7 @@ from backend.operations import (  # noqa: E402
     export_all_history, generate_diff,
     export_leaderboard, export_comparison, export_run_markdown,
     export_all_history_markdown,
-    _scan_datasets, install_dataset, install_all_missing,
-    _load_hf_token, _save_hf_token,
+    install_dataset, install_all_missing,
     poll,
     start_model_queue, get_model_queue_state, halt_model_queue, skip_current_model,
     resume_model_queue,
@@ -50,9 +47,9 @@ from backend.operations import (  # noqa: E402
 )
 from backend.config import BENCHMARKS  # noqa: E402
 from backend.ops.bench import expand_paired_benchmarks  # noqa: E402
-from backend.ops.datasets import mask_secret  # noqa: E402
+from backend.ops.run_options import RunOptions  # noqa: E402
+from backend.ops.datasets import mask_secret, scan_datasets, load_hf_token, save_hf_token  # noqa: E402
 from backend.ops.webhooks import mask_webhook_url  # noqa: E402
-from backend.ops.errors import normalize_run_control_result  # noqa: E402
 logger = logging.getLogger(__name__)
 
 
@@ -236,6 +233,16 @@ def _provider_url_or_400(explicit: str = "") -> str:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
+def _run_options(req: BaseRunParams) -> RunOptions:
+    """Map the Pydantic run-option fields into the internal RunOptions carrier.
+
+    The provider URL goes through the same SSRF/normalization gate the old
+    positional call applied before an api_key could be attached to it.
+    """
+    return RunOptions.from_mapping(
+        req.model_dump(), api_url=_provider_url_or_400(req.api_url))
+
+
 def _page_params_or_400(offset: int, limit: int, max_limit: int = 0) -> tuple[int, int]:
     """Validate list/detail pagination and map bad input to HTTP 400.
 
@@ -372,7 +379,7 @@ async def api_list_models(api_url: str = ""):
 @handle_api_errors
 def api_scan_datasets():
     """Scan the data/ directory and report which datasets are installed."""
-    df = _scan_datasets()
+    df = scan_datasets()
     return {"datasets": _df_to_dict(df)}
 
 @router.post("/datasets/install/{bench_name}")
@@ -393,7 +400,7 @@ async def api_install_all(req: InstallRequest = Body(default=InstallRequest())):
 @handle_api_errors
 def api_get_hf_token():
     """Return the stored HuggingFace API token (masked for UI display)."""
-    masked = mask_secret(_load_hf_token())
+    masked = mask_secret(load_hf_token())
     # Keep the historical shape: empty string when no token is stored.
     return {"token": masked["token"] if masked["set"] else ""}
 
@@ -402,7 +409,7 @@ def api_get_hf_token():
 @handle_api_errors
 def api_set_hf_token(req: HfTokenRequest):
     """Save a HuggingFace API token for dataset downloads."""
-    return {"status": _save_hf_token(req.token)}
+    return {"status": save_hf_token(req.token)}
 
 
 @router.post("/run/start", status_code=201)
@@ -419,12 +426,7 @@ def api_trigger_run(req: RunRequest):
     Raises:
         HTTPException: 500 if the run cannot be started.
     """
-    run_id, msg = trigger_run(
-        req.model, req.benchmark, _provider_url_or_400(req.api_url), req.api_key,
-        req.temperature, req.max_tokens, req.system_prompt, req.quick_test,
-        req.disable_repetition_detection, req.context_length,
-        req.stream_timeout, req.stream_retries,
-    )
+    run_id, msg = trigger_run(req.model, req.benchmark, _run_options(req))
     if run_id is None and msg.startswith("Unknown benchmark"):
         raise HTTPException(status_code=400, detail=msg)
     if run_id is None:
@@ -437,10 +439,7 @@ def api_trigger_run(req: RunRequest):
 def api_start_batch(req: BatchRequest):
     """Start a batch of benchmarks (multiple benchmarks, single model)."""
     first_run_id, batch_id, msg, summary_df, batch_id_display = start_batch(
-        req.model, req.benchmarks, _provider_url_or_400(req.api_url), req.api_key,
-        req.temperature, req.max_tokens, req.system_prompt, req.quick_test,
-        req.disable_repetition_detection, req.context_length,
-        req.stream_timeout, req.stream_retries,
+        req.model, req.benchmarks, _run_options(req),
     )
     if first_run_id is None:
         # Empty selection or unknown benchmark(s) — nothing was created.
@@ -459,12 +458,7 @@ def api_start_batch(req: BatchRequest):
 def api_start_model_queue(req: ModelQueueRequest):
     """Start a model queue run (multiple models, multiple benchmarks, sequential)."""
     model_benchmarks = [(m, req.benchmarks) for m in req.models]
-    queue_id, msg = start_model_queue(
-        model_benchmarks, _provider_url_or_400(req.api_url), req.api_key,
-        req.temperature, req.max_tokens, req.system_prompt, req.quick_test,
-        req.disable_repetition_detection, req.context_length,
-        req.stream_timeout, req.stream_retries,
-    )
+    queue_id, msg = start_model_queue(model_benchmarks, _run_options(req))
     if not queue_id:
         if "already running" in msg:
             raise HTTPException(status_code=409, detail={"message": msg})
@@ -536,22 +530,22 @@ def api_resume_model_queue(req: Optional[ModelQueueResumeRequest] = None):
 @handle_api_errors
 def api_pause_run(run_id: int):
     """Pause an active benchmark run. Can be resumed later."""
-    return {"status": normalize_run_control_result(pause_run(run_id), run_id)}
+    return {"status": pause_run(run_id)}
 
 
 @router.post("/run/{run_id}/resume")
 @handle_api_errors
 def api_resume_run(run_id: int, req: ResumeRequest):
     """Resume a paused/halted/failed (or shutdown-interrupted) benchmark run from its saved position. Uses the run's stored settings when present."""
-    status = resume_run(run_id, _provider_url_or_400(req.api_url), req.api_key, req.temperature, req.max_tokens, req.system_prompt, req.quick_test, req.disable_repetition_detection, req.context_length, req.stream_timeout, req.stream_retries)
-    return {"status": normalize_run_control_result(status, run_id)}
+    status = resume_run(run_id, _run_options(req))
+    return {"status": status}
 
 
 @router.post("/run/{run_id}/halt")
 @handle_api_errors
 def api_halt_run(run_id: int):
     """Halt (terminate) a benchmark run. Cannot be resumed."""
-    return {"status": normalize_run_control_result(halt_run(run_id), run_id)}
+    return {"status": halt_run(run_id)}
 
 
 @router.get("/resume-queue")
@@ -681,11 +675,26 @@ def api_run_status(run_id: int):
 
 @router.get("/runs")
 @handle_api_errors
-def api_load_history(offset: int = Query(0), limit: int = Query(0)):
-    """Load the run history (paginated; ``limit=0`` returns all, capped at 500 per page)."""
+def api_load_history(
+    offset: int = Query(0),
+    limit: int = Query(0),
+    all_rows: bool = Query(False, alias="all"),
+):
+    """Load the run history (paginated).
+
+    ``limit=0`` (the default) returns one bounded page of at most 500 runs;
+    pass ``all=true`` to load the entire history, or an explicit ``limit``
+    (max 500) and page with ``offset``.
+    """
     offset, limit = _page_params_or_400(offset, limit, max_limit=500)
-    df, total = load_history(offset=offset, limit=limit)
-    return {"runs": _df_to_dict(df), "total": total, "offset": offset, "limit": limit}
+    # A bare request used to mean "load every run" (unbounded memory on large
+    # databases). Default to one page; all=true keeps the old escape hatch.
+    effective_limit = 0 if all_rows else (limit or 500)
+    page = load_history(offset=offset, limit=effective_limit)
+    # Echo the limit that was actually applied (500 for the bare default,
+    # 0 for all=true) so clients can page without guessing.
+    return {"runs": _df_to_dict(page.runs), "total": page.total,
+            "offset": offset, "limit": effective_limit}
 
 
 @router.get("/runs/{run_id}")
@@ -711,15 +720,12 @@ def api_load_run_details(
     if sample_limit is not None:
         limit = sample_limit
     offset, limit = _page_params_or_400(offset, limit, max_limit=2000)
-    summary, samples_df, failed_choices, token_df, ttft_hist, tps_hist, cat_chart = load_run_details(
-        str(run_id), offset=offset, limit=limit
-    )
+    details = load_run_details(str(run_id), offset=offset, limit=limit)
     meta = get_run_meta(run_id)
     retry = get_retry_summary(run_id)
-    samples = _df_to_dict(samples_df)
-    total_samples = samples_df.attrs.get("total_samples", len(samples))
+    failed_choices = details.failed_tasks
     return {
-        "summary": summary,
+        "summary": details.summary,
         "benchmark_name": meta["benchmark_name"],
         "context_length": meta["context_length"],
         "detection_off": bool(meta.get("detection_off", False)),
@@ -729,16 +735,16 @@ def api_load_run_details(
         "error_class": meta.get("error_class"),
         "failed_at_index": meta.get("failed_at_index"),
         "run_meta": meta.get("run_meta", {}),
-        "samples": samples,
-        "samples_total": total_samples,
+        "samples": _df_to_dict(details.samples),
+        "samples_total": details.total_samples,
         "sample_offset": offset,
         "sample_limit": limit,
         "failed_tasks": failed_choices if isinstance(failed_choices, list) else [],
         "selected_failed": failed_choices[0] if (isinstance(failed_choices, list) and failed_choices) else None,
-        "token_chart": _df_to_dict(token_df),
-        "ttft_histogram": _df_to_dict(ttft_hist),
-        "tps_histogram": _df_to_dict(tps_hist),
-        "category_chart": _df_to_dict(cat_chart),
+        "token_chart": _df_to_dict(details.token_chart),
+        "ttft_histogram": _df_to_dict(details.ttft_histogram),
+        "tps_histogram": _df_to_dict(details.tps_histogram),
+        "category_chart": _df_to_dict(details.category_chart),
         # Effective-accuracy chain (retry_of/retry_count None/0 when un-retried)
         **retry,
         "anti_loop": get_anti_loop(run_id),
@@ -963,29 +969,16 @@ def api_poll(active_run_id: int = Query(default=0)):
 
 
 @router.get("/poll/stream")
+@handle_api_errors
 async def api_poll_stream(active_run_id: int = Query(default=0)):
     """SSE stream alternative to GET /poll — pushes same JSON every 3s via text/event-stream."""
-    import json
-
-    async def gen():
-        yield "retry: 3000\n\n"
-        while True:
-            try:
-                result = await asyncio.to_thread(poll, active_run_id or None)
-                payload = build_poll_payload(result)
-                # Match GET /api/poll: NaN/Inf from external telemetry must
-                # become 0.0 before serialization (allow_nan=False rejects them).
-                data = json.dumps(sanitize_for_json(payload), allow_nan=False)
-                yield f"data: {data}\n\n"
-            except asyncio.CancelledError:
-                break
-            except Exception:
-                logger.exception("poll/stream iteration failed")
-                yield 'event: error\ndata: {"error":"poll failed"}\n\n'
-            await asyncio.sleep(3)
-
     return StreamingResponse(
-        gen(),
+        poll_event_stream(
+            active_run_id or None,
+            poll_fn=poll,
+            build_payload_fn=build_poll_payload,
+            serialize_fn=sanitize_for_json,
+        ),
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no", "Connection": "keep-alive"},
     )
@@ -1131,6 +1124,7 @@ async def api_docker_status():
 
 
 @router.get("/version")
+@handle_api_errors
 def api_version(refresh: bool = Query(default=False)):
     """App version + GitHub-release update status. Never 500s: offline or
     rate-limited checks return latest=None so the UI fails silent."""
@@ -1138,6 +1132,7 @@ def api_version(refresh: bool = Query(default=False)):
 
 
 @router.get("/mcp/info")
+@handle_api_errors
 def api_mcp_info():
     """MCP access info (endpoint, tools, stdio command) for the Settings
     tab. Never 500s: a missing mcp package yields mounted=False."""
@@ -1145,6 +1140,7 @@ def api_mcp_info():
 
 
 @router.get("/storage/locations")
+@handle_api_errors
 def api_storage_locations():
     """Resolved dataset/benchmark storage locations for the Settings tab.
 
@@ -1160,6 +1156,7 @@ class StorageOpenBody(BaseModel):
 
 
 @router.post("/storage/open")
+@handle_api_errors
 def api_storage_open(request: Request, body: StorageOpenBody):
     """Open one of the reported storage folders in the OS file manager.
 
@@ -1175,12 +1172,7 @@ def api_storage_open(request: Request, body: StorageOpenBody):
     if target is None:
         raise HTTPException(status_code=400, detail="That storage folder is not available on this machine.")
     try:
-        if sys.platform == "win32":
-            os.startfile(str(target))  # type: ignore[attr-defined]
-        elif sys.platform == "darwin":
-            subprocess.Popen(["open", str(target)])
-        else:
-            subprocess.Popen(["xdg-open", str(target)])
+        open_folder(target)
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"Could not open folder: {e}")
     return {"status": "ok", "path": str(target)}
@@ -1194,6 +1186,7 @@ class McpInstallBody(BaseModel):
 
 
 @router.post("/mcp/install")
+@handle_api_errors
 async def api_mcp_install(request: Request, body: McpInstallBody):
     """Write/remove the benchmax entry in MCP client configs on the server
     machine. Localhost only — a LAN visitor must not rewrite the owner's
@@ -1393,6 +1386,7 @@ class LanEnabledBody(BaseModel):
 
 
 @router.get("/lan")
+@handle_api_errors
 def api_get_lan(request: Request):
     """LAN access switch state (loopback only — the owner manages it)."""
     from backend import auth as lan_auth
@@ -1402,6 +1396,7 @@ def api_get_lan(request: Request):
 
 
 @router.post("/lan")
+@handle_api_errors
 def api_set_lan(request: Request, body: LanEnabledBody):
     """Flip the LAN access switch. Off refuses ALL non-loopback requests,
     even with a valid Bearer token — no restart needed. Loopback only."""
@@ -1417,6 +1412,7 @@ class LanPasswordBody(BaseModel):
 
 
 @router.get("/auth/status")
+@handle_api_errors
 def api_auth_status(request: Request):
     """LAN gate state for the login screen. Never requires auth itself."""
     from backend import auth as lan_auth
@@ -1431,6 +1427,7 @@ def api_auth_status(request: Request):
 
 
 @router.post("/auth/setup")
+@handle_api_errors
 async def api_auth_setup(request: Request, body: LanPasswordBody):
     """Set (or replace) the LAN password. Localhost only — LAN callers
     can never set the password, so a stranger can't claim an unset server."""
@@ -1445,6 +1442,7 @@ async def api_auth_setup(request: Request, body: LanPasswordBody):
 
 
 @router.post("/auth/login")
+@handle_api_errors
 async def api_auth_login(request: Request, body: LanPasswordBody):
     """Verify the LAN password and issue a Bearer token.
 
@@ -1471,6 +1469,7 @@ async def api_auth_login(request: Request, body: LanPasswordBody):
 
 
 @router.post("/auth/logout")
+@handle_api_errors
 def api_auth_logout(request: Request):
     """Revoke the Bearer token used for this request (LAN logout)."""
     from backend import auth as lan_auth

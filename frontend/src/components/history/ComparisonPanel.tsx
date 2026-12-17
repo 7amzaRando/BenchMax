@@ -7,7 +7,7 @@ import { REDUCED_MOTION } from '@/lib/motion'
 import { BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer, Legend } from 'recharts'
 import { accuracyTone, fmtMetric, intMetric } from './format'
 
-export interface ComparisonPanelProps {
+interface ComparisonPanelProps {
   compareIds: string
   onCompareIdsChange: (value: string) => void
   onCompare: () => void

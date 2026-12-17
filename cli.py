@@ -171,10 +171,16 @@ def _harden_secret_file(path, *, protected: bool = True) -> None:
             user = os.environ.get("USERDOMAIN", "") + "\\" + os.environ.get("USERNAME", "")
             if not user.strip("\\"):
                 user = getpass.getuser()
-            subprocess.run(
-                ["icacls", str(path), "/inheritance:r", "/grant:r", f'"{user}":(R,W)'],
+            # icacls parses `DOMAIN\user:(R,W)` itself; embedding quotes turns
+            # the principal into a literal quoted name icacls rejects.
+            proc = subprocess.run(
+                ["icacls", str(path), "/inheritance:r", "/grant:r", f"{user}:(R,W)"],
                 capture_output=True, timeout=10, check=False,
             )
+            if proc.returncode != 0:
+                print(f"Warning: could not restrict Windows ACL on {path} "
+                      f"(icacls exit {proc.returncode}); secure it manually.",
+                      file=sys.stderr)
         except Exception:
             print(f"Warning: could not restrict Windows ACL on {path}; "
                   "secure it manually.", file=sys.stderr)
@@ -803,6 +809,8 @@ def cmd_history(args):
         params = {}
         if args.limit:
             params["limit"] = args.limit
+        if getattr(args, "all", False):
+            params["all"] = "true"
         d = _get(c, "/api/runs", params)
         if _json_mode:
             _out(d)
@@ -1385,7 +1393,8 @@ examples:
     res.add_argument("--run-id", type=int, required=True)
 
     hist = sub.add_parser("history", parents=[common], help="List all past runs")
-    hist.add_argument("--limit", type=int, default=0, help="Max runs to show (0=all)")
+    hist.add_argument("--limit", type=int, default=0, help="Max runs to show (server caps a page at 500; 0 = default page)")
+    hist.add_argument("--all", action="store_true", help="Show every run (unbounded)")
     hist.add_argument("--model", default="", help="Filter by model name")
     hist.add_argument("--benchmark", default="", help="Filter by benchmark name")
     hist.add_argument("--status", default="", help="Filter by status (COMPLETED, FAILED, etc)")

@@ -4,7 +4,7 @@
 export type ThemeId = 'light' | 'dark' | 'obsidian' | 'nord' | 'classic' | 'oak' | 'walnut'
 export type ThemeFamily = 'light' | 'dark'
 
-export interface ThemeMeta {
+interface ThemeMeta {
   id: ThemeId
   name: string
   desc: string

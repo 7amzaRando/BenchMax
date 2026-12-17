@@ -38,6 +38,7 @@ from backend.ops.stats import (
     _build_token_stats_str,
     _compute_run_stats_sql,
 )
+from backend.ops.run_options import RunOptions, resolve_run_options
 
 logger = logging.getLogger(__name__)
 
@@ -80,20 +81,11 @@ def _fresh_model_queue_state(queue_id: str, model_benchmarks: list[tuple[str, li
 
 @dataclass(frozen=True)
 class _QueueConfig:
-    """Immutable config snapshot for one model-queue worker (avoids 12 positional args)."""
+    """Immutable config snapshot for one model-queue worker."""
 
     queue_id: str
     model_benchmarks: list[tuple[str, list[str]]]
-    api_url: str
-    api_key: str
-    temp: float
-    max_tokens: int
-    sys_prompt: str
-    quick_test: bool
-    disable_rep_detection: bool = False
-    context_length: Optional[int] = None
-    stream_timeout: Optional[float] = None
-    stream_retries: Optional[int] = None
+    options: RunOptions
     # Restart resume: skip earlier models/benchmarks and reuse staged run rows.
     resume: bool = False
     start_model_index: int = 0
@@ -107,19 +99,24 @@ _QUEUE_MAX_ROWS = 20  # bounded history; older terminal rows are pruned
 
 
 def _queue_definition(cfg: _QueueConfig) -> dict:
-    """Persistable definition of a queue. Never contains the api_key."""
+    """Persistable definition of a queue. Never contains the api_key.
+
+    Key names are part of the on-disk checkpoint contract (older rows use the
+    pre-RunOptions spellings), so they stay ``temp``/``sys_prompt``/etc.
+    """
+    opts = cfg.options
     return {
         "model_benchmarks": [[m, list(b)] for m, b in cfg.model_benchmarks],
         "config": {
-            "api_url": cfg.api_url,
-            "temp": cfg.temp,
-            "max_tokens": cfg.max_tokens,
-            "sys_prompt": cfg.sys_prompt,
-            "quick_test": cfg.quick_test,
-            "disable_rep_detection": cfg.disable_rep_detection,
-            "context_length": cfg.context_length,
-            "stream_timeout": cfg.stream_timeout,
-            "stream_retries": cfg.stream_retries,
+            "api_url": opts.api_url,
+            "temp": opts.temperature,
+            "max_tokens": opts.max_tokens,
+            "sys_prompt": opts.system_prompt,
+            "quick_test": opts.quick_test,
+            "disable_rep_detection": opts.disable_repetition_detection,
+            "context_length": opts.context_length,
+            "stream_timeout": opts.stream_timeout,
+            "stream_retries": opts.stream_retries,
         },
     }
 
@@ -252,20 +249,16 @@ def resume_model_queue(api_key: str = "") -> tuple[str, str]:
     except (TypeError, ValueError) as exc:
         return "", f"Interrupted queue definition is unreadable: {exc}"
 
+    config = definition.get("config") or {}
     cfg = _QueueConfig(
         queue_id=queue_id,
         model_benchmarks=[(str(m), list(b)) for m, b in definition["model_benchmarks"]],
-        api_url=str((definition.get("config") or {}).get("api_url") or ""),
-        api_key=api_key or "",
-        temp=(definition.get("config") or {}).get("temp", 0.0),
-        max_tokens=(definition.get("config") or {}).get("max_tokens", 2048),
-        sys_prompt=(definition.get("config") or {}).get("sys_prompt", ""),
-        quick_test=bool((definition.get("config") or {}).get("quick_test", False)),
-        disable_rep_detection=bool(
-            (definition.get("config") or {}).get("disable_rep_detection", False)),
-        context_length=(definition.get("config") or {}).get("context_length"),
-        stream_timeout=(definition.get("config") or {}).get("stream_timeout"),
-        stream_retries=(definition.get("config") or {}).get("stream_retries"),
+        options=RunOptions.from_mapping(
+            config,
+            api_key=api_key or "",
+            # Same default as the old _QueueConfig.temp field.
+            temperature=config.get("temp", 0.0),
+        ),
         resume=True,
         start_model_index=start_mi,
         start_benchmark_index=start_bi,
@@ -355,10 +348,7 @@ def _stage_model_runs(cfg: _QueueConfig, model_id: str, benches: list[str]) -> l
                 primary_ids.setdefault(bn, existing.id)
                 run_ids_for_model.append(existing.id)
                 continue
-            mparams = _build_run_params(
-                cfg.api_url, cfg.max_tokens, cfg.sys_prompt, cfg.temp, cfg.quick_test,
-                cfg.disable_rep_detection, cfg.context_length, cfg.stream_timeout, cfg.stream_retries,
-            )
+            mparams = _build_run_params(cfg.options)
             # Marks the row as model-queue-owned so a later standalone
             # resume loads/unloads the right model (the queue itself
             # is gone by then and cannot do it).
@@ -413,12 +403,12 @@ def _execute_queued_benchmark(
             run_rec.queued_at = (run_rec.queued_at or run_rec.created_at or utcnow())
             run_rec.started_at = utcnow()
             net_before = net_snapshot()
-            if cfg.temp is not None:
-                params["temperature"] = cfg.temp
+            if cfg.options.temperature is not None:
+                params["temperature"] = cfg.options.temperature
             elif "temperature" in params:
                 del params["temperature"]
-            params["max_completion_tokens"] = cfg.max_tokens
-            params["system_prompt"] = cfg.sys_prompt
+            params["max_completion_tokens"] = cfg.options.max_tokens
+            params["system_prompt"] = cfg.options.system_prompt
             params.pop("api_key", None)  # never persist provider keys (see _start_benchmark_thread)
             with _halt_events_lock:
                 halt_ev = _halt_events.get(run_rec.id)
@@ -449,7 +439,7 @@ def _execute_queued_benchmark(
                     metadata=_run_async(client.get_models_metadata())))
             except Exception:
                 logger.debug("Model queue model metadata capture failed", exc_info=True)
-            bench = _instantiate_benchmark(bn, db2, client, cfg.quick_test)
+            bench = _instantiate_benchmark(bn, db2, client, cfg.options.quick_test)
             from backend.telemetry.run_sampler import start_run_sampler, stop_run_sampler
             start_run_sampler(run_rec.id)
 
@@ -509,7 +499,7 @@ def _cleanup_queue(cfg: _QueueConfig, client) -> None:
                 model_to_unload = models[idx]
         if model_to_unload:
             try:
-                halt_client = _make_client(cfg.api_url, cfg.api_key)
+                halt_client = _make_client(cfg.options.api_url, cfg.options.api_key)
                 _run_async(halt_client.unload_model(model_to_unload))
                 logger.info(f"Halt cleanup: unloaded model {model_to_unload}")
             except Exception as e:
@@ -578,22 +568,10 @@ def _cleanup_queue(cfg: _QueueConfig, client) -> None:
 def _run_model_queue_in_thread(
     queue_id: str,
     model_benchmarks: list[tuple[str, list[str]]],
-    api_url: str,
-    api_key: str,
-    temp: float,
-    max_tokens: int,
-    sys_prompt: str,
-    quick_test: bool,
-    disable_rep_detection: bool = False,
-    context_length: Optional[int] = None,
-    stream_timeout: Optional[float] = None,
-    stream_retries: Optional[int] = None,
+    options: RunOptions,
 ):
     """Back-compat positional entry point (callers include tests + start_model_queue)."""
-    _run_model_queue_worker(_QueueConfig(
-        queue_id, model_benchmarks, api_url, api_key, temp, max_tokens, sys_prompt,
-        quick_test, disable_rep_detection, context_length, stream_timeout, stream_retries,
-    ))
+    _run_model_queue_worker(_QueueConfig(queue_id, model_benchmarks, options))
 
 
 def _prepare_queued_run(run_id: int) -> bool:
@@ -617,7 +595,7 @@ def _prepare_queued_run(run_id: int) -> bool:
 
 def _run_model_queue_worker(cfg: _QueueConfig) -> None:
     """Load → run benchmarks → unload for every model, sequentially."""
-    client = _make_client(cfg.api_url, cfg.api_key)
+    client = _make_client(cfg.options.api_url, cfg.options.api_key)
 
     with _model_queue_lock:
         _model_queue_state.clear()
@@ -760,16 +738,7 @@ def _supersede_interrupted_queues(queue_id: str) -> None:
 
 def start_model_queue(
     model_benchmarks: list[tuple[str, list[str]]],
-    api_url: str,
-    api_key: str = "",
-    temp: float = 0.0,
-    max_tokens: int = 2048,
-    sys_prompt: str = "",
-    quick_test: bool = False,
-    disable_rep_detection: bool = False,
-    context_length: Optional[int] = None,
-    stream_timeout: Optional[float] = None,
-    stream_retries: Optional[int] = None,
+    options: RunOptions,
 ) -> tuple[str, str]:
     """Start a model queue — multiple models, each running all benchmarks sequentially.
 
@@ -779,20 +748,15 @@ def start_model_queue(
 
     Args:
         model_benchmarks: List of (model_id, [benchmark_names]) tuples.
-        api_url: LM Studio / API base URL.
-        api_key: API key for cloud providers.
-        temp: Sampling temperature.
-        max_tokens: Maximum completion tokens.
-        sys_prompt: Optional system prompt.
-        quick_test: Use 5-sample mini datasets.
-        disable_rep_detection: Disable anti-loop detection.
-        context_length: Optional context window length override.
+        options: RunOptions bundle (provider URL/key, sampling, context and
+            stream knobs).
 
     Returns:
         Tuple of (queue_id, message).
     """
     if not model_benchmarks:
         return "", "No models selected."
+    options = resolve_run_options(options, temperature_default=0.0)
     # One generation pass per model when HumanEval / HumanEval+ are selected.
     model_benchmarks = [(m, expand_paired_benchmarks(b)) for m, b in model_benchmarks]
     unknown = sorted({bn for _m, benches in model_benchmarks for bn in benches if not benchmark_exists(bn)})
@@ -817,10 +781,7 @@ def start_model_queue(
         _model_queue_state.clear()
         _model_queue_state.update(_fresh_model_queue_state(queue_id, model_benchmarks))
 
-    cfg = _QueueConfig(
-        queue_id, model_benchmarks, api_url, api_key, temp, max_tokens, sys_prompt,
-        quick_test, disable_rep_detection, context_length, stream_timeout, stream_retries,
-    )
+    cfg = _QueueConfig(queue_id, model_benchmarks, options)
     # Durable definition + checkpoint before the thread starts: a crash right
     # after this call can still rehydrate the queue at the next startup.
     _supersede_interrupted_queues(queue_id)

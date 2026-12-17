@@ -9,7 +9,7 @@ def _fake_hardware(cpu_percent):
     """Patch psutil and the GPU probes so metrics are deterministic on any machine."""
     from backend.telemetry import monitor
     with patch.object(monitor, "psutil") as ps, \
-         patch.object(monitor, "GPUTIL_AVAILABLE", False), \
+         patch.object(monitor.shutil, "which", return_value=None), \
          patch.object(monitor, "_get_wmi_gpu_static", return_value={}), \
          patch.object(monitor, "_get_gpu_counters_typeperf", return_value={}):
         ps.cpu_percent.return_value = cpu_percent

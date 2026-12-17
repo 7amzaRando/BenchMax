@@ -47,6 +47,11 @@ BENCHMARK_NAME = "Aider Polyglot (native)"
 
 AIDER_REPO = "https://github.com/Aider-AI/aider.git"
 POLYGLOT_REPO = "https://github.com/Aider-AI/polyglot-benchmark.git"
+# Upstream commits pinned so the image content cannot drift with branch HEAD.
+# To bump: `git ls-remote <repo> HEAD`, update the SHA, then re-run setup/build
+# in a fresh .aider-bench/ checkout (existing clones are left untouched).
+AIDER_COMMIT = "5dc9490bb35f9729ef2c95d00a19ccd30c26339c"
+POLYGLOT_COMMIT = "7e0611e77b54e2dea774cdc0aa00cf9f7ed6144f"
 # Written into the mounted runs dir and read by benchmark.py's
 # --read-model-settings. aider merges `aider/extra_params` into every request.
 MODEL_SETTINGS_FILENAME = "aider-model-settings.yml"
@@ -277,14 +282,34 @@ def _run(cmd: List[str]) -> int:
     return subprocess.call(cmd)
 
 
+def _clone_pinned(repo: str, commit: str, dest: Path) -> int:
+    """Shallow-clone ``repo`` into ``dest`` and check out the pinned ``commit``.
+
+    An existing checkout is left untouched (same skip-if-present behaviour as
+    before); delete the directory to re-clone at a different pin.
+    """
+    if dest.exists():
+        return 0
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    rc = _run(["git", "clone", "--config", "core.autocrlf=false", "--depth", "1",
+               "--single-branch", repo, str(dest)])
+    if rc != 0:
+        return rc
+    # The pin may be older than the shallow tip, so fetch exactly that commit.
+    rc = _run(["git", "-C", str(dest), "fetch", "--depth", "1", "origin", commit])
+    if rc != 0:
+        return rc
+    return _run(["git", "-C", str(dest), "checkout", "--detach", commit])
+
+
 def cmd_setup(_args) -> int:
     AIDER_DIR.parent.mkdir(parents=True, exist_ok=True)
-    if not AIDER_DIR.exists():
-        _run(["git", "clone", "--config", "core.autocrlf=false", "--depth", "1",
-              "--single-branch", AIDER_REPO, str(AIDER_DIR)])
-    if not POLYGLOT_DIR.exists():
-        _run(["git", "clone", "--config", "core.autocrlf=false", "--depth", "1",
-              "--single-branch", POLYGLOT_REPO, str(POLYGLOT_DIR)])
+    rc = _clone_pinned(AIDER_REPO, AIDER_COMMIT, AIDER_DIR)
+    if rc != 0:
+        return rc
+    rc = _clone_pinned(POLYGLOT_REPO, POLYGLOT_COMMIT, POLYGLOT_DIR)
+    if rc != 0:
+        return rc
     RUNS_DIR.mkdir(parents=True, exist_ok=True)
     return 0
 

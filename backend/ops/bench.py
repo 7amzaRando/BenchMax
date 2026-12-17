@@ -3,8 +3,11 @@
 import logging
 import asyncio
 
-from backend.config import BENCHMARKS, BENCHMARK_META, DATASETS, is_runtime_generated
+from backend.config import (
+    BENCHMARKS, BENCHMARK_META, BENCHMARK_REGISTRY, DATASETS, is_runtime_generated,
+)
 from backend.lm_studio.client import clamp_stream_opts
+from backend.ops.run_options import RunOptions
 
 
 
@@ -55,43 +58,18 @@ def paired_role_map(names: list[str]) -> dict[str, str]:
     return roles
 
 
+# Implementation lookup derived from BENCHMARK_REGISTRY: name -> (module, class).
 BENCHMARK_CLASSES = {
-    "HumanEval": ("backend.benchmarks.humaneval", "HumanEvalBenchmark"),
-    "HumanEval+": ("backend.benchmarks.humaneval_plus", "HumanEvalPlusBenchmark"),
-    "MMLU-Pro": ("backend.benchmarks.mmlu_pro", "MMLUProBenchmark"),
-    "IFEval": ("backend.benchmarks.ifeval", "IFEvalBenchmark"),
-    "AIME": ("backend.benchmarks.aime", "AIMEBenchmark"),
-    "BigCodeBench": ("backend.benchmarks.bigcodebench", "BigCodeBenchBenchmark"),
-    "BigCodeBench-Hard": ("backend.benchmarks.bigcodebench", "BigCodeBenchBenchmark"),
-    "BFCL": ("backend.benchmarks.bfcl", "BFCLBenchmark"),
-    "UncensorBench": ("backend.benchmarks.uncensor", "UncensorBenchBenchmark"),
-    "Aider Polyglot": ("backend.benchmarks.aider_polyglot", "AiderPolyglotBenchmark"),
-    "Aider Polyglot (Native)": ("backend.benchmarks.aider_native", "AiderNativeBenchmark"),
-    "MMMU-Pro": ("backend.benchmarks.mmmu_pro", "MMMUProBenchmark"),
-    "LiveBench": ("backend.benchmarks.livebench", "LiveBenchBenchmark"),
-    "LiveCodeBench": ("backend.benchmarks.livecodebench", "LiveCodeBenchBenchmark"),
-    "BenchMax Personal": ("backend.benchmarks.personal", "BenchMaxPersonalBenchmark"),
-    "BenchMax Lite": ("backend.benchmarks.lite", "BenchMaxLiteBenchmark"),
-    "BenchMax Code": ("backend.benchmarks.code_bench", "BenchMaxCodeBenchmark"),
-    "BenchMax Reason": ("backend.benchmarks.reason_bench", "BenchMaxReasonBenchmark"),
-    "Writing Speed Test": ("backend.benchmarks.speed_test", "WritingSpeedTestBenchmark"),
-    "Coding Speed Test": ("backend.benchmarks.speed_test", "CodingSpeedTestBenchmark"),
-    "BenchMax Tectonic": ("backend.benchmarks.tectonic", "BenchMaxTectonicBenchmark"),
-    "TruthfulQA": ("backend.benchmarks.truthfulqa", "TruthfulQABenchmark"),
-    "HellaSWAG": ("backend.benchmarks.hellaswag", "HellaSWAGBenchmark"),
-    "WinoGrande": ("backend.benchmarks.winogrande", "WinoGrandeBenchmark"),
-    "ARC-Challenge": ("backend.benchmarks.arc", "ARCBenchmark"),
-    "CommonSenseQA": ("backend.benchmarks.commonsenseqa", "CommonSenseQABenchmark"),
-    "Long Context Memory": ("backend.benchmarks.long_context_memory", "LongContextMemoryBenchmark"),
-    "NIAHS": ("backend.benchmarks.niahs", "NIAHSBenchmark"),
-    "GAIA": ("backend.benchmarks.gaia", "GAIABenchmark"),
-    "Tau3-Airline": ("backend.benchmarks.taubench_airline", "Tau3AirlineBenchmark"),
-    "BenchMax ToolCall": ("backend.benchmarks.toolcall", "BenchMaxToolCallBenchmark"),
-    "ZebraLogic": ("backend.benchmarks.zebralogic", "ZebraLogicBenchmark"),
-    "IfBench": ("backend.benchmarks.ifbench", "IFBenchBenchmark"),
-    "CRUXEval": ("backend.benchmarks.cruxeval", "CRUXEvalBenchmark"),
-    "XSTest": ("backend.benchmarks.xstest", "XSTestBenchmark"),
-    "RULER": ("backend.benchmarks.ruler", "RULERBenchmark"),
+    entry.name: (entry.module, entry.class_name) for entry in BENCHMARK_REGISTRY
+}
+
+# Constructor kwargs that belong to a registry entry rather than to its display
+# name (declared as init_kwargs on the entry). Never inferred from the name:
+# renaming a benchmark must not silently change its behaviour.
+BENCHMARK_INIT_KWARGS: dict[str, dict] = {
+    entry.name: dict(entry.init_kwargs)
+    for entry in BENCHMARK_REGISTRY
+    if entry.init_kwargs
 }
 
 
@@ -126,6 +104,19 @@ def validate_registries() -> None:
         if missing:
             problems.append(f"missing {label}: {missing}")
 
+    orphan_kwargs = sorted(set(BENCHMARK_INIT_KWARGS) - set(BENCHMARK_CLASSES))
+    if orphan_kwargs:
+        problems.append(f"BENCHMARK_INIT_KWARGS with no BENCHMARK_CLASSES entry: {orphan_kwargs}")
+
+    # The registry itself is the source of the four views, so also guard the
+    # fields the views cannot express (a blank class path only fails at run time).
+    bad_class_paths = sorted(
+        entry.name for entry in BENCHMARK_REGISTRY
+        if not entry.module.strip() or not entry.class_name.strip()
+    )
+    if bad_class_paths:
+        problems.append(f"BENCHMARK_REGISTRY entries with no module/class: {bad_class_paths}")
+
     dataset_names = {name for name in name_set if not is_runtime_generated(name)}
     missing_datasets = sorted(dataset_names - set(DATASETS))
     if missing_datasets:
@@ -155,9 +146,15 @@ def validate_registries() -> None:
 validate_registries()
 
 
-def _build_run_params(api_url, max_tokens, sys_prompt, temp, quick_test, disable_rep_detection, context_length=None,
-                      stream_timeout=None, stream_retries=None):
-    """Build the standard params dict stored in Run.parameters."""
+def _build_run_params(options: RunOptions) -> dict:
+    """Build the standard params dict stored in Run.parameters from one RunOptions."""
+    api_url = options.api_url
+    max_tokens = options.max_tokens
+    sys_prompt = options.system_prompt
+    temp = options.temperature
+    quick_test = options.quick_test
+    disable_rep_detection = options.disable_repetition_detection
+    context_length = options.context_length
     params = {"api_url": api_url, "max_completion_tokens": max_tokens, "system_prompt": sys_prompt}
     if temp is not None:
         params["temperature"] = temp
@@ -165,7 +162,7 @@ def _build_run_params(api_url, max_tokens, sys_prompt, temp, quick_test, disable
     params["disable_repetition_detection"] = disable_rep_detection
     if context_length is not None:
         params["context_length"] = context_length
-    timeout, retries = clamp_stream_opts(stream_timeout, stream_retries)
+    timeout, retries = clamp_stream_opts(options.stream_timeout, options.stream_retries)
     params["stream_timeout"] = timeout
     params["stream_retries"] = retries
     # Staged metadata: moved into Run.run_meta_json when the thread starts,
@@ -241,11 +238,11 @@ def _instantiate_benchmark(benchmark_name: str, db, client, quick_test=False, ha
     mod_path, cls_name = entry
     mod = __import__(mod_path, fromlist=[cls_name])
     cls = getattr(mod, cls_name)
-    # hard=True comes from either the explicit flag or the "-Hard" preset name.
-    # Only pass it when the benchmark class actually accepts it.
-    wants_hard = bool(hard) or "hard" in benchmark_name.lower()
-    kwargs = {}
-    if wants_hard:
+    # Constructor kwargs are registry data, never inferred from the display
+    # name. An explicit hard=True from a caller is still honoured for classes
+    # that accept it (back-compat; only pass kwargs the class declares).
+    kwargs = dict(BENCHMARK_INIT_KWARGS.get(benchmark_name) or {})
+    if hard and "hard" not in kwargs:
         try:
             params = _inspect.signature(cls.__init__).parameters
             if "hard" in params:
