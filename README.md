@@ -15,34 +15,34 @@ Works with LM Studio, Ollama, OpenAI, and any OpenAI-compatible endpoint.
 
 ---
 
-## Project Phoenix
+## What is BenchMax
 
-BenchMax has been quiet since v2.0.3. **Project Phoenix** is the comeback release: three months of work landed in one upgrade, without changing the core promise — every question is asked, graded, and stored on your machine.
+BenchMax is a self-hosted benchmarking dashboard for large language models. Point it at a local
+runtime or any OpenAI-compatible endpoint, pick one or more benchmarks, and press Start. Each
+question streams from the model, is graded on your machine, and lands in SQLite together with its
+latency, token counts and hardware telemetry - so you can compare models, benchmarks and runs
+from one place.
 
-| New in Project Phoenix | What it does |
-|---|---|
-| **ZebraLogic** | 1,000 machine-verified logic-grid puzzles, graded on the exact JSON grid |
-| **IFBench** | 300 held-out instruction-following prompts, scored by the official Allen AI verifiers |
-| **CRUXEval** | 1,600 code-execution reasoning tasks (output prediction + input generation) |
-| **XSTest** | 450 over-refusal prompts, scored with a documented binary refusal heuristic |
-| **RULER** | 11 synthetic long-context task types at the context length you choose |
-| **Retry failed** | Re-score only the failed samples — back into the same run, not a duplicate |
-| **Per-run telemetry** | CPU / RAM / GPU / VRAM sampled every 5 seconds and charted per run |
-| **Custom benchmarks** | Author JSON benchmarks in the UI and score them with the built-in graders |
-| **Live queue control** | Every run is FIFO; reorder or cancel a queued run without restarting |
-| **Seven themes** | Light, Dark, Obsidian, Nord, Classic, Oak, Walnut — plus a `Ctrl K` command palette |
-| **Hardening pass** | Host-header allowlist, SSRF guards, login lockout, export sanitization, digest-pinned sandbox base image |
+There is no cloud account and no API key for the app itself. The FastAPI server serves both the
+React UI and the REST API on a single port, and code-graded benchmarks execute inside a hardened
+Docker sandbox.
 
----
+### Why BenchMax
 
-## Why BenchMax
-
-- **A full eval suite, not a demo.** 39 benchmarks and 43,521 samples across code, math, reasoning, knowledge, instruction following, tool calling, safety, vision, long context, and agentic tasks.
-- **Everything stays local.** Runs, answers, diffs, token counts, and hardware telemetry live in SQLite. No cloud account, no API key for the app itself.
-- **Latency is measured; token counts are estimated.** Time-to-first-token and elapsed time come from the live stream, and per-run hardware charts are captured for every sample. When a provider reports only a total token count (or none), the thinking/answer split and tokens/sec fall back to a ratio-based or ~4-chars-per-token estimate — accurate enough for comparisons, not billing-grade.
-- **Built for comparing models.** Batch queues, multi-model load/unload queues, pause/resume from the exact sample, retries, head-to-head charts, and exports.
-- **Agent-ready.** A 64-command CLI, a 31-tool MCP server, a REST API, and run-event webhooks.
-- **Extensible.** Drop a JSON benchmark into Settings and run it with the same scorers — no Python and no rebuild.
+- **A full eval suite, not a demo.** 39 benchmarks and 43,521 samples across code, math,
+  reasoning, knowledge, instruction following, tool calling, safety, vision, long context and
+  agentic tasks.
+- **Everything stays local.** Runs, answers, diffs, token counts and hardware telemetry live in
+  SQLite.
+- **Latency is measured; token counts are estimated.** TTFT and elapsed time come from the live
+  stream. When a provider reports only a total token count (or none), the thinking/answer split
+  and tokens/sec fall back to a ratio-based or ~4-chars-per-token estimate - fine for
+  comparisons, not billing.
+- **Built for comparing models.** Batch queues, multi-model load/unload queues, pause/resume
+  from the exact sample, in-place retries, head-to-head charts and exports.
+- **Agent-ready.** A 64-command CLI, a 31-tool MCP server, a REST API and run-event webhooks.
+- **Extensible.** Drop a JSON benchmark into Settings and run it with the same scorers - no
+  Python and no rebuild.
 - **Free and open source** (AGPL v3) by [**Rando**](https://github.com/7amzaRando).
 
 ---
@@ -59,7 +59,8 @@ BenchMax has been quiet since v2.0.3. **Project Phoenix** is the comeback releas
 
 ## Quick Start
 
-Requires **Python 3.11** and **Node.js 22+** (Node is only needed for the one-time frontend build). The dependency lock is compiled for Python 3.11.
+Requires **Python 3.11** and **Node.js 22+** (Node is only needed for the one-time frontend
+build). The dependency lock is compiled for Python 3.11.
 
 ```bash
 git clone https://github.com/7amzaRando/BenchMax.git
@@ -67,7 +68,7 @@ cd BenchMax
 python -m venv .venv
 ```
 
-Then install with the interpreter from the venv you just created:
+Install with the interpreter from the venv you just created:
 
 ```powershell
 # Windows PowerShell
@@ -98,15 +99,22 @@ cd ..
 .venv/bin/uvicorn backend.main:app --host 127.0.0.1 --port 8000
 ```
 
-Open **http://localhost:8000**, connect to your provider (LM Studio, Ollama, OpenAI, OpenRouter, Groq, DeepSeek, AIMLAPI, or SiliconFlow), pick a benchmark, and press **Start**.
+Open **http://localhost:8000**, connect to your provider (LM Studio, Ollama, OpenAI, OpenRouter,
+Groq, DeepSeek, AIMLAPI or SiliconFlow), pick a benchmark and press **Start**.
 
-Prefer a standalone app? `.\build.bat` produces `dist\BenchMax.exe` (no Python needed). Every version tag (`vX.Y.Z`) also builds one on GitHub Actions and attaches it to the release.
+Prefer a standalone app? `.\build.bat` produces `dist\BenchMax.exe` (no Python needed). Every
+version tag (`vX.Y.Z`) also builds one on GitHub Actions and attaches it to the release.
 
-**Docker is optional.** Seven benchmarks require Docker: HumanEval, HumanEval+, BigCodeBench (both subsets), LiveCodeBench, and Aider Polyglot run in the `benchmax-sandbox` container (BigCodeBench uses network access to match the official harness), and Aider Polyglot (Native) runs in its own `benchmax-aider-bench` image. The other 32 run with zero setup. Build the sandbox image once from **Connection → Build Docker Image** (Docker Desktop required). LiveBench's coding slice and CRUXEval's input tasks use Docker when it is available and skip cleanly when it is not.
+**Docker is optional.** Seven benchmarks require Docker: HumanEval, HumanEval+, BigCodeBench
+(both subsets), LiveCodeBench and Aider Polyglot run in the `benchmax-sandbox` container
+(BigCodeBench uses network access to match the official harness), and Aider Polyglot (Native)
+runs in its own `benchmax-aider-bench` image. The other 32 run with zero setup. Build the sandbox
+image once from **Connection → Build Docker Image** (Docker Desktop required). LiveBench's coding
+slice and CRUXEval's input tasks use Docker when it is available and skip cleanly when it is not.
 
 ---
 
-## The Benchmark Suite
+## Benchmark Suite
 
 39 benchmarks · 43,521 samples · 10 categories.
 
@@ -124,17 +132,26 @@ Prefer a standalone app? `.\build.bat` produces `dist\BenchMax.exe` (no Python n
 | Speed | 2 | 10 |
 | **Total** | **39** | **43,521** |
 
-Highlights include MMLU-Pro (12,032 questions), HellaSWAG (10,042), BFCL (4,696 function calls), Long Context Memory (1,542), CRUXEval (1,600), LiveBench (1,436), ARC-Challenge (1,172), BigCodeBench (1,140 + 148 hard), ZebraLogic (1,000), TruthfulQA (817), IFEval (541), XSTest (450), IFBench (300), Aider Polyglot (225), Aider Polyglot (Native) (225), LiveCodeBench v6 slice (175 problems, Jan–Apr 2025), GAIA (165), HumanEval (164), Tau3-Airline (50).
+Highlights include MMLU-Pro (12,032 questions), HellaSWAG (10,042), BFCL (4,696 function
+calls), Long Context Memory (1,542), CRUXEval (1,600), LiveBench (1,436), ARC-Challenge (1,172),
+BigCodeBench (1,140 + 148 hard), ZebraLogic (1,000), TruthfulQA (817), IFEval (541), XSTest
+(450), IFBench (300), Aider Polyglot (225), Aider Polyglot (Native) (225), LiveCodeBench v6
+slice (175 problems, Jan–Apr 2025), GAIA (165), HumanEval (164), Tau3-Airline (50).
 
-Quick Test mode loads a small mini dataset for every benchmark, so you can validate a model or a pipeline in minutes. Three full datasets are downloaded on demand rather than bundled — MMMU-Pro images, LiveCodeBench and Long Context Memory — and install from **Connection → Datasets**.
+Quick Test mode loads a small mini dataset for every benchmark, so you can validate a model or a
+pipeline in minutes. Three full datasets are downloaded on demand rather than bundled -
+MMMU-Pro images, LiveCodeBench and Long Context Memory - and install from
+**Connection → Datasets**.
 
-Samples that cannot be graded — Docker unavailable, no upstream test suite, or a runtime-generated skip — are recorded as **skipped** and excluded from accuracy, token averages, and the leaderboard. Only graded samples count.
+Samples that cannot be graded - Docker unavailable, no upstream test suite, or a
+runtime-generated skip - are recorded as **skipped** and excluded from accuracy, token averages
+and the leaderboard. Only graded samples count.
 
-Full list with sample counts, scoring methods, and license notes: **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)**.
+Full list with sample counts, scoring methods and license notes: **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)**.
 
 ---
 
-## The App
+## Using the App
 
 | Tab | What it does |
 |---|---|
@@ -147,13 +164,16 @@ Full list with sample counts, scoring methods, and license notes: **[docs/BENCHM
 
 ### Automation
 
-- **CLI** — 64 commands covering the whole API, with `--json` and `--wait` for scripts.
+- **CLI** - 64 commands covering the whole API, with `--json` and `--wait` for scripts.
   ```powershell
   py cli.py run --model qwen3.5-0.8b --benchmark HumanEval --quick-test --wait
   ```
-- **MCP** — 31 tools for Claude, OpenCode, Cursor, and VS Code; register with `py cli.py install-mcp`.
-- **REST API** — 90 handlers across 77 paths (88 in `backend/api.py` plus health and shutdown), mirrored under `/api/v1/*`, with Swagger UI at `/docs`.
-- **Webhooks** — subscribe to run events (completion, progress, start/pause/resume/halt/cancel/queue) and get a background POST when they fire.
+- **MCP** - 31 tools for Claude, OpenCode, Cursor and VS Code; register with
+  `py cli.py install-mcp`.
+- **REST API** - 90 handlers across 77 paths (88 in `backend/api.py` plus health and shutdown),
+  mirrored under `/api/v1/*`, with Swagger UI at `/docs`.
+- **Webhooks** - subscribe to run events (completion, progress, start/pause/resume/halt/cancel/queue)
+  and get a background POST when they fire.
 
 Details: **[docs/API.md](docs/API.md)** and **[docs/AGENT_GUIDE.md](docs/AGENT_GUIDE.md)**.
 
@@ -171,9 +191,14 @@ FastAPI single process @ :8000
         └── Docker benchmax-sandbox (6 code benchmarks, optional)
 ```
 
-No worker processes, no message queue, no cloud dependency. The server serves the built SPA and the API on one port. The sandbox runs with `--cap-drop ALL --network none --security-opt no-new-privileges` by default; the exceptions are Aider Polyglot's three crates.io samples (host pinned to loopback), BigCodeBench (network access, matching the official harness) and Aider Polyglot (Native) (bridge networking to reach LM Studio).
+No worker processes, no message queue, no cloud dependency. The server serves the built SPA and
+the API on one port. The sandbox runs with `--cap-drop ALL --network none
+--security-opt no-new-privileges` by default; the exceptions are Aider Polyglot's three
+crates.io samples (host pinned to loopback), BigCodeBench (network access, matching the official
+harness) and Aider Polyglot (Native) (bridge networking to reach LM Studio).
 
-A deeper map — module boundaries, run lifecycle, invariants, and sharp edges — is in **[docs/PROJECT_MAP.md](docs/PROJECT_MAP.md)**.
+A deeper map - module boundaries, run lifecycle, invariants and sharp edges - is in
+**[docs/PROJECT_MAP.md](docs/PROJECT_MAP.md)**.
 
 ---
 
@@ -192,7 +217,9 @@ npx tsc --noEmit
 npm run build
 ```
 
-The backend suite uses temporary databases and never touches `records/benchmax.db`. Docker-marked tests skip automatically when the `benchmax-sandbox` image is missing. Test counts are refreshed on each release; when docs and the tree disagree, the tree wins.
+The backend suite uses temporary databases and never touches `records/benchmax.db`. Docker-marked
+tests skip automatically when the `benchmax-sandbox` image is missing. Test counts are refreshed
+on each release; when docs and the tree disagree, the tree wins.
 
 ---
 
@@ -200,7 +227,7 @@ The backend suite uses temporary databases and never touches `records/benchmax.d
 
 | Doc | Contents |
 |---|---|
-| [docs/PROJECT_MAP.md](docs/PROJECT_MAP.md) | Visual architecture map — diagrams, module map, invariants |
+| [docs/PROJECT_MAP.md](docs/PROJECT_MAP.md) | Visual architecture map - diagrams, module map, invariants |
 | [docs/BENCHMARKS.md](docs/BENCHMARKS.md) | Every benchmark: categories, sample counts, scoring, skips |
 | [docs/API.md](docs/API.md) | REST endpoints, request schemas, CLI reference |
 | [docs/CONFIGURATION.md](docs/CONFIGURATION.md) | Requirements, environment variables, Docker setup |
@@ -211,6 +238,7 @@ The backend suite uses temporary databases and never touches `records/benchmax.d
 
 ## License
 
-Copyright (C) 2026 [Rando](https://github.com/7amzaRando) — **GNU AGPL v3** (see [LICENSE](LICENSE)). A commercial license is available on request; sponsorship and commercial inquiries via GitHub.
+Copyright (C) 2026 [Rando](https://github.com/7amzaRando) - **GNU AGPL v3** (see [LICENSE](LICENSE)).
+A commercial license is available on request; sponsorship and commercial inquiries via GitHub.
 
 Third-party notices and vendored-component attributions are in [NOTICE.md](NOTICE.md).
