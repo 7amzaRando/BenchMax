@@ -88,7 +88,9 @@ async def test_history_default_unchanged(client):
     assert set(data) == {"runs", "total", "offset", "limit"}
     assert len(data["runs"]) == 3
     assert data["total"] == 3
-    assert (data["offset"], data["limit"]) == (0, 0)
+    # The default page is bounded at 500 and the response echoes that
+    # effective limit (not the raw limit=0 query default).
+    assert (data["offset"], data["limit"]) == (0, 500)
 
 
 @pytest.mark.asyncio
@@ -100,11 +102,17 @@ async def test_history_pagination(client):
     assert data["total"] == 3
     assert len(data["runs"]) == 1
     assert data["runs"][0]["Run ID"] == ids[1]
+    assert data["limit"] == 1  # explicit limit is echoed as-is
     # An offset without a limit still skips rows (limit=0 is unlimited).
     # History is newest-first, so offset=2 leaves the oldest of three runs.
     resp2 = await client.get("/api/runs?offset=2")
     assert resp2.status_code == 200
     assert [r["Run ID"] for r in resp2.json()["runs"]] == [ids[0]]
+    # all=true keeps the historical unbounded behavior and echoes limit=0.
+    resp3 = await client.get("/api/runs?all=true")
+    assert resp3.status_code == 200
+    assert resp3.json()["limit"] == 0
+    assert len(resp3.json()["runs"]) == 3
 
 
 @pytest.mark.asyncio

@@ -15,9 +15,9 @@ async def client():
 
 @pytest.fixture
 def provider_file(tmp_path, monkeypatch):
-    import backend.ops.datasets as ds
+    import backend.ops.providers as providers
     f = tmp_path / ".provider.json"
-    monkeypatch.setattr(ds, "PROVIDER_FILE", f)
+    monkeypatch.setattr(providers, "PROVIDER_FILE", f)
     return f
 
 
@@ -76,7 +76,8 @@ async def test_set_and_get_default_provider(provider_file, monkeypatch):
         return {"url": url, "reachable": True, "latency_ms": 3,
                 "models_loaded": 1, "models": ["m"]}
 
-    monkeypatch.setattr(ds, "check_provider_health", fake_health)
+    import backend.ops.providers as providers
+    monkeypatch.setattr(providers, "check_provider_health", fake_health)
     d = await ds.set_default_provider("127.0.0.1:9/v1")
     assert d["url"] == "http://127.0.0.1:9/v1" and d["reachable"] is True
     assert ds.get_default_provider() == {"url": "http://127.0.0.1:9/v1", "set": True}
@@ -102,7 +103,8 @@ async def test_provider_endpoints(client, provider_file, monkeypatch):
         return {"url": url, "reachable": True, "latency_ms": 1,
                 "models_loaded": 0, "models": []}
 
-    monkeypatch.setattr(ds, "check_provider_health", fake_health)
+    import backend.ops.providers as providers
+    monkeypatch.setattr(providers, "check_provider_health", fake_health)
     r = await client.get("/api/provider")
     assert r.status_code == 200 and r.json() == {"url": "", "set": False}
     r = await client.post("/api/provider", json={"url": "ftp://x"})

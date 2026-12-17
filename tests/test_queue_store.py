@@ -40,9 +40,12 @@ def _entry(run_id, **extra):
     """A full production-shaped entry with nested keys and None values."""
     from backend.ops.lifecycle import _RunRequest
 
+    from backend.ops.run_options import RunOptions
+
     request = _RunRequest(
-        api_url="http://127.0.0.1:1234/v1", api_key="secret", temperature=0.0,
-        max_tokens=2048, sys_prompt="", quick_test=True, context_length=None,
+        options=RunOptions(
+            api_url="http://127.0.0.1:1234/v1", api_key="secret",
+            temperature=0.0, max_tokens=2048, quick_test=True),
         benchmark_name="MMLU-Pro", remaining_ids=[2, 3],
         marker_batch_id="batch-1", previous_status="PAUSED",
     )

@@ -5,24 +5,21 @@ scoped to the synthetic tasks only (QA tasks qa_1/qa_2 are out of scope).
 Runtime-generated like NIAHS: no dataset download, fresh randomization per
 sample, grading via the official ``string_match_all`` metric.
 """
-import json
 import logging
 import math
 import random
 import re
 import threading
 import uuid
-from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 
-from backend.paths import dataset_install_dir, dataset_load_dirs
+from backend.benchmarks.corpus import read_corpus
 
 logger = logging.getLogger(__name__)
 
 CHARS_PER_TOKEN = 4
-_CORPUS_FILE = "niahs_corpus.json"
 
 NIAH_TEMPLATE = (
     "Some special magic {type_needle_v} are hidden within the following text. "
@@ -62,34 +59,14 @@ _STOPWORDS = frozenset({
 })
 
 
-def _corpus_path() -> Path | None:
-    """Find the haystack corpus, preferring the persistent install folder.
-
-    ``dataset_load_dirs()`` lists the bundled snapshot first, so a corpus the
-    user re-fetched into ROOT/data would be shadowed in a frozen build. The
-    install folder holds the mutable copy, so it wins; the bundled copy stays
-    as a fallback.
-    """
-    for data_dir in dict.fromkeys([dataset_install_dir(), *dataset_load_dirs()]):
-        candidate = data_dir / _CORPUS_FILE
-        if candidate.exists():
-            return candidate
-    return None
-
-
 def _load_corpus() -> str:
     global _CORPUS_CACHE
     if _CORPUS_CACHE is None:
         with _CORPUS_LOCK:
             if _CORPUS_CACHE is None:
-                corpus_path = _corpus_path()
-                if corpus_path is None:
-                    raise FileNotFoundError(
-                        f"Corpus not found at {dataset_install_dir() / _CORPUS_FILE}. "
-                        "Run 'python scripts/fetch_niahs_corpus.py' to download it."
-                    )
-                with open(corpus_path, encoding="utf-8") as f:
-                    _CORPUS_CACHE = json.load(f)["corpus"]
+                _CORPUS_CACHE = read_corpus(
+                    "Run 'python scripts/fetch_niahs_corpus.py' to download it."
+                )
                 logger.info(f"Loaded RULER corpus: {len(_CORPUS_CACHE):,} chars")
     return _CORPUS_CACHE
 

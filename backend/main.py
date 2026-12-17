@@ -1,10 +1,9 @@
 import logging
 import os
 import sys
-import secrets as _secrets
 from contextlib import asynccontextmanager
 from pathlib import Path
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 
@@ -16,10 +15,9 @@ from backend.database import init_db, get_db  # noqa: E402
 from backend.api import SafeJSONResponse  # noqa: E402
 from backend.ops.recovery import _sweep_stale_runs  # noqa: E402
 from backend.version import __version__ as _APP_VERSION  # noqa: E402
+from backend.config import ROOT  # noqa: E402  (frozen-aware; never re-derive here)
 
 ENABLE_DIAG = False
-ROOT = Path(__file__).parent.parent
-_admin_token = _secrets.token_hex(16)
 
 
 def _host_hostname(host: str) -> str:
@@ -113,10 +111,25 @@ app = FastAPI(
     default_response_class=SafeJSONResponse,
 )
 
+def _cors_allow_origins() -> list:
+    """Browser origins allowed to call the API.
+
+    The server port is configurable (BENCHMAX_PORT, used by run.bat and the
+    packaged entrypoint), so the allowed origins derive from it instead of
+    hardcoding :8000.
+    """
+    raw = (os.environ.get("BENCHMAX_PORT") or "8000").strip()
+    try:
+        port = int(raw)
+    except ValueError:
+        port = 8000
+    return [f"http://localhost:{port}", f"http://127.0.0.1:{port}"]
+
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:8000", "http://127.0.0.1:8000"],
-    allow_methods=["GET", "POST", "PATCH", "DELETE"],
+    allow_origins=_cors_allow_origins(),
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE"],
     allow_headers=["Content-Type", "Authorization"],
     allow_credentials=False,
 )
@@ -157,6 +170,13 @@ class _LanAuthMiddleware(BaseHTTPMiddleware):
     # they are behind the same gate as /api/* and /mcp.
     _GATED_PREFIXES = ("/api/", "/mcp", "/docs", "/redoc", "/openapi.json")
 
+    @staticmethod
+    def _normalized_api_path(path: str) -> str:
+        """Map the /api/v1 mirror onto /api/* so prefix checks apply to both."""
+        if path == "/api/v1" or path.startswith("/api/v1/"):
+            return "/api" + path[len("/api/v1"):]
+        return path
+
     async def dispatch(self, request, call_next):
         from backend import auth as lan_auth
         # Host-header allowlist (DNS-rebinding defense): loopback names, the
@@ -173,8 +193,31 @@ class _LanAuthMiddleware(BaseHTTPMiddleware):
                                "IP addresses or the BENCHMAX_HOST name."},
                     status_code=403,
                 )
+        # CSRF defense for loopback peers: any website can make a browser send
+        # a mutating request to 127.0.0.1 (CORS only hides the response), so
+        # reject cross-site / cross-origin mutations before they reach a route.
+        # Same-origin frontend fetches pass; CLI/tools send neither header.
+        if request.method not in ("GET", "HEAD", "OPTIONS") and lan_auth.is_loopback_request(request):
+            fetch_site = request.headers.get("sec-fetch-site", "").strip().lower()
+            if fetch_site == "cross-site":
+                return _JSONResponse(
+                    {"detail": "Cross-site requests are not allowed."},
+                    status_code=403,
+                )
+            origin = request.headers.get("origin", "").strip()
+            if origin:
+                from urllib.parse import urlparse
+                origin_host = (urlparse(origin).hostname or "").lower()
+                # localhost origins cover the dev server on another port;
+                # origin == Host keeps same-origin access via a LAN IP working.
+                if origin_host not in ("localhost", "127.0.0.1", "::1") \
+                        and origin_host != _host_hostname(host_header or ""):
+                    return _JSONResponse(
+                        {"detail": "Cross-origin requests are not allowed."},
+                        status_code=403,
+                    )
         path = request.url.path
-        if path.startswith(self._OPEN_PREFIXES):
+        if self._normalized_api_path(path).startswith(self._OPEN_PREFIXES):
             return await call_next(request)
         # The SPA shell (HTML/JS/CSS) must load so the login screen can
         # render — it carries no data. All data flows through the gated
@@ -233,6 +276,27 @@ if _requested_workers is not None and _requested_workers > 1:
         "BENCHMAX_WORKERS / WEB_CONCURRENCY / --workers. "
         "Start with: uvicorn backend.main:app --host 127.0.0.1 --port 8000"
     )
+
+def _write_admin_token_file(token: str):
+    """Persist the per-process admin shutdown token with owner-only ACLs.
+
+    The token must never appear in logs (logs get attached to bug reports), so
+    a LAN-bound server writes it to records/.admin_token and logs only the
+    location plus a masked form. Returns the path, or None on failure.
+    """
+    try:
+        from backend.config import ROOT as _data_root
+        from backend.ops.secrets import harden_file_acl
+
+        path = _data_root / "records" / ".admin_token"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(token, encoding="utf-8")
+        harden_file_acl(path)
+        return path
+    except Exception as e:
+        logger.warning("Could not write the admin shutdown token file: %s", e)
+        return None
+
 
 @asynccontextmanager
 async def _app_lifespan(_app):
@@ -299,14 +363,28 @@ async def _app_lifespan(_app):
             prune_old_exports()
         except Exception as e:
             logger.warning(f"Export prune failed (non-fatal): {e}")
-        # The token is random per process and otherwise never shown. Only log it
-        # when the server is actually reachable from the network: on loopback
-        # the shutdown endpoint is open to the local user anyway, and a token
-        # in the log is a liability (logs get attached to bug reports).
+        # The token is random per process and otherwise never shown. Only hand
+        # it out when the server is actually reachable from the network: on
+        # loopback the shutdown endpoint is open to the local user anyway, and
+        # a token in the log is a liability (logs get attached to bug reports).
+        # Write it to an ACL-restricted file instead and log only its location
+        # plus a masked form.
         _bind = (os.environ.get("BENCHMAX_HOST") or "").strip().lower()
         if _bind not in ("", "127.0.0.1", "localhost", "::1"):
-            logger.warning("Admin shutdown token (this process only): %s", _admin_token)
-        logger.info("Database initialized successfully. Admin shutdown token logged at startup when LAN-bound.")
+            from backend import auth as lan_auth
+            _token = lan_auth.admin_token()
+            token_path = _write_admin_token_file(_token)
+            if token_path is not None:
+                logger.warning(
+                    "Admin shutdown token (this process only): %s… — written to %s",
+                    _token[:4], token_path,
+                )
+            else:
+                logger.warning(
+                    "LAN-bound server, but the admin shutdown token could not be "
+                    "persisted; LAN shutdown will be unavailable this run."
+                )
+        logger.info("Database initialized successfully. Admin shutdown token file is written when LAN-bound.")
     except Exception as e:
         logger.error(f"Critical error initializing database: {e}")
         raise
@@ -328,7 +406,6 @@ app.router.lifespan_context = _app_lifespan
 def health_check():
     return {"status": "healthy", "app": "BenchMax", "database": "connected", "version": _APP_VERSION}
 
-import threading  # noqa: E402
 from pydantic import BaseModel  # noqa: E402
 
 
@@ -342,64 +419,14 @@ async def shutdown(request: Request, body: _ShutdownBody | None = None):
     URL, so it stays out of logs). An empty token is accepted from loopback
     clients only (never from the network, and never from a cross-origin
     browser page); any non-empty token must be the admin token."""
-    from fastapi.responses import JSONResponse
-    from urllib.parse import urlparse
     from backend import auth as lan_auth
+    from backend.ops.shutdown import schedule_shutdown
 
-    token = body.token if body is not None else ""
-    token = token or ""
-
-    if token:
-        import hmac as _hmac
-        if not _hmac.compare_digest(token.encode(), _admin_token.encode()):
-            return JSONResponse({"error": "Unauthorized"}, status_code=401)
-    else:
-        # Empty token: loopback only.
-        if not lan_auth.is_loopback_request(request):
-            return JSONResponse({"error": "Admin token required from LAN clients."}, status_code=401)
-        # Defense in depth against cross-origin browser pages killing the app:
-        # browsers always attach Sec-Fetch-Site on fetch(), and POSTs carry an
-        # Origin header. Reject anything not same-origin / not from localhost.
-        fetch_site = request.headers.get("sec-fetch-site", "").strip().lower()
-        if fetch_site and fetch_site not in ("same-origin", "none"):
-            return JSONResponse({"error": "Cross-site shutdown requests are not allowed."}, status_code=403)
-        origin = request.headers.get("origin", "").strip().lower()
-        if origin:
-            host = urlparse(origin).hostname or ""
-            if host not in ("localhost", "127.0.0.1", "::1"):
-                return JSONResponse({"error": "Cross-origin shutdown requests are not allowed."}, status_code=403)
-    def _die():
-        import sys
-        import time
-        time.sleep(0.6)
-        # Flush the WAL and close pooled connections before the hard exit:
-        # os._exit skips SQLAlchemy dispose and SQLite's checkpoint, leaving a
-        # growing -wal file behind. Best effort only.
-        try:
-            from sqlalchemy import text as _text
-            from backend.database import engine
-            with engine.connect() as conn:
-                conn.execute(_text("PRAGMA wal_checkpoint(TRUNCATE)"))
-                conn.commit()
-            engine.dispose()
-        except Exception:
-            pass
-        # Only kill the reloader parent when --reload is active; otherwise
-        # ppid is the cmd.exe running run.bat and killing it triggers the
-        # "Terminate batch job (Y/N)?" prompt.
-        if os.environ.get("BENCHMAX_RELOAD") == "1":
-            try:
-                import signal
-                import subprocess
-                ppid = os.getppid()
-                if sys.platform == "win32":
-                    subprocess.run(["taskkill", "/PID", str(ppid), "/T", "/F"], capture_output=True, timeout=2)
-                else:
-                    os.kill(ppid, signal.SIGTERM)
-            except Exception:
-                pass
-        os._exit(0)
-    threading.Thread(target=_die, daemon=True).start()
+    token = (body.token if body is not None else "") or ""
+    allowed, status_code, detail = lan_auth.authorize_shutdown(request, token)
+    if not allowed:
+        raise HTTPException(status_code=status_code, detail=detail)
+    schedule_shutdown()
     return {"status": "shutting_down"}
 
 # Register all REST API routes from api.py

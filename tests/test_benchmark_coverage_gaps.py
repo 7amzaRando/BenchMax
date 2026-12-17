@@ -309,3 +309,171 @@ class TestThinCoverage:
                   "category": "single-hop"}
         res = _run_async(bench.evaluate_sample(sample, _PARAMS, "t"))
         assert res["correct"] is False
+
+
+# ── LiveCodeBench: mocked sandbox evaluate_sample paths ────────────
+
+class TestLiveCodeBenchBenchmark:
+    _SAMPLE = {
+        "task_id": "lcb/0",
+        "question_id": "lcb/0",
+        "question_content": "Read two ints and print their sum.",
+        "starter_code": "",
+        "difficulty": "easy",
+        "platform": "leetcode",
+        "input_output": '{"inputs": ["1 2"], "outputs": ["3"]}',
+    }
+
+    def _bench(self, response):
+        from backend.benchmarks.livecodebench import LiveCodeBenchBenchmark
+        return _bench(LiveCodeBenchBenchmark, response)
+
+    def test_think_wrapped_code_graded_from_answer(self, monkeypatch):
+        from backend.benchmarks import livecodebench as mod
+        seen = {}
+
+        def _check(code, input_output, timeout):
+            seen["code"] = code
+            seen["input_output"] = input_output
+            return {"passed": True, "result": "passed"}
+
+        monkeypatch.setattr(mod, "check_correctness_livecodebench", _check)
+        bench = self._bench(
+            "Solution:\n```python\na, b = map(int, input().split())\nprint(a + b)\n```")
+        res = _run_async(bench.evaluate_sample(self._SAMPLE, _PARAMS, "t"))
+        assert res["correct"] is True
+        # Only the answer block is graded, never the thinking text.
+        assert "print(a + b)" in seen["code"]
+        assert "map(int" in seen["code"]
+
+    @pytest.mark.parametrize("io_payload", [
+        '{"inputs": ["1 2"], "outputs": ["3"]}',                       # stdin case
+        '{"fn_name": "add", "inputs": ["[1, 2]"], "outputs": ["3"]}',  # functional case
+    ])
+    def test_stdin_and_functional_input_output_forwarded(self, monkeypatch, io_payload):
+        from backend.benchmarks import livecodebench as mod
+        seen = {}
+
+        def _check(code, input_output, timeout):
+            seen["io"] = input_output
+            return {"passed": True, "result": "passed"}
+
+        monkeypatch.setattr(mod, "check_correctness_livecodebench", _check)
+        sample = dict(self._SAMPLE, input_output=io_payload)
+        res = _run_async(
+            self._bench("```python\nprint(1)\n```").evaluate_sample(sample, _PARAMS, "t"))
+        assert res["correct"] is True
+        assert seen["io"] == io_payload
+
+    def test_empty_answer_reports_no_answer(self, monkeypatch):
+        from backend.benchmarks import livecodebench as mod
+        from backend.benchmarks.scoring import NO_ANSWER_ERROR
+        calls = []
+
+        monkeypatch.setattr(mod, "check_correctness_livecodebench",
+                            lambda **kw: calls.append(kw))
+        res = _run_async(self._bench("").evaluate_sample(self._SAMPLE, _PARAMS, "t"))
+        assert res["correct"] is False
+        assert res["error_message"] == NO_ANSWER_ERROR
+        assert calls == []  # nothing to execute
+
+    def test_docker_unavailable_marks_skipped(self, monkeypatch):
+        from backend.benchmarks import livecodebench as mod
+        from backend.sandbox.safe_executor import SandboxUnavailableError
+
+        def _raise(**kw):
+            raise SandboxUnavailableError("docker is down")
+
+        monkeypatch.setattr(mod, "check_correctness_livecodebench", _raise)
+        res = _run_async(
+            self._bench("```python\nprint(1)\n```").evaluate_sample(
+                self._SAMPLE, _PARAMS, "t"))
+        assert res["correct"] is False
+        assert res["scoring_details"]["skipped"] is True
+        assert res["scoring_details"]["skip_reason"] == "docker_unavailable"
+
+    def test_failed_tests_fail_sample(self, monkeypatch):
+        from backend.benchmarks import livecodebench as mod
+        monkeypatch.setattr(mod, "check_correctness_livecodebench",
+                            lambda **kw: {"passed": False, "result": "failed: boom"})
+        res = _run_async(
+            self._bench("```python\nprint(1)\n```").evaluate_sample(
+                self._SAMPLE, _PARAMS, "t"))
+        assert res["correct"] is False
+        assert res["error_message"] == "failed: boom"
+
+
+# ── BFCL multi-turn: two turns scored by the real simplified checker ─
+
+class TestBFCLMultiTurn:
+    _SAMPLE = {
+        "id": "mt/0",
+        "category": "multi_turn_base",
+        "multi_turn": True,
+        "involved_classes": ["filesystem"],
+        "question": [
+            [{"role": "user", "content": "Go to documents"}],
+            [{"role": "user", "content": "List it"}],
+        ],
+        "answer": [["cd(folder='documents')"], ["ls(directory='documents')"]],
+    }
+
+    def _bench(self, turn_outputs):
+        from backend.benchmarks.bfcl import BFCLBenchmark
+        client = MagicMock()
+        client.generate_completion = AsyncMock(
+            side_effect=[make_gen(t) for t in turn_outputs])
+        return BFCLBenchmark(MagicMock(), client, quick_test=True)
+
+    def test_two_turns_pass_through_real_checker(self):
+        res = _run_async(self._bench([
+            '[{"name": "cd", "arguments": {"folder": "documents"}}]',
+            '[{"name": "ls", "arguments": {"directory": "documents"}}]',
+        ]).evaluate_sample(self._SAMPLE, _PARAMS, "t"))
+        sd = res["scoring_details"]
+        assert res["correct"] is True
+        assert sd["multi_turn"] is True
+        assert sd["checker_result"]["valid"] is True
+        assert len(sd["turns"]) == 2
+        assert sd["per_turn_output"][0][0]["name"] == "cd"
+
+    def test_wrong_argument_fails_turn_two(self):
+        res = _run_async(self._bench([
+            '[{"name": "cd", "arguments": {"folder": "documents"}}]',
+            '[{"name": "ls", "arguments": {"directory": "downloads"}}]',
+        ]).evaluate_sample(self._SAMPLE, _PARAMS, "t"))
+        assert res["correct"] is False
+        assert res["scoring_details"]["checker_result"]["valid"] is False
+        assert "Turn 1" in res["error_message"]
+
+
+# ── MMMU-Pro vision: base64 image passed through, think-wrapped answer ─
+
+_TINY_PNG_B64 = (
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk"
+    "YPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=="
+)
+
+
+class TestMMMUProVision:
+    def test_image_sent_as_base64_and_answer_graded(self, tmp_path):
+        import base64
+        from backend.benchmarks.mmmu_pro import MMMUProBenchmark
+
+        png = tmp_path / "tile.png"
+        png.write_bytes(base64.b64decode(_TINY_PNG_B64))
+
+        client = MagicMock()
+        client.generate_completion = AsyncMock(return_value=make_gen("A"))
+        bench = MMMUProBenchmark(MagicMock(), client, quick_test=True)
+        sample = {"task_id": "v/0", "question": "What is shown?",
+                  "options": ["chart", "map", "photo", "diagram"],
+                  "answer": "A", "image_paths": [str(png)],
+                  "subject": "Art"}
+        res = _run_async(bench.evaluate_sample(sample, _PARAMS, "t"))
+
+        assert res["correct"] is True
+        assert res["scoring_details"]["category"] == "Art"
+        sent = client.generate_completion.await_args.kwargs
+        assert sent["images"] == [base64.b64encode(png.read_bytes()).decode()]
+        assert "  A. chart" in sent["prompt"]

@@ -120,15 +120,14 @@ def _read_secret(stored: str) -> str:
     return _dpapi_unprotect(stored)
 
 
-def _harden_secret_file(path, *, protected: bool = True) -> None:
-    """Best-effort file-permission restriction on an app-owned secret file.
+def harden_file_acl(path) -> None:
+    """Best-effort owner-only file permissions for an app-owned secret file.
 
-    `chmod(0o600)` is largely ineffective on NTFS; on Windows also try an icacls
-    grant to the current user only (guarded subprocess, no shell, no secret
-    values in args/logs). `protected=True` means the value itself was wrapped
-    with DPAPI, so plaintext exposure is already mitigated and no WARNING is
-    needed. When DPAPI was unavailable the caller passes False and we emit a
-    clear WARNING — we never claim protection we don't have.
+    `chmod(0o600)` is largely ineffective on NTFS, so on Windows this also runs
+    an icacls grant to the current user only (guarded subprocess, no shell, no
+    secret values in args/logs). Never raises: a failure is logged and the file
+    is left as-is. Public so auth token/password files can reuse the same ACL
+    hardening without going through the secret-storage helpers.
     """
     try:
         os.chmod(path, 0o600)
@@ -156,6 +155,18 @@ def _harden_secret_file(path, *, protected: bool = True) -> None:
                 "Could not restrict Windows ACL on %s; secure the records/ "
                 "directory manually", path,
             )
+
+
+def _harden_secret_file(path, *, protected: bool = True) -> None:
+    """Best-effort file-permission restriction on an app-owned secret file.
+
+    Reuses :func:`harden_file_acl` (chmod + Windows icacls). `protected=True`
+    means the value itself was wrapped with DPAPI, so plaintext exposure is
+    already mitigated and no WARNING is needed. When DPAPI was unavailable the
+    caller passes False and we emit a clear WARNING — we never claim protection
+    we don't have.
+    """
+    harden_file_acl(path)
     if not protected:
         logger.warning(
             "Secret file %s stores credentials in PLAINTEXT (DPAPI unavailable "

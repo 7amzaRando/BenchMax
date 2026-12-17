@@ -2,7 +2,7 @@ import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
 
-export interface DangerZoneProps {
+interface DangerZoneProps {
   clearConfirm: string
   onClearConfirmChange: (value: string) => void
   onClear: () => void

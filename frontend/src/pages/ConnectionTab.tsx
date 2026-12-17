@@ -7,6 +7,7 @@ import { ConfirmDialog } from '@/components/ui/confirm-dialog'
 import * as api from '@/lib/api'
 import { useToast } from '@/components/ui/toast-provider'
 import { useAppDispatch, useAppSelector } from '@/lib/context'
+import { errorMessage } from '@/lib/utils'
 import { Hint } from '@/components/ui/hint'
 import { LoadingState } from '@/components/ui/loading-state'
 
@@ -66,8 +67,8 @@ export default function ConnectionTab() {
       }
       dispatch({ type: 'SET_CONNECTION', payload: { connected: true, models: result.choices || [], selectedModel: result.selected || '', metadata: result.metadata || {} } })
       toast({ title: "Connected", description: `Connected to ${connection.apiUrl} · ${result.choices?.length ?? 0} models`, variant: "success" })
-    } catch (e: any) {
-      let msg = e?.message ?? 'Connection failed'
+    } catch (e) {
+      let msg = errorMessage(e, 'Connection failed')
       if (!msg.startsWith('❌') && !msg.startsWith('Connection failed')) msg = '❌ ' + msg
       if (msg.includes('ConnectError') || msg.includes('Failed to fetch') || msg.includes('NetworkError')) msg = '❌ Could not reach provider — check URL and that the server is running'
       setConnectError(msg)
@@ -77,7 +78,7 @@ export default function ConnectionTab() {
   async function handleScanDatasets() {
     setDatasetsLoading(true)
     try { const r = await api.scanDatasets(); if (mountedRef.current) setDatasets(r.datasets || []) }
-    catch (e: any) { if (mountedRef.current) setDatasets([]); toast({ title: 'Scan failed', description: e?.message ?? 'Could not scan', variant: 'error' }) }
+    catch (e) { if (mountedRef.current) setDatasets([]); toast({ title: 'Scan failed', description: errorMessage(e, 'Could not scan'), variant: 'error' }) }
     finally { if (mountedRef.current) setDatasetsLoading(false) }
   }
 
@@ -87,7 +88,7 @@ export default function ConnectionTab() {
       const r = await api.installAllDatasets(hfTokenRef.current ?? hfToken)
       await handleScanDatasets()
       toast({ title: r.status === 'All datasets already installed.' ? 'All installed' : 'Install complete', description: r.status, variant: 'success' })
-    } catch (e: any) { toast({ title: 'Install failed', description: e?.message ?? 'Could not install', variant: 'error' }) }
+    } catch (e) { toast({ title: 'Install failed', description: errorMessage(e, 'Could not install'), variant: 'error' }) }
     finally { if (mountedRef.current) setInstallingAll(false) }
   }
 
@@ -100,7 +101,7 @@ export default function ConnectionTab() {
   async function handleBuildDocker() {
     setDockerLoading(true)
     try { const r = await api.downloadRuntimes(); toast({ title: 'Docker', description: r.status }); const s = await api.getDockerStatus(); if (mountedRef.current) setDockerStatus(s) }
-    catch (e: any) { toast({ title: 'Docker error', description: e?.message ?? 'Failed', variant: 'error' }) }
+    catch (e) { toast({ title: 'Docker error', description: errorMessage(e, 'Failed'), variant: 'error' }) }
     finally { if (mountedRef.current) setDockerLoading(false) }
   }
   async function handleRefreshDockerStatus() {
@@ -108,8 +109,8 @@ export default function ConnectionTab() {
     try {
       const s = await api.getDockerStatus()
       if (mountedRef.current) setDockerStatus(s)
-    } catch (e: any) {
-      toast({ title: 'Docker status unavailable', description: e?.message || 'Could not reach the Docker status endpoint.', variant: 'error' })
+    } catch (e) {
+      toast({ title: 'Docker status unavailable', description: errorMessage(e, 'Could not reach the Docker status endpoint.'), variant: 'error' })
     } finally {
       if (mountedRef.current) setDockerRefreshing(false)
     }
@@ -275,7 +276,7 @@ export default function ConnectionTab() {
         <CardHeader>
           <div className="flex flex-wrap items-start justify-between gap-3">
             <div>
-              <CardTitle>Datasets<Hint text="Scan to see install status for all 36 benchmarks. NIAHS and RULER share the corpus file. Filter and install per-benchmark or all at once." /></CardTitle>
+              <CardTitle>Datasets<Hint text="Scan to see install status for all 39 benchmarks. NIAHS and RULER share the corpus file. Filter and install per-benchmark or all at once." /></CardTitle>
               <CardDescription>Scan to see install status, then install per-benchmark or all at once.</CardDescription>
             </div>
             <div className="flex gap-2">
@@ -335,7 +336,7 @@ export default function ConnectionTab() {
                                 await handleScanDatasets()
                                 const fail = r.status.includes('failed') || r.status.includes('Error') || r.status.includes('timed out')
                                 toast({ title: fail ? 'Install failed' : 'Installed', description: r.status, variant: fail ? 'error' : 'success' })
-                              } catch (e: any) { toast({ title: 'Install failed', description: e?.message ?? `Could not install ${d.Benchmark}`, variant: 'error' }) }
+                              } catch (e) { toast({ title: 'Install failed', description: errorMessage(e, `Could not install ${d.Benchmark}`), variant: 'error' }) }
                               setInstallingSingle(s => { const n = new Set(s); n.delete(d.Benchmark); return n })
                             }}
                           >
@@ -355,7 +356,7 @@ export default function ConnectionTab() {
               ) : (
                 <div className="text-sm font-medium">No datasets scanned yet</div>
               )}
-              <div className="text-xs text-muted-foreground mt-1">Click <span className="font-mono">Scan</span> to check which of the 36 benchmark datasets are present on disk.</div>
+              <div className="text-xs text-muted-foreground mt-1">Click <span className="font-mono">Scan</span> to check which of the 39 benchmark datasets are present on disk.</div>
             </div>
           )}
         </CardContent>

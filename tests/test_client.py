@@ -710,6 +710,68 @@ class TestGenerateCompletion:
             "__raw_arguments__": "not-json"}
 
 
+class _FakeHTTPSequence(_FakeHTTP):
+    """Replays a different SSE line list on each stream() call (last repeats)."""
+
+    def __init__(self, streams):
+        super().__init__([])
+        self._streams = list(streams)
+        self.stream_calls = 0
+
+    def stream(self, method, url, json=None, timeout=None):
+        self.stream_payloads.append({"method": method, "url": url, "json": json})
+        lines = self._streams[min(self.stream_calls, len(self._streams) - 1)]
+        self.stream_calls += 1
+        return _FakeStreamResp(lines)
+
+
+class TestVisionEmptyRetries:
+    """A crashed vision request (empty stream) is retried; text answers and
+    thinking-only truncations are not."""
+
+    def _client(self, streams):
+        from unittest.mock import MagicMock
+        c = LMStudioClient(base_url="http://127.0.0.1:1234/v1")
+        fake = _FakeHTTPSequence(streams)
+        c._get_client = MagicMock(return_value=fake)
+        return c, fake
+
+    def test_empty_vision_response_retried(self):
+        c, fake = self._client([[], [_content_chunk("ok"), "data: [DONE]"]])
+        out = _run(c.generate_completion("q", model_name="m", images=["QUJD"]))
+        assert out["answer_content"] == "ok"
+        assert out["vision_retries"] == 1
+        assert fake.stream_calls == 2
+
+    def test_empty_text_response_not_retried(self):
+        c, fake = self._client([[]])
+        out = _run(c.generate_completion("q", model_name="m"))
+        assert out["vision_retries"] == 0
+        assert fake.stream_calls == 1
+
+    def test_vision_retries_capped(self):
+        c, fake = self._client([[], [], [], [_content_chunk("ok"), "data: [DONE]"]])
+        out = _run(c.generate_completion("q", model_name="m", images=["QUJD"]))
+        assert out["vision_retries"] == 2
+        assert fake.stream_calls == 3
+        assert out["answer_content"] == ""
+
+    def test_thinking_only_not_retried(self):
+        c, fake = self._client([[_content_chunk(None, reasoning="plan")]])
+        out = _run(c.generate_completion("q", model_name="m", images=["QUJD"]))
+        assert out["vision_retries"] == 0
+        assert fake.stream_calls == 1
+
+    def test_chat_completion_also_retries(self):
+        c, fake = self._client([[], [_content_chunk("hi"), "data: [DONE]"]])
+        out = _run(c.generate_chat_completion(
+            [{"role": "user", "content": "hello"}], model_name="m",
+            images=["QUJD"]))
+        assert out["answer_content"] == "hi"
+        assert out["vision_retries"] == 1
+        assert fake.stream_calls == 2
+
+
 class TestStreamResilience:
     """Stalled-stream retry: one transient failure recovers, repeat failure
     raises a descriptive (non-blank) error instead of bare httpx.ReadTimeout."""
@@ -748,3 +810,298 @@ class TestStreamResilience:
         with _pt.raises(RuntimeError, match="ReadTimeout.*300s"):
             _run(c.generate_completion("q", model_name="m"))
         assert fake.stream_calls == 2
+
+
+# ── Native model-management endpoints (load/unload/state, no network) ─────
+
+class _FakeJSONResp:
+    """Minimal httpx.Response stand-in: status_code, text, json()."""
+
+    def __init__(self, status_code=200, body=None, text=None):
+        self.status_code = status_code
+        self._body = body
+        self.text = text if text is not None else (
+            "" if body is None else _json.dumps(body))
+
+    def json(self):
+        return self._body
+
+
+class _FakeLifecycleHTTP:
+    """Stands in for httpx.AsyncClient on the native admin endpoints."""
+
+    def __init__(self, get_responses=None, post_responses=None):
+        self._get_responses = list(get_responses or [])
+        self._post_responses = list(post_responses or [])
+        self.get_calls = []
+        self.post_calls = []
+
+    async def get(self, url, timeout=None):
+        self.get_calls.append(url)
+        resp = self._get_responses.pop(0)
+        if isinstance(resp, Exception):
+            raise resp
+        return resp
+
+    async def post(self, url, json=None, timeout=None):
+        self.post_calls.append({"url": url, "json": json})
+        resp = self._post_responses.pop(0)
+        if isinstance(resp, Exception):
+            raise resp
+        return resp
+
+
+def _lifecycle_client(get_responses=None, post_responses=None):
+    c = LMStudioClient(base_url="http://127.0.0.1:1234/v1")
+    fake = _FakeLifecycleHTTP(get_responses, post_responses)
+    from unittest.mock import MagicMock
+    c._get_client = MagicMock(return_value=fake)
+    return c, fake
+
+
+class TestLoadModel:
+    """load_model() captures instance_id from every documented body shape."""
+
+    def _load(self, body, status=200):
+        c, fake = _lifecycle_client(
+            post_responses=[_FakeJSONResp(status, body)])
+        out = _run(c.load_model("m1"))
+        assert fake.post_calls[0]["url"] == "http://127.0.0.1:1234/api/v1/models/load"
+        assert fake.post_calls[0]["json"] == {"model": "m1"}
+        return c, out
+
+    def test_instance_id_from_body(self):
+        c, out = self._load({"instance_id": "inst-1"})
+        assert out["instance_id"] == "inst-1"
+        assert c._loaded_instance_id == "inst-1"
+
+    def test_instance_id_from_data(self):
+        c, out = self._load({"data": {"instance_id": "inst-2"}})
+        assert out["instance_id"] == "inst-2"
+        assert c._loaded_instance_id == "inst-2"
+
+    def test_instance_id_falls_back_to_id(self):
+        c, out = self._load({"id": "inst-3"})
+        assert out["instance_id"] == "inst-3"
+
+    def test_instance_id_falls_back_to_data_id(self):
+        _c, out = self._load({"data": {"id": "inst-4"}})
+        assert out["instance_id"] == "inst-4"
+
+    def test_instance_id_falls_back_to_model_id(self):
+        _c, out = self._load({"model_id": "inst-5"})
+        assert out["instance_id"] == "inst-5"
+
+    def test_no_instance_id_keeps_body(self):
+        c, out = self._load({"status": "loaded"})
+        assert "instance_id" not in out
+        assert out["body"] == {"status": "loaded"}
+        assert c._loaded_instance_id is None
+
+    def test_http_error_status_is_returned_not_raised(self):
+        _c, out = self._load({"error": "nope"}, status=500)
+        assert out["status_code"] == 500
+        assert out["body"] == {"error": "nope"}
+
+    def test_empty_body_becomes_empty_dict(self):
+        c, fake = _lifecycle_client(
+            post_responses=[_FakeJSONResp(200, body=None, text="")])
+        out = _run(c.load_model("m1"))
+        assert out == {"status_code": 200, "body": {}}
+
+    def test_exception_returns_error_dict(self):
+        c, _fake = _lifecycle_client(post_responses=[RuntimeError("boom")])
+        out = _run(c.load_model("m1"))
+        assert out == {"error": "boom"}
+
+
+class TestFetchInstanceIdFromModels:
+    """/api/v1/models lookup: exact id first, then a loaded-entry fallback."""
+
+    def _fetch(self, entries, status=200):
+        c, fake = _lifecycle_client(
+            get_responses=[_FakeJSONResp(status, {"data": entries})])
+        out = _run(c._fetch_instance_id_from_models("m1"))
+        assert fake.get_calls[0] == "http://127.0.0.1:1234/api/v1/models"
+        return out
+
+    def test_matches_model_and_prefers_instance_id(self):
+        assert self._fetch([
+            {"id": "other", "instance_id": "i-0"},
+            {"id": "m1", "instance_id": "i-1"},
+        ]) == "i-1"
+
+    def test_falls_back_to_id_field(self):
+        assert self._fetch([{"id": "m1"}]) == "m1"
+
+    def test_loaded_entry_fallback_scans_id_like_keys(self):
+        # No entry matches "m1"; the loaded entry has no plain "id" key, so the
+        # first truthy id/instance-like key wins.
+        assert self._fetch([
+            {"state": "not-loaded", "model_key": "x"},
+            {"state": "loaded", "model_instance": "mi-9"},
+        ]) == "mi-9"
+
+    def test_non_200_returns_none(self):
+        assert self._fetch([], status=404) is None
+
+    def test_exception_returns_none(self):
+        c, _fake = _lifecycle_client(get_responses=[RuntimeError("boom")])
+        assert _run(c._fetch_instance_id_from_models("m1")) is None
+
+
+class TestUnloadModel:
+    """unload_model() fallback ladder: stored id → models query → model_id → {}."""
+
+    def test_uses_stored_instance_id_without_querying(self):
+        c, fake = _lifecycle_client(post_responses=[_FakeJSONResp(200, {"ok": True})])
+        c._loaded_instance_id = "i-1"
+        out = _run(c.unload_model("m1"))
+        assert fake.get_calls == []
+        assert fake.post_calls[0]["json"] == {"instance_id": "i-1"}
+        assert out == {"status_code": 200, "body": {"ok": True}}
+
+    def test_queries_models_when_nothing_stored(self):
+        c, fake = _lifecycle_client(
+            get_responses=[_FakeJSONResp(200, {"data": [{"id": "m1", "instance_id": "i-2"}]})],
+            post_responses=[_FakeJSONResp(200, {"ok": True})],
+        )
+        _run(c.unload_model("m1"))
+        assert len(fake.get_calls) == 1
+        assert fake.post_calls[0]["json"] == {"instance_id": "i-2"}
+
+    def test_falls_back_to_model_id_as_instance_id(self):
+        c, fake = _lifecycle_client(
+            get_responses=[_FakeJSONResp(200, {"data": []})],
+            post_responses=[_FakeJSONResp(200, {"ok": True})],
+        )
+        _run(c.unload_model("m1"))
+        assert fake.post_calls[0]["json"] == {"instance_id": "m1"}
+
+    def test_empty_payload_when_nothing_known(self):
+        c, fake = _lifecycle_client(post_responses=[_FakeJSONResp(200, {})])
+        _run(c.unload_model())
+        assert fake.post_calls[0]["json"] == {}
+
+    def test_retries_with_model_id_on_instance_id_error(self):
+        c, fake = _lifecycle_client(
+            get_responses=[_FakeJSONResp(200, {"data": [{"id": "m1", "instance_id": "i-2"}]})],
+            post_responses=[
+                _FakeJSONResp(400, {"error": {"message": "invalid instance_id"}}),
+                _FakeJSONResp(200, {"ok": True}),
+            ],
+        )
+        out = _run(c.unload_model("m1"))
+        assert len(fake.post_calls) == 2
+        assert fake.post_calls[1]["json"] == {"instance_id": "m1"}
+        assert out == {"status_code": 200, "body": {"ok": True}}
+
+    def test_non_200_returns_status_and_body(self):
+        c, _fake = _lifecycle_client(
+            post_responses=[_FakeJSONResp(500, {"error": "server down"})])
+        out = _run(c.unload_model())
+        assert out == {"status_code": 500, "body": {"error": "server down"}}
+
+    def test_exception_returns_error_dict(self):
+        c, _fake = _lifecycle_client(post_responses=[RuntimeError("boom")])
+        assert _run(c.unload_model("m1")) == {"error": "boom"}
+
+
+class TestGetModelState:
+    def _state(self, entries, status=200, model_id="m1"):
+        c, _fake = _lifecycle_client(
+            get_responses=[_FakeJSONResp(status, {"data": entries})])
+        return _run(c.get_model_state(model_id))
+
+    def test_returns_state_for_matching_model(self):
+        assert self._state([{"id": "other", "state": "loaded"},
+                            {"id": "m1", "state": "not-loaded"}]) == "not-loaded"
+
+    def test_missing_state_defaults_to_unknown(self):
+        assert self._state([{"id": "m1"}]) == "unknown"
+
+    def test_unknown_model_returns_none(self):
+        assert self._state([{"id": "other", "state": "loaded"}]) is None
+
+    def test_non_200_returns_none(self):
+        assert self._state([], status=500) is None
+
+    def test_exception_returns_none(self):
+        c, _fake = _lifecycle_client(get_responses=[RuntimeError("boom")])
+        assert _run(c.get_model_state("m1")) is None
+
+
+class TestGetLoadedModels:
+    def _models(self, payload, status=200):
+        c, fake = _lifecycle_client(get_responses=[_FakeJSONResp(status, payload)])
+        return _run(c.get_loaded_models()), fake
+
+    def test_openai_data_list_normalized(self):
+        models, fake = self._models({"data": [{"id": "m1"}, {"id": "m2"}]})
+        assert [m["id"] for m in models] == ["m1", "m2"]
+        assert fake.get_calls[0] == "http://127.0.0.1:1234/v1/models"
+
+    def test_legacy_models_key_and_name_fallback(self):
+        models, _ = self._models({"models": [{"name": "m1"}, {"model": "m2"}, "m3"]})
+        assert [m["id"] for m in models] == ["m1", "m2", "m3"]
+
+    # NOTE: the `isinstance(data, list)` normalization branch in
+    # get_loaded_models() is unreachable today (data.get() raises first on a
+    # bare list). backend/lm_studio/client.py is outside this task's file
+    # ownership, so no test pins the buggy behavior here.
+
+    def test_404_and_500_return_empty(self):
+        for status in (404, 500):
+            models, _ = self._models({}, status=status)
+            assert models == []
+
+    def test_connection_error_propagates(self):
+        import pytest as _pt
+        c, _fake = _lifecycle_client(get_responses=[RuntimeError("refused")])
+        with _pt.raises(RuntimeError, match="refused"):
+            _run(c.get_loaded_models())
+
+
+class TestGetModelsMetadata:
+    def test_maps_entries_by_id_and_filters_bad_ones(self):
+        c, fake = _lifecycle_client(get_responses=[_FakeJSONResp(200, {"data": [
+            {"id": "m1", "max_context_length": 4096},
+            {"id": "m2", "state": "loaded"},
+            {"state": "loaded"},          # no id → dropped
+            "not-a-dict",                 # non-dict → dropped
+        ]})])
+        meta = _run(c.get_models_metadata())
+        assert set(meta) == {"m1", "m2"}
+        assert meta["m1"]["max_context_length"] == 4096
+        # /v1 is stripped for the native API base
+        assert fake.get_calls[0] == "http://127.0.0.1:1234/api/v0/models"
+
+    def test_non_200_returns_empty(self):
+        c, _fake = _lifecycle_client(get_responses=[_FakeJSONResp(404, {})])
+        assert _run(c.get_models_metadata()) == {}
+
+    def test_exception_returns_empty(self):
+        c, _fake = _lifecycle_client(get_responses=[RuntimeError("boom")])
+        assert _run(c.get_models_metadata()) == {}
+
+
+class TestStopGeneration:
+    def test_posts_stop_prompt(self):
+        c, fake = _lifecycle_client(post_responses=[_FakeJSONResp(200, {})])
+        out = _run(c.stop_generation("m1", temperature=0.2))
+        payload = fake.post_calls[0]["json"]
+        assert payload["model"] == "m1"
+        assert payload["messages"] == [{"role": "user", "content": "[STOP]"}]
+        assert payload["temperature"] == 0.2
+        assert payload["stream"] is False
+        assert "max_tokens" not in payload
+        assert out == {"status_code": 200}
+
+    def test_includes_max_tokens_when_given(self):
+        c, fake = _lifecycle_client(post_responses=[_FakeJSONResp(200, {})])
+        _run(c.stop_generation("m1", max_tokens=7))
+        assert fake.post_calls[0]["json"]["max_tokens"] == 7
+
+    def test_exception_returns_error_dict(self):
+        c, _fake = _lifecycle_client(post_responses=[RuntimeError("boom")])
+        assert _run(c.stop_generation("m1")) == {"error": "boom"}

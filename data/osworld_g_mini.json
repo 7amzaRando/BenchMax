@@ -1,0 +1,137 @@
+[
+  {
+    "task_id": "osworld-g/0FOB4CLBT2-0",
+    "id": "0FOB4CLBT2-0",
+    "instruction": "Open the filter function for search settings.",
+    "image_path": "osworld_g_images/fa5f5b4a6da3e8ee.png",
+    "image_size": [
+      1920,
+      1080
+    ],
+    "box_type": "bbox",
+    "box_coordinates": [
+      1422.9,
+      326.4,
+      26.679999999999836,
+      28.400000000000034
+    ],
+    "mimo_bbox": [
+      1422.9,
+      326.4,
+      1449.58,
+      354.8
+    ],
+    "gui_types": [
+      "Label",
+      "Button",
+      "Icon"
+    ]
+  },
+  {
+    "task_id": "osworld-g/0FOB4CLBT2-1",
+    "id": "0FOB4CLBT2-1",
+    "instruction": "Unfold the drop-down bar of Auto Save settings.",
+    "image_path": "osworld_g_images/fa5f5b4a6da3e8ee.png",
+    "image_size": [
+      1920,
+      1080
+    ],
+    "box_type": "bbox",
+    "box_coordinates": [
+      989.18,
+      518.28,
+      321.95000000000016,
+      25.019999999999982
+    ],
+    "mimo_bbox": [
+      989.18,
+      518.28,
+      1311.13,
+      543.3
+    ],
+    "gui_types": [
+      "Dropdown Menu",
+      "Label"
+    ]
+  },
+  {
+    "task_id": "osworld-g/0FOB4CLBT2-2",
+    "id": "0FOB4CLBT2-2",
+    "instruction": "Open the debug panel",
+    "image_path": "osworld_g_images/fa5f5b4a6da3e8ee.png",
+    "image_size": [
+      1920,
+      1080
+    ],
+    "box_type": "bbox",
+    "box_coordinates": [
+      452.05,
+      426.53,
+      41.69999999999999,
+      43.370000000000005
+    ],
+    "mimo_bbox": [
+      452.05,
+      426.53,
+      493.75,
+      469.9
+    ],
+    "gui_types": [
+      "Icon",
+      "Sidebar"
+    ]
+  },
+  {
+    "task_id": "osworld-g/1GTGZ3A3V8-0",
+    "id": "1GTGZ3A3V8-0",
+    "instruction": "I want to see the bottom of slide transition panel.",
+    "image_path": "osworld_g_images/5ffdf214458993e4.png",
+    "image_size": [
+      1920,
+      1080
+    ],
+    "box_type": "bbox",
+    "box_coordinates": [
+      1854.94,
+      563.31,
+      13.339999999999918,
+      128.45000000000005
+    ],
+    "mimo_bbox": [
+      1854.94,
+      563.31,
+      1868.28,
+      691.76
+    ],
+    "gui_types": [
+      "Slider"
+    ]
+  },
+  {
+    "task_id": "osworld-g/1YJ0KGXNKU-1",
+    "id": "1YJ0KGXNKU-1",
+    "instruction": "Star the current chrome page.",
+    "image_path": "osworld_g_images/42629c27c936838f.png",
+    "image_size": [
+      1920,
+      1080
+    ],
+    "box_type": "bbox",
+    "box_coordinates": [
+      987.52,
+      228.02,
+      36.690000000000055,
+      33.369999999999976
+    ],
+    "mimo_bbox": [
+      987.52,
+      228.02,
+      1024.21,
+      261.39
+    ],
+    "gui_types": [
+      "Button",
+      "Icon"
+    ]
+  }
+]

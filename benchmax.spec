@@ -1,4 +1,5 @@
 # -*- mode: python ; coding: utf-8 -*-
+import json
 import os
 
 root_dir = os.path.abspath(".")
@@ -17,9 +18,12 @@ datas = [
     _data("data/mmlu_pro_mini.json", "data"),
     _data("data/ifeval_mini.json", "data"),
     _data("data/aime_mini.json", "data"),
+    _data("data/chess_puzzles_mini.json", "data"),
+    _data("data/mast_sct_mini.json", "data"),
     _data("data/bigcodebench_mini.json", "data"),
     _data("data/bigcodebench_hard_mini.json", "data"),
     _data("data/mmmu_pro_mini.json", "data"),
+    _data("data/osworld_g_mini.json", "data"),
     _data("data/livebench_mini.json", "data"),
     _data("data/livecodebench_mini.json", "data"),
     _data("data/personal_mini.json", "data"),
@@ -62,8 +66,22 @@ datas = [
     _data("licenses/Apache-2.0.txt", "licenses"),
 ]
 
-# Filter out None entries (missing files)
-datas = [d for d in datas if d is not None]
+# MMMU-Pro mini images are gitignored (the full set is ~460 MB and installed on
+# demand), so bundle only the files the mini dataset references when they exist
+# locally. A fresh checkout has none: the benchmark then logs a warning and
+# flags the sample (scoring_details.images_missing) instead of failing the build.
+_mmmu_mini = os.path.join(root_dir, "data", "mmmu_pro_mini.json")
+if os.path.exists(_mmmu_mini):
+    with open(_mmmu_mini, "r", encoding="utf-8") as _f:
+        _mmmu_images = {
+            rel.replace("\\", "/")
+            for sample in json.load(_f)
+            for rel in sample.get("image_paths", [])
+        }
+    for _rel in sorted(_mmmu_images):
+        _src = os.path.join(root_dir, "data", _rel)
+        if os.path.exists(_src):
+            datas.append((_src, "data/" + _rel.rsplit("/", 1)[0]))
 
 a = Analysis(
     ['benchmax_server.py'],
@@ -108,7 +126,6 @@ a = Analysis(
         'sqlalchemy.ext.declarative',
         'pandas',
         'psutil',
-        'GPUtil',
         'numpy',
         'asyncio',
         'pathlib',
@@ -123,10 +140,14 @@ a = Analysis(
         'backend.benchmarks.mmlu_pro',
         'backend.benchmarks.ifeval',
         'backend.benchmarks.aime',
+        'backend.benchmarks.chess_puzzles',
+        'backend.benchmarks.mast_sct',
+        'backend.benchmarks.osworld_g',
         'backend.benchmarks.bigcodebench',
         'backend.benchmarks.bfcl',
         'backend.benchmarks.uncensor',
         'backend.benchmarks.aider_polyglot',
+        'backend.benchmarks.aider_native',
         'backend.benchmarks.mmmu_pro',
         'backend.benchmarks.livebench',
         'backend.benchmarks.livecodebench',
@@ -175,7 +196,6 @@ a = Analysis(
         'backend.telemetry.monitor',
         'backend.telemetry.run_sampler',
         # Export / serialization deps (auto-detected but ensure bundled)
-        'orjson',
         'openpyxl',
         'openpyxl.cell',
         'openpyxl.workbook',

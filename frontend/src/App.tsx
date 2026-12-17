@@ -1,7 +1,8 @@
-import { useCallback, useState, lazy, Suspense, type ReactNode } from 'react'
+import { useCallback, useEffect, useState, lazy, Suspense, type ReactNode } from 'react'
 import { BenchMaxProvider, useAppDispatch, useAppSelector } from '@/lib/context'
 import { useRunPolling, useHealthPolling, useVisibilityPause, useHardwarePolling, useThemeSync, useTitleSync, useKeyboardShortcuts, useSettingsSync } from '@/lib/hooks'
-import { APP_VERSION, BENCHMARK_COUNT } from '@/lib/version'
+import { APP_VERSION } from '@/lib/version'
+import * as api from '@/lib/api'
 import Sidebar from '@/components/Sidebar'
 import TopBar from '@/components/TopBar'
 import ShortcutsDialog from '@/components/ShortcutsDialog'
@@ -100,7 +101,7 @@ const HistoryResultsTab = lazy(() => import('@/pages/HistoryResultsTab'))
 const LeaderboardTab = lazy(() => import('@/pages/LeaderboardTab'))
 const SettingsTab = lazy(() => import('@/pages/SettingsTab'))
 
-export type TabSkeletonVariant = 'connection' | 'run' | 'hardware' | 'history' | 'leaderboard' | 'settings'
+type TabSkeletonVariant = 'connection' | 'run' | 'hardware' | 'history' | 'leaderboard' | 'settings'
 
 /** Tab-shaped skeleton so a lazy chunk load previews the layout it replaces. */
 export function TabSkeleton({ variant = 'history' }: { variant?: TabSkeletonVariant }) {
@@ -150,7 +151,7 @@ export function TabSkeleton({ variant = 'history' }: { variant?: TabSkeletonVari
   )
 }
 
-export function LoadingFallback({ variant, children }: { variant?: TabSkeletonVariant; children: ReactNode }) {
+function LoadingFallback({ variant, children }: { variant?: TabSkeletonVariant; children: ReactNode }) {
   return <Suspense fallback={<TabSkeleton variant={variant} />}>{children}</Suspense>
 }
 
@@ -160,7 +161,20 @@ function AppContent() {
   const hasRunProgress = useAppSelector(s => !!(s.activeRunId && s.runStatus?.run_progress))
   const activeTab = useAppSelector(s => s.activeTab)
   const serverOnline = useAppSelector(s => s.serverOnline)
+  const benchmarkCount = useAppSelector(s => s.benchmarkCount)
   const [sidebarOpen, setSidebarOpen] = useState(false)
+
+  // Load the benchmark catalog once for the count badges across the shell.
+  // The api module caches the response, so the Run tab's own fetch is shared.
+  useEffect(() => {
+    let mounted = true
+    api.getBenchmarks()
+      .then(d => {
+        if (mounted) dispatch({ type: 'SET_BENCHMARK_COUNT', payload: (d.benchmarks || []).length })
+      })
+      .catch(() => { /* catalog unavailable — badges keep the placeholder */ })
+    return () => { mounted = false }
+  }, [dispatch])
 
   useRunPolling()
   useHealthPolling()
@@ -220,7 +234,7 @@ function AppContent() {
                 <span className="w-px h-3 bg-border hidden sm:block" />
                 <span className="inline-flex items-center gap-1.5 rounded-full border border-border bg-muted/50 px-2.5 py-0.5 font-medium">
                   <span className="w-1.5 h-1.5 rounded-full bg-emerald-500" />
-                  {BENCHMARK_COUNT} benchmarks
+                  {benchmarkCount ?? '…'} benchmarks
                 </span>
                 <span className="hidden md:inline">Fully local</span>
                 <span className="opacity-30 hidden md:inline">·</span>

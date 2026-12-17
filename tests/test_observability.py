@@ -102,6 +102,37 @@ def test_malformed_metadata_never_breaks_reads():
     assert _meta_kb({"bytes_received": 2048}) == 2.0
 
 
+def test_run_details_reads_sample_meta_for_visible_page_only():
+    """The run-details query no longer eager-loads sample_meta_json; the two
+    derived table columns must still be filled for the rows actually shown."""
+    import json as _json
+    from backend.database import Result, Run, get_db
+    from backend.ops.reads import load_run_details
+
+    with get_db() as db:
+        run = Run(model_name="m", benchmark_name="MMLU-Pro", status="COMPLETED",
+                  current_index=3, total_samples=3, parameters="{}")
+        db.add(run)
+        db.commit()
+        db.refresh(run)
+        rid = run.id
+        for i in range(3):
+            db.add(Result(
+                run_id=rid, task_id=f"t/{i}", prompt="p", correct=True,
+                scoring_details="{}",
+                sample_meta_json=_json.dumps({
+                    "itl": {"itl_p95_ms": 10.0 + i},
+                    "bytes_received": 1024 * (i + 1),
+                }),
+            ))
+        db.commit()
+
+    _, samples, *_ = load_run_details(str(rid), offset=1, limit=1)
+    assert samples.iloc[0]["Task"] == "t/1"
+    assert samples.iloc[0]["ITL p95 (ms)"] == 11.0
+    assert samples.iloc[0]["Transport KB"] == 2.0
+
+
 def test_request_messages_are_sanitized_before_persistence():
     messages = [
         {"role": "user", "content": [

@@ -3,9 +3,10 @@
 These are INTEGRATION tests that run real code inside the benchmax-sandbox
 Docker container. Import-hook unit tests target the container_runner copy
 (the hooks execute in-container; safe_executor keeps no host copy).
+Docker-marked tests are skipped by the shared conftest fixture when the
+benchmax-sandbox image is not built.
 """
 import os
-import subprocess
 import tempfile
 import pytest
 
@@ -17,37 +18,7 @@ from backend.sandbox.safe_executor import (
 from backend.sandbox.container_runner import _safe_humaneval_import
 
 
-_docker_probe_cache: dict = {}
-
-
-def _docker_image_available() -> bool:
-    """Check if the benchmax-sandbox Docker image exists locally.
-
-    Result cached per session — the subprocess probe runs at most once,
-    at test-setup time (never at collection).
-    """
-    if "available" in _docker_probe_cache:
-        return _docker_probe_cache["available"]
-    try:
-        r = subprocess.run(
-            ["docker", "image", "inspect", "benchmax-sandbox:latest"],
-            capture_output=True, timeout=10,
-        )
-        _docker_probe_cache["available"] = (r.returncode == 0)
-    except Exception:
-        _docker_probe_cache["available"] = False
-    return _docker_probe_cache["available"]
-
-
 needs_docker = pytest.mark.docker
-
-
-@pytest.fixture(autouse=True)
-def _skip_without_docker(request):
-    """Skip docker-marked tests at setup time if the image isn't built."""
-    if request.node.get_closest_marker("docker") is not None:
-        if not _docker_image_available():
-            pytest.skip("benchmax-sandbox Docker image not built")
 
 
 # ── _safe_humaneval_import ─────────────────────────────────────────

@@ -7,6 +7,10 @@ from sqlalchemy.orm import declarative_base, sessionmaker, relationship
 from contextlib import contextmanager
 
 from backend.config import ROOT
+# Canonical JSON/skipped-sample predicates (no BenchMax imports of its own, so
+# this cannot create a cycle). Kept in one module so the SQL expression, the
+# Python predicate and the legacy dedupe rules can never drift apart.
+from backend.ops.json_fields import is_legacy_skipped_result
 
 logger = logging.getLogger(__name__)
 
@@ -24,7 +28,7 @@ def _utcnow() -> datetime:
 # Schema version gate: migrations run once per database, not re-probed on
 # every startup. Older databases are upgraded in order before the version is
 # advanced; fresh databases start at SCHEMA_VERSION via create_all().
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 schema_meta = Table(
     "schema_meta", MetaData(),
     Column("key", String, primary_key=True),
@@ -248,13 +252,13 @@ class Result(Base):
     run = relationship("Run", back_populates="results")
 
     __table_args__ = (
-        Index("ix_results_run_id", "run_id"),
-        Index("ix_results_task_id", "task_id"),
         # One graded Result per (run, task) — enforced since schema v3. Retry
         # and resume replace a stale row before inserting its successor (see
         # base.py::_replace_retry_stale_rows), so two rows for the same task
         # are only possible in databases written before v3. The migration
         # below deduplicates those deterministically before building the index.
+        # Its (run_id, task_id) prefix also serves every run_id lookup, so no
+        # separate ix_results_run_id is declared (schema v7 dropped it).
         Index("uix_results_run_task", "run_id", "task_id", unique=True),
     )
 
@@ -390,21 +394,11 @@ class ModelQueue(Base):
 
 
 # A "skip" row records an aborted sample (repetition, stream timeout, hard
-# error) rather than a grade. When deduplicating legacy rows we keep a graded
-# row even if it is older, then fall back to the highest id for determinism.
-_SKIP_ERROR_CATEGORIES = frozenset({"repetition", "timeout", "error"})
-_SKIP_FINISH_REASONS = frozenset({"repetition", "error"})
-_SKIP_ERROR_PREFIXES = ("Repetition detected", "Stream timed out")
-
-
+# error) rather than a grade. Kept as a thin alias for the canonical predicate
+# in backend/ops/json_fields.py (single source for skipped-sample semantics).
 def _is_skipped_result(row) -> bool:
     """True when a legacy Result row represents a skipped, not graded, sample."""
-    category = (row.error_category or "").strip().lower()
-    finish = (row.finish_reason or "").strip().lower()
-    message = (row.error_message or "").strip()
-    return (category in _SKIP_ERROR_CATEGORIES
-            or finish in _SKIP_FINISH_REASONS
-            or message.startswith(_SKIP_ERROR_PREFIXES))
+    return is_legacy_skipped_result(row)
 
 
 def _dedupe_results_run_task(conn) -> int:
@@ -454,6 +448,191 @@ def _dedupe_results_run_task(conn) -> int:
     return removed
 
 
+# Ordered schema migrations keyed by the version they produce. ``schema_meta``
+# records the last applied version, so each step runs once per database; the
+# functions are also individually idempotent, so a crash between a step and
+# its version stamp is safe to re-run.
+_SCHEMA_MIGRATIONS = []
+
+
+def _schema_migration(version):
+    """Register a migration function under the schema version it produces."""
+    def register(fn):
+        _SCHEMA_MIGRATIONS.append((version, fn))
+        return fn
+    return register
+
+
+def _record_schema_version(conn, version: int) -> None:
+    """Advance the schema_meta gate after a migration step has committed."""
+    conn.execute(
+        _sa_text(
+            "INSERT INTO schema_meta(key, value) VALUES('version', :version) "
+            "ON CONFLICT(key) DO UPDATE SET value=:version"
+        ),
+        {"version": str(version)},
+    )
+    conn.commit()
+
+
+@_schema_migration(1)
+def _migrate_v1_legacy_columns(conn) -> None:
+    """Add the pre-versioning columns (pragma-probed one by one) + backfills."""
+    legacy_columns = (
+        ("runs", "batch_id", "VARCHAR"),
+        ("results", "scoring_details", "TEXT"),
+        ("runs", "updated_at", "DATETIME"),
+        ("results", "prompt_tokens", "INTEGER DEFAULT 0"),
+        ("runs", "notes", "TEXT"),
+        ("runs", "detection_off", "BOOLEAN DEFAULT 0"),
+        ("runs", "queued_at", "DATETIME"),
+        ("runs", "started_at", "DATETIME"),
+        ("runs", "ended_at", "DATETIME"),
+        ("runs", "termination_reason", "VARCHAR"),
+        ("runs", "failed_at_index", "INTEGER"),
+        ("runs", "error_class", "VARCHAR"),
+        ("runs", "run_meta_json", "TEXT"),
+        ("results", "finish_reason", "VARCHAR"),
+        ("results", "error_category", "VARCHAR"),
+        ("results", "attempt_index", "INTEGER DEFAULT 0"),
+        ("results", "retried_task_ids", "TEXT"),
+        ("results", "sample_meta_json", "TEXT"),
+    )
+    changed = False
+    for table, column, ddl in legacy_columns:
+        # table/column/ddl come from the constant tuple above (never from
+        # user input or the database file) — this is the only interpolated
+        # SQL in the backend, so keep it that way.
+        exists = conn.execute(_sa_text(
+            f"SELECT COUNT(*) FROM pragma_table_info('{table}') WHERE name='{column}'"
+        )).fetchone()
+        if exists and exists[0] == 0:
+            conn.execute(_sa_text(f"ALTER TABLE {table} ADD COLUMN {column} {ddl}"))
+            changed = True
+    if changed:
+        conn.commit()
+    # Backfill the explicit flag for runs created before the column existed.
+    # The stored parameter is the source of truth.
+    conn.execute(_sa_text(
+        "UPDATE runs SET detection_off=1 WHERE parameters LIKE "
+        "'%\"disable_repetition_detection\": true%'"
+    ))
+    conn.execute(_sa_text("UPDATE runs SET queued_at=created_at WHERE queued_at IS NULL"))
+    conn.commit()
+
+
+@_schema_migration(2)
+def _migrate_v2_retry_of_and_status_triggers(conn) -> None:
+    """Indexed retry parent link, composite results lookup, status triggers."""
+    # Backfill retry_of from legacy JSON parameters in Python (SQLite JSON
+    # support is not guaranteed on all hosts).
+    has_column = conn.execute(_sa_text(
+        "SELECT COUNT(*) FROM pragma_table_info('runs') WHERE name='retry_of'")).fetchone()
+    if has_column and has_column[0] == 0:
+        conn.execute(_sa_text("ALTER TABLE runs ADD COLUMN retry_of INTEGER"))
+        conn.commit()
+    rows = conn.execute(_sa_text(
+        "SELECT id, parameters FROM runs WHERE retry_of IS NULL AND parameters IS NOT NULL")).fetchall()
+    for rid, params_text in rows:
+        try:
+            value = json.loads(params_text or "{}").get("retry_of")
+            if value in (None, ""):
+                continue
+            parent = int(value)
+        except (TypeError, ValueError, AttributeError):
+            continue
+        conn.execute(_sa_text("UPDATE runs SET retry_of=:parent WHERE id=:rid"),
+                     {"parent": parent, "rid": rid})
+    conn.execute(_sa_text("CREATE INDEX IF NOT EXISTS ix_runs_retry_of ON runs(retry_of)"))
+    # Composite lookup index. v3 replaces this with a UNIQUE index after
+    # deterministically deduplicating legacy duplicate rows.
+    conn.execute(_sa_text(
+        "CREATE INDEX IF NOT EXISTS ix_results_run_task "
+        "ON results(run_id, task_id)"))
+    # SQLite cannot ALTER TABLE ADD CONSTRAINT, so enforce the same invariant
+    # with idempotent triggers on INSERT and UPDATE.
+    status_ok = (
+        "NEW.status IS NULL OR NEW.status IN "
+        "('PENDING','RUNNING','PAUSED','COMPLETED','FAILED','HALTED')"
+    )
+    for op in ("INSERT", "UPDATE"):
+        conn.execute(_sa_text(
+            f"CREATE TRIGGER IF NOT EXISTS trg_runs_status_{op.lower()} "
+            f"BEFORE {op} ON runs WHEN NOT ({status_ok}) "
+            "BEGIN SELECT RAISE(ABORT, 'invalid run status'); END"))
+    conn.commit()
+
+
+@_schema_migration(3)
+def _migrate_v3_unique_results(conn) -> None:
+    """One graded row per (run, task): dedupe, then install a UNIQUE index."""
+    # SQLite cannot ALTER TABLE ADD CONSTRAINT, so deduplicate first, then
+    # install a named UNIQUE index. Both steps are idempotent — a fresh DB
+    # already has the index from Base.metadata, and a v2 DB may have the
+    # plain composite one.
+    _dedupe_results_run_task(conn)
+    conn.commit()
+    conn.execute(_sa_text("DROP INDEX IF EXISTS ix_results_run_task"))
+    conn.execute(_sa_text(
+        "CREATE UNIQUE INDEX IF NOT EXISTS uix_results_run_task "
+        "ON results(run_id, task_id)"))
+    conn.commit()
+
+
+@_schema_migration(4)
+def _migrate_v4_queue_tables(conn) -> None:
+    """v4 adds the persistent run queue and scheduled-run definitions.
+
+    Base.metadata.create_all() already created both tables on every database
+    (fresh or legacy); no existing column changes and no data backfill are
+    needed, so this step only advances the version gate.
+    """
+
+
+@_schema_migration(5)
+def _migrate_v5_index_reconciliation(conn) -> None:
+    """Drop the legacy duplicate unique index and create missing ORM indexes."""
+    # create_all() never adds indexes to tables that already exist, so
+    # long-lived databases drifted from the ORM (and some carried a duplicate
+    # legacy unique index on results). checkfirst is by index name.
+    conn.execute(_sa_text("DROP INDEX IF EXISTS ux_results_run_task"))
+    for table in Base.metadata.sorted_tables:
+        for index in table.indexes:
+            try:
+                index.create(bind=conn, checkfirst=True)
+            except Exception as exc:
+                logger.warning("Schema v5: could not create index %s: %s",
+                               index.name, exc)
+    conn.commit()
+
+
+@_schema_migration(6)
+def _migrate_v6_drop_pk_indexes(conn) -> None:
+    """Drop redundant ix_*_id indexes on INTEGER PRIMARY KEY columns."""
+    # In SQLite an INTEGER PRIMARY KEY is the rowid, so a separate index on it
+    # duplicates the table's own B-tree and costs space plus write time on
+    # every insert. The ORM no longer declares them, so create_all() cannot
+    # resurrect them after this migration.
+    for index_name in (
+        "ix_runs_id", "ix_results_id", "ix_run_telemetry_id",
+        "ix_run_queue_id", "ix_scheduled_runs_id",
+    ):
+        conn.execute(_sa_text(f"DROP INDEX IF EXISTS {index_name}"))
+    conn.commit()
+
+
+@_schema_migration(7)
+def _migrate_v7_drop_results_indexes(conn) -> None:
+    """Drop two redundant results indexes."""
+    # ix_results_run_id is a prefix of uix_results_run_task (same lookup
+    # power, extra write cost) and ix_results_task_id is unused (no query
+    # filters on task_id alone). The ORM no longer declares them, so
+    # create_all() cannot resurrect them on fresh databases.
+    for index_name in ("ix_results_run_id", "ix_results_task_id"):
+        conn.execute(_sa_text(f"DROP INDEX IF EXISTS {index_name}"))
+    conn.commit()
+
+
 def init_db():
     """Create tables and apply pending schema migrations (idempotent).
 
@@ -465,169 +644,14 @@ def init_db():
     os.makedirs(ROOT / "records", exist_ok=True)
     Base.metadata.create_all(bind=engine)
     schema_meta.create(bind=engine, checkfirst=True)
-    from sqlalchemy import text as sa_text
 
     with engine.connect() as conn:
-        row = conn.execute(sa_text(
+        row = conn.execute(_sa_text(
             "SELECT value FROM schema_meta WHERE key='version'")).fetchone()
         version = int(row[0]) if row and str(row[0]).isdigit() else 0
-
-        if version < 1:
-            # Legacy migrations (pre-schema-version databases). Kept as
-            # pragma probes because those databases may be missing any of
-            # these columns independently.
-            legacy_columns = (
-                ("runs", "batch_id", "VARCHAR"),
-                ("results", "scoring_details", "TEXT"),
-                ("runs", "updated_at", "DATETIME"),
-                ("results", "prompt_tokens", "INTEGER DEFAULT 0"),
-                ("runs", "notes", "TEXT"),
-                ("runs", "detection_off", "BOOLEAN DEFAULT 0"),
-                ("runs", "queued_at", "DATETIME"),
-                ("runs", "started_at", "DATETIME"),
-                ("runs", "ended_at", "DATETIME"),
-                ("runs", "termination_reason", "VARCHAR"),
-                ("runs", "failed_at_index", "INTEGER"),
-                ("runs", "error_class", "VARCHAR"),
-                ("runs", "run_meta_json", "TEXT"),
-                ("results", "finish_reason", "VARCHAR"),
-                ("results", "error_category", "VARCHAR"),
-                ("results", "attempt_index", "INTEGER DEFAULT 0"),
-                ("results", "retried_task_ids", "TEXT"),
-                ("results", "sample_meta_json", "TEXT"),
-            )
-            changed = False
-            for table, column, ddl in legacy_columns:
-                # table/column/ddl come from the constant tuple above (never
-                # from user input or the database file) — this is the only
-                # interpolated SQL in the backend, so keep it that way.
-                exists = conn.execute(sa_text(
-                    f"SELECT COUNT(*) FROM pragma_table_info('{table}') WHERE name='{column}'"
-                )).fetchone()
-                if exists and exists[0] == 0:
-                    conn.execute(sa_text(f"ALTER TABLE {table} ADD COLUMN {column} {ddl}"))
-                    changed = True
-            if changed:
-                conn.commit()
-            # Backfill the explicit flag for runs created before the column
-            # existed. The stored parameter is the source of truth.
-            conn.execute(sa_text(
-                "UPDATE runs SET detection_off=1 WHERE parameters LIKE "
-                "'%\"disable_repetition_detection\": true%'"
-            ))
-            conn.execute(sa_text("UPDATE runs SET queued_at=created_at WHERE queued_at IS NULL"))
-            conn.commit()
-            conn.execute(sa_text(
-                "INSERT INTO schema_meta(key, value) VALUES('version', '1') "
-                "ON CONFLICT(key) DO UPDATE SET value='1'"))
-            conn.commit()
-            version = 1
-
-        if version < 2:
-            # Indexed retry parent link. Backfill from legacy JSON parameters
-            # in Python (SQLite JSON support is not guaranteed on all hosts).
-            has_column = conn.execute(sa_text(
-                "SELECT COUNT(*) FROM pragma_table_info('runs') WHERE name='retry_of'")).fetchone()
-            if has_column and has_column[0] == 0:
-                conn.execute(sa_text("ALTER TABLE runs ADD COLUMN retry_of INTEGER"))
-                conn.commit()
-            rows = conn.execute(sa_text(
-                "SELECT id, parameters FROM runs WHERE retry_of IS NULL AND parameters IS NOT NULL")).fetchall()
-            for rid, params_text in rows:
-                try:
-                    value = json.loads(params_text or "{}").get("retry_of")
-                    if value in (None, ""):
-                        continue
-                    parent = int(value)
-                except (TypeError, ValueError, AttributeError):
-                    continue
-                conn.execute(sa_text("UPDATE runs SET retry_of=:parent WHERE id=:rid"),
-                             {"parent": parent, "rid": rid})
-            conn.execute(sa_text("CREATE INDEX IF NOT EXISTS ix_runs_retry_of ON runs(retry_of)"))
-            # Composite lookup index. v3 replaces this with a UNIQUE index
-            # after deterministically deduplicating legacy duplicate rows.
-            conn.execute(sa_text(
-                "CREATE INDEX IF NOT EXISTS ix_results_run_task "
-                "ON results(run_id, task_id)"))
-            # SQLite cannot ALTER TABLE ADD CONSTRAINT, so enforce the same
-            # invariant with idempotent triggers on INSERT and UPDATE.
-            status_ok = (
-                "NEW.status IS NULL OR NEW.status IN "
-                "('PENDING','RUNNING','PAUSED','COMPLETED','FAILED','HALTED')"
-            )
-            for op in ("INSERT", "UPDATE"):
-                conn.execute(sa_text(
-                    f"CREATE TRIGGER IF NOT EXISTS trg_runs_status_{op.lower()} "
-                    f"BEFORE {op} ON runs WHEN NOT ({status_ok}) "
-                    "BEGIN SELECT RAISE(ABORT, 'invalid run status'); END"))
-            conn.commit()
-            conn.execute(sa_text(
-                "INSERT INTO schema_meta(key, value) VALUES('version', '2') "
-                "ON CONFLICT(key) DO UPDATE SET value='2'"))
-            conn.commit()
-
-        if version < 3:
-            # One graded row per (run, task). SQLite cannot ALTER TABLE ADD
-            # CONSTRAINT, so deduplicate first, then install a named UNIQUE
-            # index. Both steps are idempotent — a fresh DB already has the
-            # index from Base.metadata, and a v2 DB may have the plain one.
-            _dedupe_results_run_task(conn)
-            conn.commit()
-            conn.execute(sa_text("DROP INDEX IF EXISTS ix_results_run_task"))
-            conn.execute(sa_text(
-                "CREATE UNIQUE INDEX IF NOT EXISTS uix_results_run_task "
-                "ON results(run_id, task_id)"))
-            conn.commit()
-            conn.execute(sa_text(
-                "INSERT INTO schema_meta(key, value) VALUES('version', '3') "
-                "ON CONFLICT(key) DO UPDATE SET value='3'"))
-            conn.commit()
-
-        if version < 4:
-            # v4 adds the persistent run queue and scheduled-run definitions.
-            # Base.metadata.create_all() above already created both tables on
-            # every database (fresh or legacy); no existing column changes and
-            # no data backfill are needed, so this migration only records the
-            # new version. Keeping the guard explicit makes old databases
-            # advance past v3 even when nothing else has to be rewritten.
-            conn.execute(sa_text(
-                "INSERT INTO schema_meta(key, value) VALUES('version', '4') "
-                "ON CONFLICT(key) DO UPDATE SET value='4'"))
-            conn.commit()
-
-        if version < 5:
-            # Index reconciliation. create_all() never adds indexes to tables
-            # that already exist, so long-lived databases drifted from the ORM
-            # (and some carried a duplicate legacy unique index on results).
-            # Drop the known legacy duplicate, then create every metadata
-            # index that is missing. checkfirst is by index name.
-            conn.execute(sa_text("DROP INDEX IF EXISTS ux_results_run_task"))
-            for table in Base.metadata.sorted_tables:
-                for index in table.indexes:
-                    try:
-                        index.create(bind=conn, checkfirst=True)
-                    except Exception as exc:
-                        logger.warning("Schema v5: could not create index %s: %s",
-                                       index.name, exc)
-            conn.commit()
-            conn.execute(sa_text(
-                "INSERT INTO schema_meta(key, value) VALUES('version', '5') "
-                "ON CONFLICT(key) DO UPDATE SET value='5'"))
-            conn.commit()
-
-        if version < 6:
-            # v6 drops the redundant ix_*_id indexes. In SQLite an INTEGER
-            # PRIMARY KEY is the rowid, so a separate index on it duplicates
-            # the table's own B-tree and costs space plus write time on every
-            # insert. The ORM no longer declares them (index=True removed), so
-            # create_all() cannot resurrect them after this migration.
-            for index_name in (
-                "ix_runs_id", "ix_results_id", "ix_run_telemetry_id",
-                "ix_run_queue_id", "ix_scheduled_runs_id",
-            ):
-                conn.execute(sa_text(f"DROP INDEX IF EXISTS {index_name}"))
-            conn.commit()
-            conn.execute(sa_text(
-                "INSERT INTO schema_meta(key, value) VALUES('version', '6') "
-                "ON CONFLICT(key) DO UPDATE SET value='6'"))
-            conn.commit()
+        for target, migrate in _SCHEMA_MIGRATIONS:
+            if version >= target:
+                continue
+            migrate(conn)
+            _record_schema_version(conn, target)
+            version = target

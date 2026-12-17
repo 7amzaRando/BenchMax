@@ -1,6 +1,6 @@
 # BenchMax
 
-**Local-first LLM benchmarking — 36 benchmarks, 42,797 samples, one dashboard.**
+**Local-first LLM benchmarking - 39 benchmarks, 43,521 samples, one dashboard.**
 
 Works with LM Studio, Ollama, OpenAI, and any OpenAI-compatible endpoint.
 
@@ -37,11 +37,11 @@ BenchMax has been quiet since v2.0.3. **Project Phoenix** is the comeback releas
 
 ## Why BenchMax
 
-- **A full eval suite, not a demo.** 36 benchmarks and 42,797 samples across code, math, reasoning, knowledge, instruction following, tool calling, safety, vision, long context, and agentic tasks.
+- **A full eval suite, not a demo.** 39 benchmarks and 43,521 samples across code, math, reasoning, knowledge, instruction following, tool calling, safety, vision, long context, and agentic tasks.
 - **Everything stays local.** Runs, answers, diffs, token counts, and hardware telemetry live in SQLite. No cloud account, no API key for the app itself.
 - **Latency is measured; token counts are estimated.** Time-to-first-token and elapsed time come from the live stream, and per-run hardware charts are captured for every sample. When a provider reports only a total token count (or none), the thinking/answer split and tokens/sec fall back to a ratio-based or ~4-chars-per-token estimate — accurate enough for comparisons, not billing-grade.
 - **Built for comparing models.** Batch queues, multi-model load/unload queues, pause/resume from the exact sample, retries, head-to-head charts, and exports.
-- **Agent-ready.** A 63-command CLI, a 31-tool MCP server, a REST API, and run-event webhooks.
+- **Agent-ready.** A 64-command CLI, a 31-tool MCP server, a REST API, and run-event webhooks.
 - **Extensible.** Drop a JSON benchmark into Settings and run it with the same scorers — no Python and no rebuild.
 - **Free and open source** (AGPL v3) by [**Rando**](https://github.com/7amzaRando).
 
@@ -102,27 +102,27 @@ Open **http://localhost:8000**, connect to your provider (LM Studio, Ollama, Ope
 
 Prefer a standalone app? `.\build.bat` produces `dist\BenchMax.exe` (no Python needed). Every version tag (`vX.Y.Z`) also builds one on GitHub Actions and attaches it to the release.
 
-**Docker is optional.** Six code benchmarks — HumanEval, HumanEval+, BigCodeBench (both subsets), LiveCodeBench, and Aider Polyglot — run in the `benchmax-sandbox` container (BigCodeBench uses network access to match the official harness). Aider Polyglot (Native) also needs Docker, with its own `benchmax-aider-bench` image. The other 29 run with zero setup. Build the sandbox image once from **Connection → Build Docker Image** (Docker Desktop required). LiveBench's coding slice and CRUXEval's input tasks use Docker when it is available and skip cleanly when it is not.
+**Docker is optional.** Seven benchmarks require Docker: HumanEval, HumanEval+, BigCodeBench (both subsets), LiveCodeBench, and Aider Polyglot run in the `benchmax-sandbox` container (BigCodeBench uses network access to match the official harness), and Aider Polyglot (Native) runs in its own `benchmax-aider-bench` image. The other 32 run with zero setup. Build the sandbox image once from **Connection → Build Docker Image** (Docker Desktop required). LiveBench's coding slice and CRUXEval's input tasks use Docker when it is available and skip cleanly when it is not.
 
 ---
 
 ## The Benchmark Suite
 
-36 benchmarks · 42,797 samples · 10 categories.
+39 benchmarks · 43,521 samples · 10 categories.
 
 | Category | Benchmarks | Samples |
 |---|---:|---:|
-| Knowledge | 4 | 15,242 |
-| Reasoning | 5 | 12,499 |
+| Knowledge | 5 | 15,416 |
+| Reasoning | 6 | 12,539 |
 | Tool-Use | 4 | 5,011 |
 | Coding | 9 | 3,941 |
 | Composite | 4 | 1,886 |
 | Long-Context | 3 | 1,567 |
-| Vision | 1 | 1,200 |
+| Vision | 2 | 1,710 |
 | Instruction | 2 | 841 |
 | Safety | 2 | 600 |
 | Speed | 2 | 10 |
-| **Total** | **36** | **42,797** |
+| **Total** | **39** | **43,521** |
 
 Highlights include MMLU-Pro (12,032 questions), HellaSWAG (10,042), BFCL (4,696 function calls), Long Context Memory (1,542), CRUXEval (1,600), LiveBench (1,436), ARC-Challenge (1,172), BigCodeBench (1,140 + 148 hard), ZebraLogic (1,000), TruthfulQA (817), IFEval (541), XSTest (450), IFBench (300), Aider Polyglot (225), Aider Polyglot (Native) (225), LiveCodeBench v6 slice (175 problems, Jan–Apr 2025), GAIA (165), HumanEval (164), Tau3-Airline (50).
 
@@ -147,7 +147,7 @@ Full list with sample counts, scoring methods, and license notes: **[docs/BENCHM
 
 ### Automation
 
-- **CLI** — 63 commands covering the whole API, with `--json` and `--wait` for scripts.
+- **CLI** — 64 commands covering the whole API, with `--json` and `--wait` for scripts.
   ```powershell
   py cli.py run --model qwen3.5-0.8b --benchmark HumanEval --quick-test --wait
   ```
@@ -180,12 +180,12 @@ A deeper map — module boundaries, run lifecycle, invariants, and sharp edges �
 ## Development
 
 ```powershell
-# Backend (1,568 tests across 90 files)
+# Backend (1,785 tests across 95 files)
 .venv\Scripts\python -m pytest -q
 .venv\Scripts\python -m pytest -q -m docker      # Docker-graded tests skip without benchmax-sandbox
 .venv\Scripts\ruff check .
 
-# Frontend (281 tests across 42 files)
+# Frontend (282 tests across 42 files)
 cd frontend
 npm test
 npx tsc --noEmit

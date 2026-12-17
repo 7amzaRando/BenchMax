@@ -1,2 +1,2 @@
 # BenchMax ops package — extracted modules from backend/operations.py
-# See docs in BenchMax_AI_Briefing.md and PROJECT_STATE.md for split plan.
+# See docs/PROJECT_MAP.md and PROJECT_STATE.md for the module map.

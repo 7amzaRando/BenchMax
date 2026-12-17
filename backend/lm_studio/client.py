@@ -5,6 +5,7 @@ import json
 import re
 import threading
 import logging
+from dataclasses import dataclass, field
 from typing import List, Dict, Any, Optional, Tuple, TypedDict
 import httpx
 from contextlib import aclosing
@@ -45,6 +46,11 @@ def clamp_stream_opts(stream_timeout=None, stream_retries=None):
 # omits usage counts (accurate enough for rate display, not for billing).
 _TOKEN_CHARS_ESTIMATE = 4
 
+# Reasoning-block markers, built from character codes so the literal
+# tag text can never be mangled by source-formatting/sanitizing tools.
+_THINK_OPEN = chr(60) + "think" + chr(62)
+_THINK_CLOSE = chr(60) + "/think" + chr(62)
+
 
 class GenerationResult(TypedDict):
     """Typed return value for generate_completion()/generate_chat_completion()."""
@@ -82,6 +88,40 @@ class GenerationResult(TypedDict):
     raw_sse_sha256: Optional[str]
     request_messages: List[Dict[str, Any]]
     tool_stream_ms: float
+
+
+@dataclass
+class _StreamStats:
+    """Everything observed about one SSE stream except its text.
+
+    Grouped into a single object: these fields are produced in
+    ``_stream_chat``, threaded through the empty-response retry wrapper and
+    finally consumed by ``_assemble_result``. Passing them individually made
+    every call site positional-argument soup.
+    """
+
+    prompt_tokens: int = 0
+    completion_tokens: int = 0
+    reasoning_tokens: Optional[int] = None
+    ttft: float = 0.0
+    first_chunk_received: bool = False
+    total_time: float = 0.0
+    finish_reason: str = ""
+    tool_calls: List[Dict[str, Any]] = field(default_factory=list)
+    stop_reason_raw: Optional[str] = None
+    usage_raw: Optional[Dict[str, Any]] = None
+    response_id: Optional[str] = None
+    response_model: Optional[str] = None
+    response_created: Optional[int] = None
+    itl_samples: List[float] = field(default_factory=list)
+    http_requests: int = 1
+    stream_reconnects: int = 0
+    sse_lines: int = 0
+    bytes_received: int = 0
+    raw_sse_sha256: Optional[str] = None
+    request_messages: List[Dict[str, Any]] = field(default_factory=list)
+    tool_stream_ms: float = 0.0
+    vision_retries: int = 0
 
 async def _iter_sse_lines(response, stats: Optional[Dict[str, Any]] = None):
     """Yield decoded SSE lines from an httpx streaming response.
@@ -163,6 +203,12 @@ class LMStudioClient(RepetitionDetectorMixin):
         # in-flight generation immediately instead of after the full token
         # budget (minutes for reasoning models at ~20-60 tps).
         self._halt_event = None
+
+        # LM Studio can crash/reload the model mid-request on vision inputs
+        # (observed on AMD GPU backends) while still returning an empty
+        # stream. The next request reloads it, so a bounded retry recovers the
+        # sample. Only applies when images were sent and nothing came back.
+        self._vision_empty_retries = 2
 
         self._init_rep_state()
         self._tool_call_acc: Dict[int, Dict[str, Any]] = {}  # Native tool calls, keyed by index
@@ -259,11 +305,13 @@ class LMStudioClient(RepetitionDetectorMixin):
         logger.info(f"Response status: {response.status_code}")
         if response.status_code == 200:
             data = response.json()
-            models = data.get("data", [])
-            if not models and "models" in data:
-                models = data["models"]
-            if not models and isinstance(data, list):
+            if isinstance(data, list):
+                # Some OpenAI-compatible servers return a bare list of models.
                 models = data
+            else:
+                models = data.get("data", [])
+                if not models and isinstance(data, dict) and "models" in data:
+                    models = data["models"]
             normalized = []
             for m in models:
                 if isinstance(m, dict):
@@ -503,10 +551,10 @@ class LMStudioClient(RepetitionDetectorMixin):
     ) -> Dict[str, Any]:
         """Run the SSE stream loop shared by both completion entry points.
 
-        Returns a dict: {full_text, thinking_content, prompt_tokens,
-        completion_tokens, ttft, first_chunk_received, total_time,
-        finish_reason, tool_calls}. Closes the stream early when repetition
-        detection confirms a loop.
+        Returns a dict: {full_text, thinking_content, stats} where
+        ``stats`` is a ``_StreamStats`` carrying every observed metadata
+        signal (tokens, timing, finish reason, tool calls, SSE counters).
+        Closes the stream early when repetition detection confirms a loop.
 
         read_timeout/max_retries override the module defaults per call (used
         for per-run settings); None keeps the compiled-in defaults.
@@ -679,79 +727,94 @@ class LMStudioClient(RepetitionDetectorMixin):
             return {
                 "full_text": "".join(full_text_parts),
                 "thinking_content": "".join(thinking_parts),
-                "prompt_tokens": prompt_tokens_est,
-                "completion_tokens": completion_tokens_est,
-                "reasoning_tokens": reasoning_tokens,
-                "ttft": ttft,
-                "first_chunk_received": first_chunk_received,
-                "total_time": total_time,
-                "finish_reason": finish_reason,
-                "tool_calls": self._assemble_tool_calls(),
-                "stop_reason_raw": stop_reason_raw or None,
-                "usage_raw": usage_raw,
-                "response_id": response_id,
-                "response_model": response_model,
-                "response_created": response_created,
-                "itl_samples": itl_samples,
-                "http_requests": attempt + 1,
-                "stream_reconnects": attempt,
-                "sse_lines": stream_stats["sse_lines"],
-                "bytes_received": stream_stats["bytes_received"],
-                "raw_sse_sha256": stream_stats["raw_sse_sha256"],
-                "tool_stream_ms": (round((last_tool_ts - first_tool_ts) * 1000.0, 3)
-                                   if first_tool_ts is not None and last_tool_ts is not None
-                                   else 0.0),
+                "stats": _StreamStats(
+                    prompt_tokens=prompt_tokens_est,
+                    completion_tokens=completion_tokens_est,
+                    reasoning_tokens=reasoning_tokens,
+                    ttft=ttft,
+                    first_chunk_received=first_chunk_received,
+                    total_time=total_time,
+                    finish_reason=finish_reason,
+                    tool_calls=self._assemble_tool_calls(),
+                    stop_reason_raw=stop_reason_raw or None,
+                    usage_raw=usage_raw,
+                    response_id=response_id,
+                    response_model=response_model,
+                    response_created=response_created,
+                    itl_samples=itl_samples,
+                    http_requests=attempt + 1,
+                    stream_reconnects=attempt,
+                    sse_lines=stream_stats["sse_lines"],
+                    bytes_received=stream_stats["bytes_received"],
+                    raw_sse_sha256=stream_stats["raw_sse_sha256"],
+                    request_messages=payload.get("messages") or [],
+                    tool_stream_ms=(round((last_tool_ts - first_tool_ts) * 1000.0, 3)
+                                    if first_tool_ts is not None and last_tool_ts is not None
+                                    else 0.0),
+                ),
             }
         # Unreachable: the loop either returns or raises. Kept for type-checkers.
         raise RuntimeError(
             f"LM Studio stream failed after {max_retries + 1} attempt(s): {last_exc}"
         ) from last_exc
 
+    async def _stream_chat_with_empty_retries(
+        self, url: str, payload: Dict[str, Any], prompt_tokens_est: int,
+        model_name: str, read_timeout: Optional[float] = None,
+        max_retries: Optional[int] = None, retry_empty: int = 0,
+    ) -> Dict[str, Any]:
+        """``_stream_chat`` plus bounded retries for a completely empty vision response.
+
+        When LM Studio crashes and reloads a model mid-request it can still
+        return an empty stream; the next request JIT-reloads the model. This
+        retries only when the caller sent images AND the outcome has no text,
+        no thinking and no tool calls - a legitimate text answer or a
+        truncated thinking-only response is never retried.
+        """
+        outcome = await self._stream_chat(
+            url, payload, prompt_tokens_est, model_name,
+            read_timeout=read_timeout, max_retries=max_retries)
+        retries = 0
+        while (retries < retry_empty
+               and not (outcome.get("full_text") or "").strip()
+               and not (outcome.get("thinking_content") or "").strip()
+               and not outcome["stats"].tool_calls):
+            retries += 1
+            logger.warning(
+                "Empty vision response (LM Studio may have reloaded the model) "
+                "- retrying %d/%d", retries, retry_empty)
+            self._reset_rep_state()
+            outcome = await self._stream_chat(
+                url, payload, prompt_tokens_est, model_name,
+                read_timeout=read_timeout, max_retries=max_retries)
+        outcome["stats"].vision_retries = retries
+        return outcome
+
     @staticmethod
     def _assemble_result(
         model_name: str,
         full_text: str,
         thinking_content: str,
-        prompt_tokens_est: int,
-        completion_tokens_est: int,
-        ttft: float,
-        first_chunk_received: bool,
-        total_time: float,
+        stats: _StreamStats,
         parse_fn,
-        stop_reason: str = "",
-        tool_calls: Optional[List[Dict[str, Any]]] = None,
-        *,
-        stop_reason_raw: Optional[str] = None,
-        usage_raw: Optional[Dict[str, Any]] = None,
-        reasoning_tokens: Optional[int] = None,
-        response_id: Optional[str] = None,
-        response_model: Optional[str] = None,
-        response_created: Optional[int] = None,
-        itl_samples: Optional[List[float]] = None,
-        http_requests: int = 1,
-        stream_reconnects: int = 0,
-        sse_lines: int = 0,
-        bytes_received: int = 0,
-        raw_sse_sha256: Optional[str] = None,
-        request_messages: Optional[List[Dict[str, Any]]] = None,
-        tool_stream_ms: float = 0.0,
     ) -> GenerationResult:
         """Split thinking/answer, estimate tokens, compute TPS, build the result dict."""
-        tool_calls = tool_calls or []
+        tool_calls = stats.tool_calls or []
+        completion_tokens_est = stats.completion_tokens
         if not thinking_content:
             thinking_content, answer_content = parse_fn(full_text)
         else:
             answer_content = full_text
 
         if (
-            reasoning_tokens is not None
+            stats.reasoning_tokens is not None
             and completion_tokens_est > 0
-            and (reasoning_tokens > 0 or not thinking_content)
+            and (stats.reasoning_tokens > 0 or not thinking_content)
         ):
             # Exact split from the API usage chunk: reasoning_tokens is a subset
             # of completion_tokens (OpenAI-compatible contract). Clamp because
             # some backends report reasoning_tokens > completion_tokens.
-            thinking_tokens = max(0, min(reasoning_tokens, completion_tokens_est))
+            thinking_tokens = max(0, min(stats.reasoning_tokens, completion_tokens_est))
             answer_tokens = completion_tokens_est - thinking_tokens
         elif completion_tokens_est == 0:
             thinking_tokens = int(len(thinking_content) / _TOKEN_CHARS_ESTIMATE)
@@ -763,10 +826,10 @@ class LMStudioClient(RepetitionDetectorMixin):
                 answer_tokens = 1
             completion_tokens_est = thinking_tokens + answer_tokens
         elif thinking_content:
-            if reasoning_tokens is not None:
+            if stats.reasoning_tokens is not None:
                 logger.debug(
                     "usage reported reasoning_tokens=%s but reasoning text was streamed; "
-                    "falling back to length-proportional split", reasoning_tokens)
+                    "falling back to length-proportional split", stats.reasoning_tokens)
             thinking_ratio = len(thinking_content) / (len(thinking_content) + len(answer_content) + 1)
             thinking_tokens = max(1, int(completion_tokens_est * thinking_ratio))
             answer_tokens = max(1, completion_tokens_est - thinking_tokens)
@@ -774,7 +837,7 @@ class LMStudioClient(RepetitionDetectorMixin):
             thinking_tokens = 0
             answer_tokens = completion_tokens_est
 
-        generation_time = total_time - ttft
+        generation_time = stats.total_time - stats.ttft
         if generation_time > 0.01 and completion_tokens_est > 0:
             tps = completion_tokens_est / generation_time
         else:
@@ -782,39 +845,40 @@ class LMStudioClient(RepetitionDetectorMixin):
 
         logger.debug(
             "Generation complete: model=%s tps=%.1f ttft=%.3f tokens=%d elapsed=%.2fs",
-            model_name, tps, ttft if first_chunk_received else total_time,
-            completion_tokens_est, total_time,
+            model_name, tps, stats.ttft if stats.first_chunk_received else stats.total_time,
+            completion_tokens_est, stats.total_time,
         )
         return GenerationResult(
             model_name=model_name,
-            raw_response=full_text if not thinking_content else f"<think>\n{thinking_content}\n</think>\n{answer_content}",
+            raw_response=(full_text if not thinking_content else
+                          f"{_THINK_OPEN}\n{thinking_content}\n{_THINK_CLOSE}\n{answer_content}"),
             thinking_content=thinking_content,
             answer_content=answer_content,
-            elapsed_time=total_time,
-            ttft=ttft if first_chunk_received else total_time,
+            elapsed_time=stats.total_time,
+            ttft=stats.ttft if stats.first_chunk_received else stats.total_time,
             tps=tps,
-            prompt_tokens=prompt_tokens_est,
+            prompt_tokens=stats.prompt_tokens,
             # response_tokens is the answer-only share (exclusive of thinking);
             # thinking + response must reconstruct completion_tokens_est so the
             # UI stacked chart / token totals don't double-count reasoning.
             response_tokens=answer_tokens,
             thinking_tokens=thinking_tokens,
             answer_tokens=answer_tokens,
-            stop_reason=stop_reason or "stop",
+            stop_reason=stats.finish_reason or "stop",
             tool_calls=tool_calls,
-            stop_reason_raw=stop_reason_raw,
-            usage_raw=usage_raw,
-            response_id=response_id,
-            response_model=response_model,
-            response_created=response_created,
-            itl_samples=itl_samples or [],
-            http_requests=http_requests,
-            stream_reconnects=stream_reconnects,
-            sse_lines=sse_lines,
-            bytes_received=bytes_received,
-            raw_sse_sha256=raw_sse_sha256,
-            request_messages=request_messages or [],
-            tool_stream_ms=tool_stream_ms,
+            stop_reason_raw=stats.stop_reason_raw,
+            usage_raw=stats.usage_raw,
+            response_id=stats.response_id,
+            response_model=stats.response_model,
+            response_created=stats.response_created,
+            itl_samples=stats.itl_samples or [],
+            http_requests=stats.http_requests,
+            stream_reconnects=stats.stream_reconnects,
+            sse_lines=stats.sse_lines,
+            bytes_received=stats.bytes_received,
+            raw_sse_sha256=stats.raw_sse_sha256,
+            request_messages=stats.request_messages or [],
+            tool_stream_ms=stats.tool_stream_ms,
         )
 
     async def _native_api_url(self, path: str) -> str:
@@ -1048,38 +1112,21 @@ class LMStudioClient(RepetitionDetectorMixin):
         # We will parse usage info if sent at the end of the stream, or estimate it
         prompt_tokens_est = int(len(prompt) / _TOKEN_CHARS_ESTIMATE)
 
-        outcome = await self._stream_chat(
+        outcome = await self._stream_chat_with_empty_retries(
             url, payload, prompt_tokens_est, model_name,
             read_timeout=stream_timeout, max_retries=stream_retries,
+            retry_empty=self._vision_empty_retries if images else 0,
         )
 
-        return self._assemble_result(
+        result = self._assemble_result(
             model_name,
             outcome["full_text"],
             outcome["thinking_content"],
-            outcome["prompt_tokens"],
-            outcome["completion_tokens"],
-            outcome["ttft"],
-            outcome["first_chunk_received"],
-            outcome["total_time"],
+            outcome["stats"],
             self._parse_reasoning_and_answer,
-            stop_reason=outcome["finish_reason"],
-            tool_calls=outcome["tool_calls"],
-            stop_reason_raw=outcome.get("stop_reason_raw"),
-            usage_raw=outcome.get("usage_raw"),
-            reasoning_tokens=outcome.get("reasoning_tokens"),
-            response_id=outcome.get("response_id"),
-            response_model=outcome.get("response_model"),
-            response_created=outcome.get("response_created"),
-            itl_samples=outcome.get("itl_samples"),
-            http_requests=outcome.get("http_requests", 1),
-            stream_reconnects=outcome.get("stream_reconnects", 0),
-            sse_lines=outcome.get("sse_lines", 0),
-            bytes_received=outcome.get("bytes_received", 0),
-            raw_sse_sha256=outcome.get("raw_sse_sha256"),
-            request_messages=payload.get("messages") or [],
-            tool_stream_ms=outcome.get("tool_stream_ms", 0.0),
         )
+        result["vision_retries"] = outcome["stats"].vision_retries
+        return result
 
     async def generate_chat_completion(
         self,
@@ -1154,36 +1201,19 @@ class LMStudioClient(RepetitionDetectorMixin):
         # Reset repetition detection
         self._reset_rep_state()
 
-        outcome = await self._stream_chat(
+        outcome = await self._stream_chat_with_empty_retries(
             url, payload, prompt_tokens_est, model_name,
             read_timeout=stream_timeout, max_retries=stream_retries,
+            retry_empty=self._vision_empty_retries if images else 0,
         )
 
-        return self._assemble_result(
+        result = self._assemble_result(
             model_name,
             outcome["full_text"],
             outcome["thinking_content"],
-            outcome["prompt_tokens"],
-            outcome["completion_tokens"],
-            outcome["ttft"],
-            outcome["first_chunk_received"],
-            outcome["total_time"],
+            outcome["stats"],
             self._parse_reasoning_and_answer,
-            stop_reason=outcome["finish_reason"],
-            tool_calls=outcome["tool_calls"],
-            stop_reason_raw=outcome.get("stop_reason_raw"),
-            usage_raw=outcome.get("usage_raw"),
-            reasoning_tokens=outcome.get("reasoning_tokens"),
-            response_id=outcome.get("response_id"),
-            response_model=outcome.get("response_model"),
-            response_created=outcome.get("response_created"),
-            itl_samples=outcome.get("itl_samples"),
-            http_requests=outcome.get("http_requests", 1),
-            stream_reconnects=outcome.get("stream_reconnects", 0),
-            sse_lines=outcome.get("sse_lines", 0),
-            bytes_received=outcome.get("bytes_received", 0),
-            raw_sse_sha256=outcome.get("raw_sse_sha256"),
-            request_messages=payload.get("messages") or [],
-            tool_stream_ms=outcome.get("tool_stream_ms", 0.0),
         )
+        result["vision_retries"] = outcome["stats"].vision_retries
+        return result
 

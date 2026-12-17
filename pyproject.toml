@@ -1,5 +1,6 @@
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
 testpaths = ["tests"]
 addopts = "--timeout=60"
 filterwarnings = ["error"]
@@ -18,10 +19,15 @@ source = ["backend"]
 omit = [
   "backend/benchmarks/ifbench_official/*",
   "backend/benchmarks/ifeval_official/*",
+  # Vendored official EvalPlus v0.1.10 grader (Apache-2.0) executed inside the
+  # sandbox container; the integration surface is covered through
+  # humaneval_plus_grader.py, and counting the vendored copy against the gate
+  # would punish vendoring the official implementation.
+  "backend/benchmarks/evalplus_official/*",
 ]
 
 [tool.coverage.report]
-# Backend gate stays at 55. CLI/MCP coverage is reported separately in CI
+# Backend gate is 70. CLI/MCP coverage is reported separately in CI
 # (--cov=cli --cov=mcp_server --cov-fail-under=0) so adding those modules here
 # cannot silently raise or dilute the backend gate.
 fail_under = 70

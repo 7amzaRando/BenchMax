@@ -2,7 +2,7 @@ import * as api from '@/lib/api'
 import DOMPurify from 'dompurify'
 import { Button } from '@/components/ui/button'
 
-export interface DiffPanelProps {
+interface DiffPanelProps {
   samples?: api.RunSample[]
   selectedTask: string
   onTaskChange: (task: string) => void

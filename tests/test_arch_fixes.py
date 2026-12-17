@@ -141,9 +141,13 @@ class TestRunSlots:
             for _ in range(ops.MAX_CONCURRENT_RUNS):
                 assert ops._run_slots.acquire(blocking=False)
                 acquired.append(True)
+            from backend.ops.run_options import RunOptions
             with patch.object(ops.threading, "Thread") as thr:
                 assert ops._start_benchmark_thread(
-                    123456, "http://127.0.0.1:1234/v1", "", 0.0, 8, "") is None
+                    123456,
+                    RunOptions(api_url="http://127.0.0.1:1234/v1",
+                               temperature=0.0, max_tokens=8),
+                ) is None
                 thr.assert_not_called()
         finally:
             for _ in acquired:

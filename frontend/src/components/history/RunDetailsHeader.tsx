@@ -4,7 +4,7 @@ import { Button } from '@/components/ui/button'
 import { CardHeader, CardTitle } from '@/components/ui/card'
 import { RetryFailedMenu } from './RetryFailedMenu'
 
-export interface RunDetailsHeaderProps {
+interface RunDetailsHeaderProps {
   runDetails: api.RunDetails
   selectedRunId: number | null
   canRetry: boolean

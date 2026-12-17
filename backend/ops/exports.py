@@ -12,6 +12,7 @@ from contextlib import contextmanager
 
 import pandas as pd
 from sqlalchemy import or_
+from sqlalchemy.orm import joinedload
 
 from backend.config import AGGREGATE_TASK_IDS, ROOT
 from backend.database import Run, Result, get_db
@@ -26,7 +27,7 @@ from backend.ops.stats import (
     _compute_run_stats_sql,
     get_anti_loop,
 )
-from backend.ops.reads import load_cross_comparison, load_history, load_leaderboard
+from backend.ops.history import load_cross_comparison, load_history, load_leaderboard
 
 logger = logging.getLogger(__name__)
 
@@ -316,6 +317,7 @@ def _export_dataframe(df: pd.DataFrame, prefix: str, fmt: str) -> tuple[str | No
 
 
 _EXPORT_PAGE = 200  # rows fetched per batch while streaming an export
+_EXPORT_HEADER_SAMPLE = 1000  # rows scanned to discover scoring_details keys
 
 
 def _export_result_query(db, run_ids):
@@ -364,11 +366,15 @@ def _result_export_columns(query) -> list[str]:
 
     Mirrors what ``pd.DataFrame(rows)`` produced: the fixed row shape first,
     then each scoring_details key on first appearance. Only the small
-    scoring_details column is read here, never prompt/response text.
+    scoring_details column is read here, never prompt/response text, and only
+    the first ``_EXPORT_HEADER_SAMPLE`` rows: a scoring key that first appears
+    later is missed in the CSV header by design (JSON rows stay complete) so
+    header discovery stays bounded on 10k-sample runs.
     """
     columns = list(_RESULT_EXPORT_BASE_COLUMNS) + list(_RUN_EXPORT_PARAM_COLUMNS)
     seen = set(columns)
-    for (details,) in query.with_entities(Result.scoring_details).yield_per(1000):
+    for (details,) in (query.with_entities(Result.scoring_details)
+                       .limit(_EXPORT_HEADER_SAMPLE).yield_per(1000)):
         for key in _scoring_keys(details):
             if key not in seen:
                 seen.add(key)
@@ -408,21 +414,29 @@ def _export_result_stream(db, run_ids, run_by_id, prefix, fmt) -> tuple[str | No
     if fmt not in ("CSV", "JSON"):
         return None, f"Unsupported format: {fmt}"
     query = _export_result_query(db, run_ids)
-    if query.count() == 0:
-        return None, "No results to export."
     columns = _result_export_columns(query)
+    # No COUNT() pre-pass: peek the first row of the same streaming query.
+    # An empty export returns before any directory/file is created.
+    row_iter = iter(query.yield_per(_EXPORT_PAGE))
+    first = next(row_iter, None)
+    if first is None:
+        return None, "No results to export."
     records = ROOT / "records"
     os.makedirs(records, exist_ok=True)
     ts = time.strftime("%Y%m%d_%H%M%S")
     path = records / f"{prefix}_{ts}.{fmt.lower()}"
-    rows = (_result_to_export_dict(r, run_by_id.get(r.run_id))
-            for r in query.yield_per(_EXPORT_PAGE))
+
+    def _rows():
+        yield _result_to_export_dict(first, run_by_id.get(first.run_id))
+        for r in row_iter:
+            yield _result_to_export_dict(r, run_by_id.get(r.run_id))
+
     with _atomic_write(path) as tmp:
         with open(tmp, "w", encoding="utf-8", newline="") as fh:
             if fmt == "CSV":
-                _write_csv_rows(fh, columns, rows)
+                _write_csv_rows(fh, columns, _rows())
             else:
-                _write_json_rows(fh, rows)
+                _write_json_rows(fh, _rows())
     _prune_after_write()
     return str(path), f"Exported to {path.name}"
 
@@ -455,7 +469,7 @@ def export_batch_results(batch_id: str, format_type: str) -> tuple[str | None, s
 
 def export_all_history(format_type: str = "CSV") -> tuple[str | None, str]:
     """Exports all completed/failed runs as CSV or JSON via load_history(). Includes per-run summary metrics."""
-    df, _ = load_history()
+    df = load_history().runs
     return _export_dataframe(df, "all_history", format_type)
 
 
@@ -464,7 +478,8 @@ def export_selected_runs(run_ids_csv: str, format_type: str = "CSV") -> tuple[st
     wanted = [int(x) for x in (run_ids_csv or "").split(",") if x.strip().isdigit()]
     if not wanted:
         return None, "No run IDs provided."
-    df, _ = load_history()
+    # Push the id filter into SQL: only the selected runs are aggregated.
+    df = load_history(run_ids=wanted).runs
     if df.empty:
         return None, "No history to export."
     sel = df[df["Run ID"].isin(wanted)].copy()
@@ -635,7 +650,7 @@ def export_all_history_markdown() -> tuple[str | None, str]:
     """Generates a detailed Markdown report of all runs: a full summary table
     plus a per-run section with stats, configuration, notes, and failed-sample
     errors for every run in history."""
-    df, _ = load_history()
+    df = load_history().runs
     if df.empty:
         return None, "No history to export."
 
@@ -676,21 +691,40 @@ def export_all_history_markdown() -> tuple[str | None, str]:
     os.makedirs(ROOT / "records", exist_ok=True)
     ts = time.strftime("%Y%m%d_%H%M%S")
     path = ROOT / "records" / f"all_history_{ts}.md"
+    ordered_ids = []
+    for _, row in df.iterrows():
+        try:
+            ordered_ids.append(int(row.get("Run ID")))
+        except (TypeError, ValueError):
+            continue
     with _atomic_write(path) as tmp:
         with open(tmp, "w", encoding="utf-8") as fh:
             fh.write("\n".join(lines) + "\n\n")
             with get_db() as db:
-                for _, row in df.iterrows():
-                    try:
-                        rid = int(row.get("Run ID"))
-                    except (TypeError, ValueError):
-                        continue
-                    run = db.query(Run).filter(Run.id == rid).first()
+                # One joined query for every run + the columns the sections
+                # read. The old loop re-queried the Run row and ALL Result rows
+                # (full prompt/response text included) once per run while the
+                # file was being written. Nothing here reads the big TEXT
+                # columns, so load_only covers the failed-sample error lines
+                # and the stats pass with no full-text fetch at all.
+                detail_runs = {}
+                if ordered_ids:
+                    for run in db.query(Run).options(joinedload(Run.results).load_only(
+                            Result.id, Result.task_id, Result.correct,
+                            Result.error_message, Result.tps, Result.ttft,
+                            Result.thinking_tokens, Result.response_tokens,
+                            Result.prompt_tokens, Result.scoring_details,
+                    )).filter(Run.id.in_(ordered_ids)).all():
+                        detail_runs[run.id] = run
+                for rid in ordered_ids:
+                    run = detail_runs.get(rid)
                     if not run:
                         continue
                     cfg = _run_params_for_export(run)
-                    results = [r for r in db.query(Result).filter(Result.run_id == rid).order_by(Result.id).all()
-                               if r.task_id not in _AGGREGATE_TASK_IDS]
+                    results = sorted(
+                        (r for r in run.results if r.task_id not in _AGGREGATE_TASK_IDS),
+                        key=lambda r: r.id,
+                    )
                     stats = _compute_result_stats(results)
                     failed = [r for r in results if not r.correct]
                     # One run's section at a time -- never the whole history.

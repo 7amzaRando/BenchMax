@@ -38,7 +38,7 @@ class _NoopThread:
 @pytest.fixture
 def no_shutdown():
     _NoopThread.instances.clear()
-    with patch("backend.main.threading.Thread", _NoopThread):
+    with patch("backend.ops.shutdown.threading.Thread", _NoopThread):
         yield _NoopThread
     _NoopThread.instances.clear()
 
@@ -60,7 +60,7 @@ class TestShutdownEndpoint:
 
     @pytest.mark.asyncio
     async def test_correct_token_accepted(self, client, no_shutdown):
-        with patch("backend.main._admin_token", "secret123"):
+        with patch("backend.auth._ADMIN_TOKEN", "secret123"):
             resp = await client.post("/api/shutdown", json={"token": "secret123"})
         assert resp.status_code == 200
         assert resp.json()["status"] == "shutting_down"
@@ -72,7 +72,7 @@ class TestShutdownEndpoint:
         # travel in the JSON body. On loopback an empty JSON body is already
         # trusted, so ?token=nope still shuts down (query bytes are not
         # consulted at all).
-        with patch("backend.main._admin_token", "secret123"):
+        with patch("backend.auth._ADMIN_TOKEN", "secret123"):
             resp = await client.post("/api/shutdown?token=nope", json={})
         assert resp.status_code == 200
 

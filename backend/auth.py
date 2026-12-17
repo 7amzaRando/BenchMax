@@ -24,6 +24,7 @@ import os
 import secrets
 import time
 from pathlib import Path
+from urllib.parse import urlparse
 
 from backend.config import ROOT  # frozen-aware (LOCALAPPDATA\BenchMax on .exe builds)
 
@@ -39,6 +40,11 @@ _MAX_PASSWORD_LEN = 256
 # token -> expires_at (in-memory only; server restart logs everyone out)
 _active_tokens: dict[str, float] = {}
 
+# --- Admin token (privileged local actions: POST /api/shutdown) ---
+# Random per process; a LAN-bound server persists it to records/.admin_token
+# (owner-only ACLs) so a remote operator can authenticate. Never logged raw.
+_ADMIN_TOKEN = secrets.token_hex(16)
+
 # --- Login brute-force limiter (in-memory, single-process only) ---
 # BenchMax serves with a single uvicorn worker, so process-local counters are
 # exact. A restart clears them — acceptable for a local app. Shape:
@@ -52,23 +58,53 @@ _LOCKOUT_MAX_SEC = 900.0  # 15 minutes
 _LOCKOUT_THRESHOLD = 5
 
 
+def _trust_proxy() -> bool:
+    """Whether X-Forwarded-* headers may be trusted (BENCHMAX_TRUST_PROXY=1).
+
+    Only enable this when BenchMax is reachable *exclusively* through a
+    reverse proxy that sets/append the forwarding headers itself.
+    """
+    return (os.environ.get("BENCHMAX_TRUST_PROXY") or "").strip().lower() in ("1", "true", "yes")
+
+
+def _forwarded_client_host(request) -> str | None:
+    """Rightmost X-Forwarded-For hop = the address the nearest proxy saw.
+
+    The proxy appends the peer it accepted the connection from, so the last
+    entry is the most trustworthy one; earlier entries are client-supplied.
+    """
+    try:
+        xff = request.headers.get("x-forwarded-for", "") or ""
+    except Exception:
+        return None
+    hops = [hop.strip() for hop in xff.split(",") if hop.strip()]
+    return hops[-1] if hops else None
+
+
+def _forwarding_headers_present(request) -> bool:
+    """True when the request carries proxy-injected client-address headers."""
+    try:
+        if (request.headers.get("x-forwarded-for") or "").strip():
+            return True
+        return bool((request.headers.get("x-real-ip") or "").strip())
+    except Exception:
+        return False
+
+
 def _client_ip(request) -> str:
-    """Client IP for the limiter. Uses the direct peer address; only trusts
-    X-Forwarded-For when BENCHMAX_TRUST_PROXY is set (a proxy deployment),
-    since an untrusted client can otherwise choose its own limiter key."""
+    """Client IP for the login limiter.
+
+    Behind a trusted proxy (BENCHMAX_TRUST_PROXY) the effective client is the
+    rightmost X-Forwarded-For hop; otherwise the direct peer address is used
+    (an untrusted client can otherwise choose its own limiter key).
+    """
+    if _trust_proxy():
+        forwarded = _forwarded_client_host(request)
+        if forwarded:
+            return forwarded
     client = getattr(request, "client", None)
     host = getattr(client, "host", None) if client else None
-    if host:
-        return str(host)
-    if (os.environ.get("BENCHMAX_TRUST_PROXY") or "").strip().lower() in ("1", "true", "yes"):
-        xff = ""
-        try:
-            xff = request.headers.get("x-forwarded-for", "") or ""
-        except Exception:
-            pass
-        if xff:
-            return xff.split(",")[0].strip()
-    return "unknown"
+    return str(host) if host else "unknown"
 
 
 def login_lock_remaining(ip: str) -> float:
@@ -122,13 +158,31 @@ def _trust_testclient_host() -> bool:
 
 
 def is_loopback_request(request) -> bool:
-    """True when the HTTP client connected via loopback (trusted, no login)."""
+    """True when the HTTP client connected via loopback (trusted, no login).
+
+    Behind a reverse proxy (BENCHMAX_TRUST_PROXY) the direct peer is the proxy
+    itself, so the effective client is the rightmost X-Forwarded-For hop.
+    Forwarding headers from an untrusted source fail closed: a request that
+    claims to be proxied when the proxy is not trusted is treated as
+    non-loopback rather than trusting an address the client chose.
+    """
     client = getattr(request, "client", None)
     host = getattr(client, "host", None) if client else None
     if host == "testclient":
         if _trust_testclient_host():
             return True
         logger.warning("Rejecting synthetic 'testclient' peer outside pytest (fail closed)")
+        return False
+    if _trust_proxy():
+        forwarded = _forwarded_client_host(request)
+        if forwarded:
+            return _is_loopback(forwarded)
+        # No forwarding header: fall back to the direct peer address.
+    elif _forwarding_headers_present(request):
+        logger.warning(
+            "Ignoring forwarding headers (BENCHMAX_TRUST_PROXY is not set); "
+            "treating request as non-loopback"
+        )
         return False
     if host is None:
         # No client info at all (e.g. stripped by a misconfigured proxy) —
@@ -187,10 +241,14 @@ def set_lan_enabled(enabled: bool) -> None:
 
 
 def _harden_file(path: Path) -> None:
-    try:
-        os.chmod(path, 0o600)
-    except Exception:
-        pass  # Windows ACLs: best effort, file stays user-readable only
+    """Restrict an auth file to the owner (chmod + Windows icacls).
+
+    chmod(0o600) alone is ineffective on NTFS, so reuse the ACL hardening
+    shared with the secret-storage helpers.
+    """
+    from backend.ops.secrets import harden_file_acl
+
+    harden_file_acl(path)
 
 
 def set_password(password: str) -> None:
@@ -279,3 +337,49 @@ def lan_request_allowed(request) -> bool:
     if not lan_enabled():
         return False
     return verify_token(bearer_from_header(request))
+
+
+# --- Admin shutdown authorization -------------------------------------------
+
+def admin_token() -> str:
+    """The current process's admin token (for the shutdown endpoint).
+
+    Callers must never log it raw; main.py writes it to an ACL-restricted
+    file only when the server is LAN-bound.
+    """
+    return _ADMIN_TOKEN
+
+
+def admin_token_matches(token: str) -> bool:
+    """Constant-time check of a candidate admin token (empty never matches)."""
+    token = token or ""
+    if not token:
+        return False
+    return hmac.compare_digest(token.encode(), _ADMIN_TOKEN.encode())
+
+
+def authorize_shutdown(request, token: str) -> tuple[bool, int, str]:
+    """Decide whether a shutdown request may proceed.
+
+    Returns ``(allowed, http_status, detail)``. A non-empty token must match
+    the per-process admin token (from LAN or loopback). An empty token is
+    accepted from loopback clients only, and never from a cross-site /
+    cross-origin browser page: browsers attach ``Sec-Fetch-Site`` on fetch()
+    and ``Origin`` on POSTs, which is the CSRF defense-in-depth check here.
+    """
+    token = token or ""
+    if token:
+        if admin_token_matches(token):
+            return True, 200, ""
+        return False, 401, "Unauthorized"
+    if not is_loopback_request(request):
+        return False, 401, "Admin token required from LAN clients."
+    fetch_site = request.headers.get("sec-fetch-site", "").strip().lower()
+    if fetch_site and fetch_site not in ("same-origin", "none"):
+        return False, 403, "Cross-site shutdown requests are not allowed."
+    origin = request.headers.get("origin", "").strip().lower()
+    if origin:
+        host = urlparse(origin).hostname or ""
+        if host not in ("localhost", "127.0.0.1", "::1"):
+            return False, 403, "Cross-origin shutdown requests are not allowed."
+    return True, 200, ""

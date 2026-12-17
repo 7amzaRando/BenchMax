@@ -13,7 +13,6 @@ available: set EVALPLUS_OFFICIAL_PATH to an EvalPlus source checkout on Linux
 """
 import asyncio
 import os
-import subprocess
 import sys
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -22,27 +21,6 @@ import pytest
 
 from backend.benchmarks import humaneval_plus_grader as grader
 from backend.benchmarks.humaneval_plus import HumanEvalPlusBenchmark
-
-_docker_available: dict = {}
-
-
-def _image_available() -> bool:
-    if "value" not in _docker_available:
-        try:
-            result = subprocess.run(
-                ["docker", "image", "inspect", "benchmax-sandbox:latest"],
-                capture_output=True, timeout=10,
-            )
-            _docker_available["value"] = result.returncode == 0
-        except Exception:
-            _docker_available["value"] = False
-    return _docker_available["value"]
-
-
-@pytest.fixture(autouse=True)
-def _skip_docker_tests(request):
-    if request.node.get_closest_marker("docker") and not _image_available():
-        pytest.skip("benchmax-sandbox Docker image not built")
 
 
 def _by_id(rows):
@@ -260,9 +238,14 @@ class TestOfficialProtocolFlag:
 
 
 class TestUpstreamCrossCheck:
+    @pytest.mark.docker
     @pytest.mark.skipif(sys.platform != "linux", reason="official EvalPlus grader is POSIX-only")
     @pytest.mark.timeout(600)
     def test_matches_official_check_correctness(self):
+        # Marked docker on purpose: the Linux docker-tests CI job is the only
+        # POSIX CI job, so it is the only place this can ever execute. It still
+        # skips without EVALPLUS_OFFICIAL_PATH (a local EvalPlus checkout), so
+        # this remains an opt-in cross-check rather than a guaranteed CI run.
         official_path = os.environ.get("EVALPLUS_OFFICIAL_PATH")
         if not official_path or not Path(official_path).is_dir():
             pytest.skip("set EVALPLUS_OFFICIAL_PATH to an EvalPlus checkout to cross-check")

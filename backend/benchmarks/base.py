@@ -205,6 +205,157 @@ def resolve_data_file(caller_file: str, filename: str) -> str | None:
             return str(p)
     return None
 
+class _RunContext:
+    """Mutable loop state + flush/abort/Docker helpers for one run pass.
+
+    Extracted from ``BaseBenchmark.run_evaluation`` so the loop reads as
+    orchestration; every method preserves the inline bookkeeping it replaced
+    (adaptive flush retries, poisoned-session abort, Docker-restart waits).
+    """
+
+    def __init__(self, bench, run_id: int, run, dataset, params, run_logger,
+                 docker_required: bool):
+        self.bench = bench
+        self.db = bench.db
+        self.run_id = run_id
+        self.run = run
+        self.dataset = dataset
+        self.params = params
+        self.run_logger = run_logger
+        self.docker_required = docker_required
+        self.halt_ev = params.get("_halt_event")
+        self.pause_ev = params.get("_pause_event")
+        self.result_buffer = []
+        self.batch_count = 0
+        self.flush_failed = False
+        self.consecutive_failures = 0
+        self.docker_skip_streak = 0
+        self.docker_waits_used = 0
+        self.last_status_check = time.monotonic()
+
+    def is_halted(self) -> bool:
+        return bool(self.halt_ev and self.halt_ev.is_set())
+
+    def flush_batch(self, final_index: int) -> None:
+        """Commit buffered results + the run index, retrying transient errors.
+
+        On a permanent failure the local buffer is dropped and the run is
+        flagged; the loop aborts at its next check instead of spamming
+        every subsequent flush.
+        """
+        if self.flush_failed:
+            return
+        attempts = 3
+        for attempt in range(1, attempts + 1):
+            try:
+                if self.result_buffer:
+                    if self.params.get("retry_in_place"):
+                        _replace_retry_stale_rows(
+                            self.db, self.run_id, [r.task_id for r in self.result_buffer])
+                    self.db.add_all(self.result_buffer)
+                self.run.current_index = final_index
+                self.db.commit()
+                # Only a durable commit may discard the buffer: on failure
+                # the rolled-back rows are transient again and re-addable.
+                self.result_buffer = []
+                self.batch_count = 0
+                return
+            except Exception as exc:
+                try:
+                    self.db.rollback()
+                except Exception:
+                    self.run_logger.debug("Rollback after flush failure also failed.", exc_info=True)
+                # Contention (SQLite write lock, pool exhaustion) is
+                # transient: retry before giving up. Data errors abort.
+                if attempt < attempts and _is_transient_db_error(exc):
+                    self.run_logger.warning(
+                        "Result flush hit a transient DB error (attempt %d/%d) — retrying: %s",
+                        attempt, attempts, exc)
+                    time.sleep(0.5 * attempt)
+                    continue
+                # The session is poisoned (e.g. the Run row was deleted
+                # mid-flight — FK/integrity violation). Drop the local
+                # buffer and flag the run to abort at the next loop check.
+                self.run_logger.error(
+                    "Result flush failed at index %s after %d attempt(s) — aborting run.",
+                    final_index, attempt, exc_info=True)
+                self.result_buffer = []
+                self.flush_failed = True
+                self.batch_count = 0
+                return
+
+    def abort_if_flush_failed(self) -> bool:
+        """Loop escape for a poisoned session."""
+        if not self.flush_failed:
+            return False
+        self.run_logger.error("Aborting run %s — a result flush failed earlier.", self.run_id)
+        try:
+            self.db.refresh(self.run)
+            marker = "result flush failed — see server log"
+            existing = (self.run.notes or "").strip()
+            if marker not in existing:
+                self.run.notes = f"{existing} | {marker}" if existing else marker
+            # A control state (halt/pause) or a finished run must not be
+            # overwritten by FAILED: the user's command wins and the flush
+            # failure is recorded in notes.
+            if self.run.status not in ("HALTED", "PAUSED", "COMPLETED"):
+                self.run.status = "FAILED"
+            self.db.commit()
+        except Exception:
+            self.run_logger.error(
+                "Could not record the flush failure for run %s.", self.run_id, exc_info=True)
+            try:
+                self.db.rollback()
+            except Exception:
+                pass
+        return True
+
+    def abort_docker_unavailable(self, final_index: int) -> None:
+        """Stop a Docker-required run whose sandbox vanished mid-run.
+
+        The run ends FAILED with a docker_unavailable reason (not a generic
+        sample-failure cascade), so the batch chain skips the next Docker-only
+        benchmark and the UI can show a clear notice.
+        """
+        self.run_logger.error(
+            "Docker became unavailable at sample %s/%s — aborting run.",
+            final_index, len(self.dataset))
+        self.flush_batch(final_index)
+        self.run.status = "FAILED"
+        self.params["_failure_class"] = "DockerUnavailable"
+        self.params["_failed_at_index"] = final_index
+        self.params["_docker_unavailable"] = True
+        self.run.set_parameters(
+            {k: v for k, v in self.params.items() if k != "_halt_event"})
+        self.db.commit()
+
+    def handle_docker_skip(self, skip_reason, i: int) -> str:
+        """Docker-loss policy for a skipped sample: 'retry', 'give_up' or 'ok'.
+
+        A skipped sample is not progress; after a successful daemon-restart
+        wait the same sample re-runs instead of staying skipped. The probe is
+        cached, so this never pays ``docker info`` per sample; the streak
+        threshold catches image loss while the daemon still answers.
+        """
+        if self.docker_required and skip_reason == "docker_unavailable":
+            self.docker_skip_streak += 1
+            from backend.sandbox.docker_executor import is_docker_available_cached
+            if (self.docker_skip_streak >= _MAX_DOCKER_SKIPS
+                    or not is_docker_available_cached()):
+                if (self.docker_waits_used < _MAX_DOCKER_WAITS
+                        and self.bench._wait_for_docker_restart(self.run_id, self.is_halted)):
+                    self.docker_waits_used += 1
+                    self.docker_skip_streak = 0
+                    self.run_logger.info(
+                        "Docker recovered at sample %d/%d — re-running it.",
+                        i + 1, len(self.dataset))
+                    return "retry"
+                return "give_up"
+        else:
+            self.docker_skip_streak = 0
+        return "ok"
+
+
 class BaseBenchmark(ABC):
     _dataset_cache: Dict[str, Any] = {}
     _dataset_cache_max = 10  # kept for back-compat; bytes are the real bound
@@ -330,6 +481,7 @@ class BaseBenchmark(ABC):
             "raw_sse_sha256": gen.get("raw_sse_sha256"),
             "tool_calls": tool_summary,
             "tool_stream_ms": gen.get("tool_stream_ms", 0.0),
+            "vision_retries": int(gen.get("vision_retries") or 0),
             "answer_shape": answer_shape(answer, raw),
             "request_messages": messages,
             "request_messages_truncated": messages_truncated,
@@ -447,89 +599,76 @@ class BaseBenchmark(ABC):
         """Override to release resources after benchmark finishes."""
         pass
 
-    def _open_run(self, run_id: int, params: Dict[str, Any]):
-        """Load the Run row, mark RUNNING, load the dataset, purge stale resume results.
+    def _docker_preflight(self, run, run_id: int, params: Dict[str, Any], run_logger) -> bool:
+        """Docker gate before a run starts; True when the run may proceed.
 
-        Returns (run, dataset, start_index, model_name, run_logger) or None
-        when the run row is missing or the dataset is empty (status is set
-        to FAILED in the latter case).
+        A benchmark that needs the sandbox for every sample cannot produce a
+        score while Docker is down, and grinding through hundreds of skip-only
+        samples helps nobody. Abort up front (FAILED + docker_unavailable
+        reason) so a batch moves on to its next benchmark and the UI can
+        explain what happened. Partial-Docker benchmarks keep running: they
+        still grade their non-Docker slice.
         """
-        run_logger = logging.LoggerAdapter(logger, {"run_id": run_id})
-        run = self.db.query(Run).filter(Run.id == run_id).first()
-        if not run:
-            run_logger.error("Run ID not found in database.")
-            return None
-
-        # A control request may have arrived between queueing and thread start.
-        # Never resurrect a PAUSED/HALTED run here: pause has no event fallback,
-        # so overwriting the status would lose the user's command entirely.
-        if run.status in ("PAUSED", "HALTED", "FAILED", "COMPLETED"):
-            run_logger.warning("Run is %s at start — refusing to run.", run.status)
-            return None
-        if run.status != "RUNNING":
-            run.status = "RUNNING"
-            self.db.commit()
-
-        # Docker preflight. A benchmark that needs the sandbox for every
-        # sample cannot produce a score while Docker is down, and grinding
-        # through hundreds of skip-only samples helps nobody. Abort up front
-        # (FAILED + docker_unavailable reason) so a batch moves on to its next
-        # benchmark and the UI can explain what happened. Partial-Docker
-        # benchmarks keep running: they still grade their non-Docker slice.
         from backend.config import benchmark_requires_docker
-        if benchmark_requires_docker(run.benchmark_name):
-            from backend.sandbox.docker_executor import is_sandbox_usable_cached
-            if not is_sandbox_usable_cached():
-                # The daemon may just be restarting (Docker Desktop update, WSL
-                # hiccup): wait out a bounded schedule before giving up.
-                halt_ev = params.get("_halt_event")
-                self._wait_for_docker_restart(
-                    run_id, lambda: bool(halt_ev and halt_ev.is_set()))
-            if not is_sandbox_usable_cached():
-                run_logger.error(
-                    "Docker is unavailable (daemon down or %s image missing) — "
-                    "aborting this run.", "benchmax-sandbox")
-                retry_marker = bool(params.get("retry_in_place"))
-                run.status = "FAILED"
-                if retry_marker:
-                    _restore_retry_pass(run, index_mode="original")
-                clean = dict(run.get_parameters() or {})
-                clean.pop("_halt_event", None)
-                for key in ("retry_task_ids", "retry_in_place", "retry_failure_types",
-                            "original_total_samples", "original_current_index",
-                            "retry_original_max_completion_tokens"):
-                    clean.pop(key, None)
-                clean["_failure_class"] = "DockerUnavailable"
-                clean["_failed_at_index"] = run.current_index or 0
-                clean["_docker_unavailable"] = True
-                run.set_parameters(clean)
-                self.db.commit()
-                return None
+        if not benchmark_requires_docker(run.benchmark_name):
+            return True
+        from backend.sandbox.docker_executor import is_sandbox_usable_cached
+        if not is_sandbox_usable_cached():
+            # The daemon may just be restarting (Docker Desktop update, WSL
+            # hiccup): wait out a bounded schedule before giving up.
+            halt_ev = params.get("_halt_event")
+            self._wait_for_docker_restart(
+                run_id, lambda: bool(halt_ev and halt_ev.is_set()))
+        if is_sandbox_usable_cached():
+            return True
+        run_logger.error(
+            "Docker is unavailable (daemon down or %s image missing) — "
+            "aborting this run.", "benchmax-sandbox")
+        retry_marker = bool(params.get("retry_in_place"))
+        run.status = "FAILED"
+        if retry_marker:
+            _restore_retry_pass(run, index_mode="original")
+        clean = dict(run.get_parameters() or {})
+        clean.pop("_halt_event", None)
+        for key in ("retry_task_ids", "retry_in_place", "retry_failure_types",
+                    "original_total_samples", "original_current_index",
+                    "retry_original_max_completion_tokens"):
+            clean.pop(key, None)
+        clean["_failure_class"] = "DockerUnavailable"
+        clean["_failed_at_index"] = run.current_index or 0
+        clean["_docker_unavailable"] = True
+        run.set_parameters(clean)
+        self.db.commit()
+        return False
 
-        dataset = self.load_dataset()
+    def _retry_filter_dataset(self, dataset, params: Dict[str, Any], run, run_logger):
+        """Restrict a retry pass to its task_ids; None when it must abort.
 
-        # Retry-failed runs carry the exact task_ids to re-run; filter the
-        # dataset down to them before total_samples is recorded.
+        Retry-failed runs carry the exact task_ids to re-run; filtering happens
+        before ``total_samples`` is recorded so the pass looks like a run of
+        exactly those samples.
+        """
         retry_ids = params.get("retry_task_ids")
-        retry_in_place = bool(params.get("retry_in_place"))
-        if retry_ids:
-            wanted = set(retry_ids)
-            filtered = [s for s in dataset if s.get("task_id") in wanted]
-            if not filtered:
-                run_logger.error(
-                    "Retry failed: none of the %d requested task_ids exist in the current "
-                    "dataset (dataset version changed?).",
-                    len(wanted),
-                )
-                run.status = "FAILED"
-                if retry_in_place:
-                    _restore_retry_pass(run, index_mode="original")
-                self.db.commit()
-                return None
+        if not retry_ids:
+            return dataset
+        wanted = set(retry_ids)
+        filtered = [s for s in dataset if s.get("task_id") in wanted]
+        if filtered:
             run_logger.info("Retry run: %d of %d samples selected.", len(filtered), len(dataset))
-            dataset = filtered
+            return filtered
+        run_logger.error(
+            "Retry failed: none of the %d requested task_ids exist in the current "
+            "dataset (dataset version changed?).",
+            len(wanted),
+        )
+        run.status = "FAILED"
+        if bool(params.get("retry_in_place")):
+            _restore_retry_pass(run, index_mode="original")
+        self.db.commit()
+        return None
 
-        run.total_samples = len(dataset)
+    def _record_dataset_meta(self, run, dataset, params: Dict[str, Any]) -> None:
+        """Best-effort dataset provenance (path, SHA-256, count) on the run."""
         try:
             from backend.config import DATASETS, is_runtime_generated
             from backend.observability import dataset_meta
@@ -561,60 +700,41 @@ class BaseBenchmark(ABC):
                 run.set_meta(dataset_meta(path, len(dataset)))
         except Exception as exc:
             logger.debug("dataset metadata capture failed: %s", exc)
-        self.db.commit()
 
-        if not dataset:
-            run_logger.error(f"Benchmark {run.benchmark_name} loaded empty dataset — marking FAILED.")
-            run.status = "FAILED"
-            if retry_in_place:
-                _restore_retry_pass(run, index_mode="original")
+    def _purge_resume_tail(self, run_id: int, dataset, start_index: int,
+                           retry_in_place: bool) -> None:
+        """Drop partial/duplicate results at/after a plain resume point.
+
+        Merge-safe retry: a retry-in-place pass does NOT purge here. Its stale
+        rows are replaced atomically at flush time (_replace_retry_stale_rows),
+        so a crash/halt mid-pass can never delete an old failure before its
+        re-score exists. Only a plain resume purges; a retry pass never has
+        "stale tail" rows (its rows are exactly the ones being replaced).
+        """
+        if start_index <= 0 or retry_in_place:
+            return
+        resume_task_ids = {s.get("task_id") for s in dataset[start_index:] if s.get("task_id")}
+        if not resume_task_ids:
+            return
+        stale_results = self.db.query(Result).filter(
+            Result.run_id == run_id,
+            Result.task_id.in_(resume_task_ids),
+        ).all()
+        if stale_results:
+            logger.info(
+                f"Run {run_id} resuming from index {start_index} — "
+                f"purging {len(stale_results)} stale result(s) at/after resume point."
+            )
+            for sr in stale_results:
+                self.db.delete(sr)
             self.db.commit()
-            return None
 
-        start_index = run.current_index
-        model_name = run.model_name
-        # Expose run_id to evaluate_sample for live turn tracking (multi-turn)
-        params["_run_id"] = run_id
+    def _seed_live_stats(self, run_id: int) -> None:
+        """Seed rolling display stats from committed rows so resume keeps totals.
 
-        run_logger.info(
-            "Starting %s | model=%s | samples=%d | index=%d/%d | temp=%.2f | max_tokens=%s | quick_test=%s",
-            run.benchmark_name, model_name, len(dataset), start_index, len(dataset),
-            params.get("temperature", 0.0), params.get("max_completion_tokens"),
-            self.quick_test,
-        )
-
-        # When resuming from a midpoint, purge any partial/duplicate results at
-        # or after the resume point (e.g. a FAILED sample at current_index that
-        # would otherwise be re-scored twice).
-        #
-        # Merge-safe retry: a retry-in-place pass does NOT purge here. Its
-        # stale rows are replaced atomically at flush time (_replace_retry_stale_rows),
-        # so a crash/halt mid-pass can never delete an old failure before its
-        # re-score exists. Only a plain resume purges; a retry pass never has
-        # "stale tail" rows (its rows are exactly the ones being replaced).
-        if start_index > 0 and not retry_in_place:
-            resume_task_ids = {s.get("task_id") for s in dataset[start_index:] if s.get("task_id")}
-            if resume_task_ids:
-                stale_results = self.db.query(Result).filter(
-                    Result.run_id == run_id,
-                    Result.task_id.in_(resume_task_ids),
-                ).all()
-                if stale_results:
-                    logger.info(
-                        f"Run {run_id} resuming from index {start_index} — "
-                        f"purging {len(stale_results)} stale result(s) at/after resume point."
-                    )
-                    for sr in stale_results:
-                        self.db.delete(sr)
-                    self.db.commit()
-
-        logger.info(f"Starting benchmark {run.benchmark_name} for model {model_name} from index {start_index}/{len(dataset)}")
-        set_live_start(run_id, start_index)
-
-        # Seed the in-memory rolling display stats from already-committed
-        # rows so resume keeps absolute totals (new samples increment it).
-        # Single aggregate query (~1ms even at 10k rows); on failure poll
-        # just falls back to DB stats.
+        Single aggregate query (~1ms even at 10k rows); on failure poll just
+        falls back to DB stats.
+        """
         try:
             from sqlalchemy import func as _sa_func, case as _sa_case, cast as _sa_cast
             from sqlalchemy import Integer as _sa_Integer, Float as _sa_Float, or_ as _sa_or, not_ as _sa_not
@@ -665,6 +785,71 @@ class BaseBenchmark(ABC):
                     }
         except Exception:
             logger.debug("Live stats seeding failed for run %s", run_id, exc_info=True)
+
+    def _open_run(self, run_id: int, params: Dict[str, Any]):
+        """Load the Run row, mark RUNNING, load the dataset, purge stale resume results.
+
+        Returns (run, dataset, start_index, model_name, run_logger) or None
+        when the run row is missing or the dataset is empty (status is set
+        to FAILED in the latter case).
+        """
+        run_logger = logging.LoggerAdapter(logger, {"run_id": run_id})
+        run = self.db.query(Run).filter(Run.id == run_id).first()
+        if not run:
+            run_logger.error("Run ID not found in database.")
+            return None
+
+        # A control request may have arrived between queueing and thread start.
+        # Never resurrect a PAUSED/HALTED run here: pause has no event fallback,
+        # so overwriting the status would lose the user's command entirely.
+        if run.status in ("PAUSED", "HALTED", "FAILED", "COMPLETED"):
+            run_logger.warning("Run is %s at start — refusing to run.", run.status)
+            return None
+        if run.status != "RUNNING":
+            run.status = "RUNNING"
+            self.db.commit()
+
+        if not self._docker_preflight(run, run_id, params, run_logger):
+            return None
+
+        dataset = self.load_dataset()
+        dataset = self._retry_filter_dataset(dataset, params, run, run_logger)
+        if dataset is None:
+            return None
+
+        run.total_samples = len(dataset)
+        self._record_dataset_meta(run, dataset, params)
+        self.db.commit()
+
+        if not dataset:
+            run_logger.error(f"Benchmark {run.benchmark_name} loaded empty dataset — marking FAILED.")
+            run.status = "FAILED"
+            if bool(params.get("retry_in_place")):
+                _restore_retry_pass(run, index_mode="original")
+            self.db.commit()
+            return None
+
+        start_index = run.current_index
+        model_name = run.model_name
+        # Expose run_id to evaluate_sample for live turn tracking (multi-turn)
+        params["_run_id"] = run_id
+
+        run_logger.info(
+            "Starting %s | model=%s | samples=%d | index=%d/%d | temp=%.2f | max_tokens=%s | quick_test=%s",
+            run.benchmark_name, model_name, len(dataset), start_index, len(dataset),
+            params.get("temperature", 0.0), params.get("max_completion_tokens"),
+            self.quick_test,
+        )
+
+        # When resuming from a midpoint, purge any partial/duplicate results at
+        # or after the resume point (e.g. a FAILED sample at current_index that
+        # would otherwise be re-scored twice).
+        self._purge_resume_tail(run_id, dataset, start_index,
+                                bool(params.get("retry_in_place")))
+
+        logger.info(f"Starting benchmark {run.benchmark_name} for model {model_name} from index {start_index}/{len(dataset)}")
+        set_live_start(run_id, start_index)
+        self._seed_live_stats(run_id)
         return run, dataset, start_index, model_name, run_logger
 
     def _poll_run_status(self, run, run_logger, i: int, total: int,
@@ -937,150 +1122,46 @@ class BaseBenchmark(ABC):
         Main runner loop. Executes the benchmark sequentially, handles
         database state tracking, and listens for pause/halt commands.
         """
-        halt_ev = params.get("_halt_event")
-        # Model-queue runs pause in place (thread + loaded model stay alive);
-        # normal runs exit the thread and resume via a fresh one.
-        pause_ev = params.get("_pause_event")
-
-        def _is_halted() -> bool:
-            if halt_ev and halt_ev.is_set():
-                return True
-            return False
-
         opened = self._open_run(run_id, params)
         if opened is None:
             return
         run, dataset, start_index, model_name, run_logger = opened
 
         from backend.config import benchmark_requires_docker
-        docker_required = benchmark_requires_docker(run.benchmark_name)
-        docker_skip_streak = 0
-        docker_waits_used = 0
-
-        _batch_count = 0
-        result_buffer = []
-        consecutive_failures = 0
-        _flush_failed = False
-        # Time-based status refresh: the % 50 cadence below can lag for an
-        # hour on slow long-context samples, so also refresh when >5s stale.
-        _last_status_check = time.monotonic()
-
-        def _flush_batch(final_index):
-            nonlocal _batch_count, result_buffer, _flush_failed
-            if _flush_failed:
-                return
-            attempts = 3
-            for attempt in range(1, attempts + 1):
-                try:
-                    if result_buffer:
-                        if params.get("retry_in_place"):
-                            _replace_retry_stale_rows(
-                                self.db, run_id, [r.task_id for r in result_buffer])
-                        self.db.add_all(result_buffer)
-                    run.current_index = final_index
-                    self.db.commit()
-                    # Only a durable commit may discard the buffer: on failure
-                    # the rolled-back rows are transient again and re-addable.
-                    result_buffer = []
-                    _batch_count = 0
-                    return
-                except Exception as exc:
-                    try:
-                        self.db.rollback()
-                    except Exception:
-                        run_logger.debug("Rollback after flush failure also failed.", exc_info=True)
-                    # Contention (SQLite write lock, pool exhaustion) is
-                    # transient: retry before giving up. Data errors abort.
-                    if attempt < attempts and _is_transient_db_error(exc):
-                        run_logger.warning(
-                            "Result flush hit a transient DB error (attempt %d/%d) — retrying: %s",
-                            attempt, attempts, exc)
-                        time.sleep(0.5 * attempt)
-                        continue
-                    # The session is poisoned (e.g. the Run row was deleted
-                    # mid-flight — FK/integrity violation). Drop the local
-                    # buffer and flag the run to abort at the next loop check
-                    # instead of spamming every subsequent flush.
-                    run_logger.error(
-                        "Result flush failed at index %s after %d attempt(s) — aborting run.",
-                        final_index, attempt, exc_info=True)
-                    result_buffer = []
-                    _flush_failed = True
-                    _batch_count = 0
-                    return
-
-        def _abort_if_flush_failed() -> bool:
-            """Loop escape for a poisoned session — mirrors the _is_halted() pattern."""
-            if not _flush_failed:
-                return False
-            run_logger.error("Aborting run %s — a result flush failed earlier.", run_id)
-            try:
-                self.db.refresh(run)
-                marker = "result flush failed — see server log"
-                existing = (run.notes or "").strip()
-                if marker not in existing:
-                    run.notes = f"{existing} | {marker}" if existing else marker
-                # A control state (halt/pause) or a finished run must not be
-                # overwritten by FAILED: the user's command wins and the flush
-                # failure is recorded in notes.
-                if run.status not in ("HALTED", "PAUSED", "COMPLETED"):
-                    run.status = "FAILED"
-                self.db.commit()
-            except Exception:
-                run_logger.error("Could not record the flush failure for run %s.", run_id, exc_info=True)
-                try:
-                    self.db.rollback()
-                except Exception:
-                    pass
-            return True
-
-        def _abort_docker_unavailable(final_index):
-            """Stop a Docker-required run whose sandbox vanished mid-run.
-
-            The run ends FAILED with a docker_unavailable reason (not a
-            generic sample-failure cascade), so the batch chain skips the
-            next Docker-only benchmark and the UI can show a clear notice.
-            """
-            run_logger.error(
-                "Docker became unavailable at sample %s/%s — aborting run.",
-                final_index, len(dataset))
-            _flush_batch(final_index)
-            run.status = "FAILED"
-            params["_failure_class"] = "DockerUnavailable"
-            params["_failed_at_index"] = final_index
-            params["_docker_unavailable"] = True
-            run.set_parameters({k: v for k, v in params.items() if k != "_halt_event"})
-            self.db.commit()
+        ctx = _RunContext(
+            self, run_id, run, dataset, params, run_logger,
+            docker_required=benchmark_requires_docker(run.benchmark_name),
+        )
 
         try:
             for i in range(start_index, len(dataset)):
-                if _is_halted():
+                if ctx.is_halted():
                     run_logger.info("Halted via in-memory signal at index %d.", i)
-                    _flush_batch(i)
-                    if _abort_if_flush_failed():
+                    ctx.flush_batch(i)
+                    if ctx.abort_if_flush_failed():
                         return
                     run.status = "HALTED"
                     self.db.commit()
                     return
-                if _abort_if_flush_failed():
+                if ctx.abort_if_flush_failed():
                     return
 
-                if pause_ev is not None and pause_ev.is_set() is True:
+                if ctx.pause_ev is not None and ctx.pause_ev.is_set() is True:
                     run_logger.info("Paused in model queue at index %d — waiting to resume.", i)
-                    while pause_ev.is_set() is True and not _is_halted():
+                    while ctx.pause_ev.is_set() is True and not ctx.is_halted():
                         time.sleep(0.5)
-                    if _is_halted():
+                    if ctx.is_halted():
                         continue
                     self.db.refresh(run)
 
-                action, _last_status_check = self._poll_run_status(
-                    run, run_logger, i, len(dataset), _last_status_check,
-                    queue_paused=pause_ev is not None)
+                action, ctx.last_status_check = self._poll_run_status(
+                    run, run_logger, i, len(dataset), ctx.last_status_check,
+                    queue_paused=ctx.pause_ev is not None)
                 if action != "ok":
                     # Don't lose buffered results on pause/halt/stop: flush
                     # whatever has been evaluated before returning.
-                    _flush_batch(i)
-                    _abort_if_flush_failed()
+                    ctx.flush_batch(i)
+                    ctx.abort_if_flush_failed()
                     return
 
                 sample = dataset[i]
@@ -1103,10 +1184,10 @@ class BaseBenchmark(ABC):
                             f" error={result_data.get('error_message', '')[:80]}" if result_data.get("error_message") else "",
                         )
 
-                        if _is_halted():
+                        if ctx.is_halted():
                             run_logger.info("Halted mid-sample at index %d — discarding result.", i)
-                            _flush_batch(i)
-                            if _abort_if_flush_failed():
+                            ctx.flush_batch(i)
+                            if ctx.abort_if_flush_failed():
                                 return
                             run.status = "HALTED"
                             self.db.commit()
@@ -1121,9 +1202,6 @@ class BaseBenchmark(ABC):
                         # Docker-loss detection BEFORE recording: a skipped
                         # sample is not progress, and after a successful wait
                         # the same sample is re-run rather than left skipped.
-                        # The probe is 30s-cached, so this never pays docker
-                        # info per sample; the streak threshold catches image
-                        # loss when the daemon itself still answers.
                         skip_reason = None
                         sd = result_data.get("scoring_details")
                         if isinstance(sd, str):
@@ -1133,28 +1211,15 @@ class BaseBenchmark(ABC):
                                 sd = None
                         if isinstance(sd, dict):
                             skip_reason = sd.get("skip_reason")
-                        docker_give_up = False
-                        if docker_required and skip_reason == "docker_unavailable":
-                            docker_skip_streak += 1
-                            from backend.sandbox.docker_executor import is_docker_available_cached
-                            if (docker_skip_streak >= _MAX_DOCKER_SKIPS
-                                    or not is_docker_available_cached()):
-                                if (docker_waits_used < _MAX_DOCKER_WAITS
-                                        and self._wait_for_docker_restart(run_id, _is_halted)):
-                                    docker_waits_used += 1
-                                    docker_skip_streak = 0
-                                    run_logger.info(
-                                        "Docker recovered at sample %d/%d — re-running it.",
-                                        i + 1, len(dataset))
-                                    continue
-                                docker_give_up = True
-                        else:
-                            docker_skip_streak = 0
+                        docker_action = ctx.handle_docker_skip(skip_reason, i)
+                        if docker_action == "retry":
+                            continue
+                        docker_give_up = docker_action == "give_up"
 
                         result_record = self._result_to_record(run_id, sample, i, result_data, params)
-                        result_buffer.append(result_record)
-                        _batch_count += 1
-                        consecutive_failures = 0
+                        ctx.result_buffer.append(result_record)
+                        ctx.batch_count += 1
+                        ctx.consecutive_failures = 0
                         run.current_index = i + 1
                         set_live_progress(run_id, i + 1)
                         update_live_stats(run_id, result_data)
@@ -1180,14 +1245,14 @@ class BaseBenchmark(ABC):
                             effective_bs = 1
                         else:
                             effective_bs = _BATCH_SIZE_LARGE if len(dataset) > _BATCH_SIZE_LARGE_THRESHOLD else _BATCH_SIZE
-                        if _batch_count >= effective_bs:
-                            _flush_batch(i + 1)
-                            if _abort_if_flush_failed():
+                        if ctx.batch_count >= effective_bs:
+                            ctx.flush_batch(i + 1)
+                            if ctx.abort_if_flush_failed():
                                 return
                         if docker_give_up:
                             # The skipped sample stays recorded (retry-failed
                             # --only-skipped can recover it) before aborting.
-                            _abort_docker_unavailable(i + 1)
+                            ctx.abort_docker_unavailable(i + 1)
                             return
                         break
 
@@ -1202,29 +1267,29 @@ class BaseBenchmark(ABC):
                             sandbox_lost = isinstance(exc, SandboxUnavailableError)
                         except Exception:
                             sandbox_lost = False
-                        if docker_required and sandbox_lost:
-                            if (docker_waits_used < _MAX_DOCKER_WAITS
-                                    and self._wait_for_docker_restart(run_id, _is_halted)):
-                                docker_waits_used += 1
+                        if ctx.docker_required and sandbox_lost:
+                            if (ctx.docker_waits_used < _MAX_DOCKER_WAITS
+                                    and self._wait_for_docker_restart(run_id, ctx.is_halted)):
+                                ctx.docker_waits_used += 1
                                 run_logger.info(
                                     "Docker recovered at sample %d/%d — re-running it.",
                                     i + 1, len(dataset))
                                 continue
                             outcome = self._store_sample_failure(
-                                run_id, run, sample, i, exc, run_logger, _flush_batch, params)
+                                run_id, run, sample, i, exc, run_logger, ctx.flush_batch, params)
                             if outcome == "aborted":
                                 return
-                            _abort_docker_unavailable(i + 1)
+                            ctx.abort_docker_unavailable(i + 1)
                             return
                         outcome = self._store_sample_failure(
-                            run_id, run, sample, i, exc, run_logger, _flush_batch, params)
+                            run_id, run, sample, i, exc, run_logger, ctx.flush_batch, params)
                         if outcome == "aborted":
                             return
-                        consecutive_failures += 1
-                        if consecutive_failures >= _MAX_CONSECUTIVE_FAILURES:
-                            run_logger.error("Aborted — %d consecutive sample failures.", consecutive_failures)
-                            _flush_batch(i + 1)
-                            if _abort_if_flush_failed():
+                        ctx.consecutive_failures += 1
+                        if ctx.consecutive_failures >= _MAX_CONSECUTIVE_FAILURES:
+                            run_logger.error("Aborted — %d consecutive sample failures.", ctx.consecutive_failures)
+                            ctx.flush_batch(i + 1)
+                            if ctx.abort_if_flush_failed():
                                 return
                             run.status = "FAILED"
                             params["_failure_class"] = "ConsecutiveSampleFailures"
@@ -1235,8 +1300,8 @@ class BaseBenchmark(ABC):
                             return
                         break
 
-            _flush_batch(len(dataset))
-            if _abort_if_flush_failed():
+            ctx.flush_batch(len(dataset))
+            if ctx.abort_if_flush_failed():
                 return
             run.status = "COMPLETED"
             self.db.commit()

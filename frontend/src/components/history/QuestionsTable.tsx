@@ -4,7 +4,7 @@ import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { accuracyTone, intMetric, pctTone, sampleTokens } from './format'
 
-export interface SampleGroup {
+interface SampleGroup {
   name: string
   rows: api.RunSample[]
   correct: number
@@ -12,10 +12,10 @@ export interface SampleGroup {
   pct: number
 }
 
-export type SampleSortCol = 'task' | 'result' | 'ttft' | 'tps' | 'tokens' | 'elapsed'
+type SampleSortCol = 'task' | 'result' | 'ttft' | 'tps' | 'tokens' | 'elapsed'
 export interface SampleSort { col: SampleSortCol; dir: 'asc' | 'desc' }
 
-export interface QuestionsTableProps {
+interface QuestionsTableProps {
   runDetails: api.RunDetails
   sampleGroups: SampleGroup[]
   visibleSampleGroups: SampleGroup[]

@@ -1,11 +1,11 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
-import { authLogin, authStatus } from '@/lib/api';
+import { authLogin, authStatus, getLanToken, setLanToken } from '@/lib/api';
 import { LoadingScreen } from '@/components/ui/loading-state';
 import { Spinner } from '@/components/ui/spinner';
 
 /** Broadcast a LAN logout so tabs drop secrets they keep in memory only
  *  (e.g. the leaderboard sync key). No raw secret travels with the event. */
-export function clearLanHeldSecrets() {
+function clearLanHeldSecrets() {
   if (typeof window === 'undefined') return;
   window.dispatchEvent(new CustomEvent('benchmax:lan-logout'));
 }
@@ -29,7 +29,7 @@ export default function LanLoginGate({ children }: { children: ReactNode }) {
     setError('');
     try {
       const s = await authStatus();
-      try { lanTokenSeenRef.current = !!localStorage.getItem('bm_lan_token') } catch { /* storage unavailable */ }
+      lanTokenSeenRef.current = !!getLanToken()
       if (!s.lan_required || s.authenticated) {
         setGate({ kind: 'open' });
       } else {
@@ -55,17 +55,15 @@ export default function LanLoginGate({ children }: { children: ReactNode }) {
     void check();
   }, [check]);
 
-  // Settings' "Log out of this browser" removes bm_lan_token without
+  // Settings' "Log out of this browser" removes the LAN token without
   // re-rendering this gate. Detect that removal and lock + clear held secrets.
   useEffect(() => {
     const id = setInterval(() => {
-      try {
-        if (lanTokenSeenRef.current && !localStorage.getItem('bm_lan_token')) {
-          lanTokenSeenRef.current = false;
-          clearLanHeldSecrets();
-          void check();
-        }
-      } catch { /* storage unavailable — nothing to watch */ }
+      if (lanTokenSeenRef.current && !getLanToken()) {
+        lanTokenSeenRef.current = false;
+        clearLanHeldSecrets();
+        void check();
+      }
     }, 1000);
     return () => clearInterval(id);
   }, [check]);
@@ -76,12 +74,8 @@ export default function LanLoginGate({ children }: { children: ReactNode }) {
     setError('');
     try {
       const res = await authLogin(password);
-      try {
-        localStorage.setItem('bm_lan_token', res.token);
-        lanTokenSeenRef.current = true;
-      } catch {
-        /* storage unavailable — still unlock for this session */
-      }
+      setLanToken(res.token);
+      lanTokenSeenRef.current = true;
       setGate({ kind: 'open' });
     } catch (e) {
       setError(e instanceof Error && e.message.includes('HTTP 401') ? 'Wrong password — try again.' : 'Login failed — try again.');

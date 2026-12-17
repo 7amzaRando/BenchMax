@@ -227,7 +227,7 @@ in the Run tab under the **Custom** category without a server restart.
 
 ## CLI Reference
 
-`cli.py` wraps every endpoint — 63 commands for scripting and agent automation:
+`cli.py` wraps every endpoint — 64 commands for scripting and agent automation:
 
 ```powershell
 py cli.py serve                                            # Start the server (auto-starts if not running)
@@ -244,7 +244,7 @@ py cli.py results --run-id 1 --json                        # Results as JSON
 | `shutdown` | Stop the server |
 | `version` | Show CLI version |
 | `connect --url URL` | Connect to LM Studio / API |
-| `benchmarks` | List all 36 benchmarks |
+| `benchmarks` | List all 39 benchmarks |
 | `datasets` | Show dataset install status |
 | `install-dataset NAME` | Install a benchmark dataset |
 | `install-all` | Install all missing datasets |

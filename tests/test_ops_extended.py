@@ -26,12 +26,16 @@ def _seed_run(status="RUNNING", benchmark="MMLU-Pro", model="m", total=5, index=
 class TestPauseHalt:
     def test_pause_not_found(self):
         from backend.operations import pause_run
-        assert pause_run(999999999) == "Run not found."
+        from backend.ops.errors import RunNotFoundError
+        with pytest.raises(RunNotFoundError):
+            pause_run(999999999)
 
     def test_pause_wrong_status(self):
         from backend.operations import pause_run
+        from backend.ops.errors import RunStateError
         rid = _seed_run(status="COMPLETED")
-        assert "Cannot pause" in pause_run(rid)
+        with pytest.raises(RunStateError, match="Cannot pause"):
+            pause_run(rid)
 
     def test_pause_happy_path(self):
         from backend.operations import pause_run
@@ -43,7 +47,9 @@ class TestPauseHalt:
 
     def test_halt_not_found(self):
         from backend.operations import halt_run
-        assert halt_run(999999999) == "Run not found."
+        from backend.ops.errors import RunNotFoundError
+        with pytest.raises(RunNotFoundError):
+            halt_run(999999999)
 
     def test_halt_happy_path(self):
         from backend.operations import halt_run
@@ -57,17 +63,23 @@ class TestPauseHalt:
 class TestResumeGuards:
     def test_not_found(self):
         from backend.operations import resume_run
-        assert resume_run(999999999) == "Run not found."
+        from backend.ops.errors import RunNotFoundError
+        with pytest.raises(RunNotFoundError):
+            resume_run(999999999)
 
     def test_completed_refused(self):
         from backend.operations import resume_run
+        from backend.ops.errors import RunStateError
         rid = _seed_run(status="COMPLETED")
-        assert "already COMPLETED" in resume_run(rid)
+        with pytest.raises(RunStateError, match="already COMPLETED"):
+            resume_run(rid)
 
     def test_running_refused(self):
         from backend.operations import resume_run
+        from backend.ops.errors import RunStateError
         rid = _seed_run(status="RUNNING")
-        assert "currently RUNNING" in resume_run(rid)
+        with pytest.raises(RunStateError, match="currently RUNNING"):
+            resume_run(rid)
 
     def test_paused_resumes_with_mocked_thread(self):
         from backend.operations import resume_run
@@ -332,14 +344,14 @@ class TestExportBranches:
 class TestDatasetInstallPaths:
     def test_install_unknown_dataset_errors_without_network(self):
         """Unknown benchmark name errors out before any subprocess/network call."""
-        from backend.ops import datasets as dsmod
+        from backend.ops import dataset_install as dsmod
         with patch.object(dsmod.subprocess, "run",
                           side_effect=AssertionError("must not hit subprocess")):
             msg = asyncio.run(dsmod.install_dataset("NoSuchBench"))
         assert "No dataset entry" in msg
 
     def test_hf_token_roundtrip(self, tmp_path):
-        from backend.ops import datasets as dsmod
+        from backend.ops import dataset_install as dsmod
         fake = tmp_path / ".hf_token"
         with patch.object(dsmod, "HF_TOKEN_FILE", fake):
             assert dsmod._save_hf_token("tok123") == "Token saved."

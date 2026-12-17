@@ -1,5 +1,6 @@
 import { memo, useState } from 'react'
 import { useAppSelector } from '@/lib/context'
+import { errorMessage } from '@/lib/utils'
 import * as api from '@/lib/api'
 import { Button } from '@/components/ui/button'
 import { useToast } from '@/components/ui/toast-provider'
@@ -34,10 +35,10 @@ export default memo(function RunStatusStrip({ runId }: { runId: number }) {
         description: r.status,
         variant: 'success',
       })
-    } catch (e: any) {
+    } catch (e) {
       toast({
         title: paused ? 'Resume failed' : 'Pause failed',
-        description: e?.message || 'Unexpected error',
+        description: errorMessage(e),
         variant: 'error',
       })
     } finally {

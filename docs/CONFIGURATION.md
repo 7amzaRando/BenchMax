@@ -17,7 +17,11 @@ Without the frontend build, the API endpoints work but the browser UI will not l
 | `BENCHMAX_HOST` | `127.0.0.1` | Host for `run.bat` (set to `0.0.0.0` for LAN access) |
 | `BENCHMAX_PORT` | `8000` | Port for `run.bat` |
 | `BENCHMAX_RELOAD` | `0` | Set to `1` to opt into the `run.bat` dev reloader |
-| `BENCHMAX_TRUST_PROXY` | (unset) | Set to `1` only behind a reverse proxy: trusts `X-Forwarded-For` for the login limiter's client IP (otherwise the direct peer address is used) |
+| `BENCHMAX_TRUST_PROXY` | (unset) | Set to `1` only behind a reverse proxy: trusts `X-Forwarded-For` for the client address (LAN gate + login limiter), using the rightmost hop. Without it, requests carrying forwarding headers are treated as non-loopback (fail closed). See **Reverse proxy** below |
+| `BENCHMAX_FRONTEND_DIR` | (auto) | Override the built-frontend directory served at `/`. Default: PyInstaller bundle or `frontend/dist` in the checkout |
+| `BENCHMAX_WORKERS` / `WEB_CONCURRENCY` | `1` | Must stay `1`: run/batch/queue/halt state is process-local. Any value > 1 (or `--workers N`) refuses to start |
+| `BENCHMAX_TOKEN` | (unset) | Bearer token the MCP client (`mcp_server.py`) sends when connecting to a LAN-protected server |
+| `BIGCODEBENCH_TIMEOUT_PER_TASK` | `241` | Per-task timeout (seconds) for BigCodeBench sample execution |
 | `HF_TOKEN` / `records/.hf_token` | (none) | HuggingFace token for gated datasets — set via `POST /api/hf-token` or `py cli.py hf-token --token` |
 | `LOCALAPPDATA` | (Windows) `%LOCALAPPDATA%\BenchMax` | DB/config storage in .exe builds (`records/benchmax.db`) |
 | `BENCHMAX_LOG_LEVEL` | `INFO` | Log level for `backend/logging_setup.py` (`DEBUG`/`INFO`/`WARNING`) |
@@ -47,7 +51,17 @@ Notes:
 - The password is stored as a one-way hash in `records/.lan_password` (never plaintext). Changing it logs out all LAN sessions immediately.
 - Forgot the password? Stop the server, delete `records/.lan_password`, start it again, and run `py cli.py set-password` to choose a new one.
 - Only share on networks you trust (home WiFi). The connection is plain HTTP — the password keeps strangers out, but don't expose it to the internet.
-- Shutting down over the network requires the admin token (printed once in the server startup output). The empty-token shortcut is loopback-only and is rejected from LAN clients and from cross-origin browser pages; a LAN visitor gets HTTP 401.
+- Shutting down over the network requires the admin token (written to `records/.admin_token` on LAN-bound servers, masked in the startup log). The empty-token shortcut is loopback-only and is rejected from LAN clients and from cross-origin browser pages; a LAN visitor gets HTTP 401.
+
+### Reverse proxy
+
+If you put BenchMax behind nginx/Caddy/Traefik, every request reaches the app from the proxy's loopback address, so the "loopback = trusted" rule would bypass the LAN login unless the proxy is declared:
+
+- Set `BENCHMAX_TRUST_PROXY=1` **only when BenchMax is reachable exclusively through the proxy** (bind it to `127.0.0.1` and let the proxy be the only entry point). The trusted client address is then the rightmost `X-Forwarded-For` hop.
+- The proxy must set or append `X-Forwarded-For` itself (`proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;` in nginx). Never pass a client-supplied header through untouched.
+- Forwarding headers from an untrusted source are ignored and the request is treated as non-loopback (fail closed) when `BENCHMAX_TRUST_PROXY` is unset.
+- With the proxy trusted, cross-site POSTs are still rejected by the CSRF check (Origin / Sec-Fetch-Site), so the browser UI must be served from the same origin as the API.
+- The proxy should also forward `Host` unchanged so the Host allowlist keeps working.
 
 ## Concurrency & single-process
 

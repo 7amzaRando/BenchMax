@@ -1,6 +1,6 @@
 import { Button } from '@/components/ui/button'
 
-export interface PendingDeleteBarProps {
+interface PendingDeleteBarProps {
   kind: 'single' | 'bulk' | 'clear'
   count: number
   seconds: number

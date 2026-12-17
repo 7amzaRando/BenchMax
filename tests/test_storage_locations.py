@@ -123,9 +123,9 @@ def test_open_folder_uses_allowlisted_directory(tmp_path, monkeypatch):
     root = tmp_path / "appdata"
     (root / "records").mkdir(parents=True)
     monkeypatch.setattr(paths, "ROOT", root)
-    monkeypatch.setattr(api_mod, "sys", SimpleNamespace(platform="win32"))
     opened = []
-    monkeypatch.setattr(api_mod.os, "startfile", lambda p: opened.append(p), raising=False)
+    # The OS launch itself lives in backend.ops.shell; the router only wires it.
+    monkeypatch.setattr(api_mod, "open_folder", lambda p: opened.append(str(p)))
 
     class Req:
         client = SimpleNamespace(host="127.0.0.1")

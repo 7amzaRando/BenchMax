@@ -1,7 +1,7 @@
 import { memo } from 'react'
 import { useAppDispatch, useAppSelector } from '@/lib/context'
 import { Zap, Play, Activity, BarChart3, Trophy, Settings as SettingsIcon } from '@/components/ui/icons'
-import { APP_VERSION, BENCHMARK_COUNT } from '@/lib/version'
+import { APP_VERSION } from '@/lib/version'
 
 type NavItem = { id: string; label: string; desc: string; icon: React.ReactNode; kbd: string }
 
@@ -122,6 +122,7 @@ export default memo(function Sidebar({ open, onClose }: { open: boolean; onClose
   const dispatch = useAppDispatch()
   const activeTab = useAppSelector(s => s.activeTab)
   const isConnected = useAppSelector(s => s.connection.connected)
+  const benchmarkCount = useAppSelector(s => s.benchmarkCount)
   const isRunning = useAppSelector(s =>
     !!s.runStatus?.run_progress?.status_md?.includes('RUNNING') || s.activeRunId !== null || s.activeBatchId !== null)
 
@@ -140,7 +141,7 @@ export default memo(function Sidebar({ open, onClose }: { open: boolean; onClose
           </div>
           <div className="min-w-0 flex-1">
             <div className="font-display font-bold text-[15px] leading-none tracking-tight">BenchMax</div>
-            <div className="text-[11px] text-muted-foreground font-mono leading-none mt-1">v{APP_VERSION} · {BENCHMARK_COUNT} benchmarks</div>
+            <div className="text-[11px] text-muted-foreground font-mono leading-none mt-1">v{APP_VERSION} · {benchmarkCount ?? '…'} benchmarks</div>
           </div>
           <button onClick={onClose} className="p-1.5 rounded-md hover:bg-muted text-muted-foreground" aria-label="Close navigation">
             <svg width={16} height={16} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.75}><path d="M18 6L6 18M6 6l12 12" /></svg>

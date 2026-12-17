@@ -1,6 +1,8 @@
 @echo off
+setlocal
 chcp 65001 >nul
 title BenchMax - Local LLM Benchmarker
+cd /d "%~dp0"
 echo.
 echo ========================================
 echo   BenchMax - Local LLM Benchmarker
@@ -17,11 +19,8 @@ if not exist "%~dp0.venv\Scripts\uvicorn.exe" (
     exit /b 1
 )
 
-set "BENCHMAX_HOST=%BENCHMAX_HOST%"
 if "%BENCHMAX_HOST%"=="" set "BENCHMAX_HOST=127.0.0.1"
-set "BENCHMAX_PORT=%BENCHMAX_PORT%"
 if "%BENCHMAX_PORT%"=="" set "BENCHMAX_PORT=8000"
-set "BENCHMAX_RELOAD=%BENCHMAX_RELOAD%"
 if "%BENCHMAX_RELOAD%"=="" set "BENCHMAX_RELOAD=0"
 
 if "%BENCHMAX_RELOAD%"=="1" (

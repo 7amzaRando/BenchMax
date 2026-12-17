@@ -495,6 +495,42 @@ export const benchmarks: Benchmark[] = [
     tags: ['tool-use', 'multi-call', 'planning'],
     docker: false,
   },
+  {
+    slug: 'epoch-chess-puzzles',
+    name: 'Epoch Chess Puzzles',
+    subtitle: 'Best-move chess puzzles',
+    category: 'reasoning',
+    samples: 100,
+    description: '100 chess positions from Epoch AI, given as FEN strings. The model plays the side to move and must name the best move; it is graded against Stockfish\'s choice.',
+    scoring: 'Exact move in UCI, or SAN/UCI variants normalized with python-chess',
+    source: 'Epoch AI (chess-puzzles-mirror)',
+    tags: ['reasoning', 'chess', 'best-move'],
+    docker: false,
+  },
+  {
+    slug: 'mast-sct',
+    name: 'MAST SCT',
+    subtitle: 'Clinical judgment under uncertainty',
+    category: 'knowledge',
+    samples: 174,
+    description: 'Script Concordance Test items from the MAST suite: a clinical scenario, a hypothesis and new information; the model rates how the information changes the likelihood on a -2..+2 scale. Scored against expert-panel distributions.',
+    scoring: 'Deterministic expert-distribution alignment (0-1); no LLM judge',
+    source: 'ARISE Network / MAST',
+    tags: ['medical', 'clinical-reasoning', 'expert-consensus'],
+    docker: false,
+  },
+  {
+    slug: 'osworld-g',
+    name: 'OSWorld-G',
+    subtitle: 'GUI grounding on real desktop screenshots',
+    category: 'vision',
+    samples: 510,
+    description: 'Desktop screenshots from OSWorld rollouts (720p/1080p) with an instruction naming a UI element. The model must point at it; 32 UI element types across text matching, element recognition, layout, fine-grained manipulation and refusal (the 54 refusal items are not in the public mirror).',
+    scoring: 'Click point must fall inside the annotated bbox/polygon',
+    source: 'XLANG Lab, HKU (xlang-ai/OSWorld-G)',
+    tags: ['gui-grounding', 'computer-use', 'vision', 'desktop'],
+    docker: false,
+  },
 ]
 
 export function getBenchmarkBySlug(slug: string): Benchmark | undefined {
@@ -512,9 +548,9 @@ export const ALL_CATEGORIES: BenchmarkCategory[] = [
 ]
 
 // factual aggregates: use these across the site
-export const TOTAL_BENCHMARKS = benchmarks.length // 35 (backend truth: BENCHMARKS in backend/config.py)
-export const TOTAL_SAMPLES = benchmarks.reduce((s, b) => s + b.samples, 0) // 42,797 exact
-// Rounded for display ("40k" reads better than "42,797")
+export const TOTAL_BENCHMARKS = benchmarks.length // 39 (backend truth: BENCHMARKS in backend/config.py)
+export const TOTAL_SAMPLES = benchmarks.reduce((s, b) => s + b.samples, 0) // 43,521 exact
+// Rounded for display ("40k" reads better than "43,521")
 export const TOTAL_SAMPLES_DISPLAY = `${Math.round(TOTAL_SAMPLES / 10000) * 10}k` // "40k"
 export const DOCKER_BENCHMARKS = benchmarks.filter(b => b.docker).length // 7 (backend truth: DOCKER_BENCHMARKS)
 // Backend truth: LiveBench coding subset and CRUXEval input-generation need Docker (config.py "docker_partial")

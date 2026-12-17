@@ -9,6 +9,12 @@ import threading
 import time
 from typing import Any, Dict
 
+from backend.ops.json_fields import is_skipped_details
+from backend.ops.stats_common import (
+    GRADED, accuracy_pct, average_from_sums, average_tokens, classify_row,
+    median_tokens_sorted,
+)
+
 MAX_HISTORY_LEN = 300
 telemetry_history: list[dict] = []
 _active_batch_id: str | None = None
@@ -195,19 +201,42 @@ def _blank_live_stats() -> Dict[str, Any]:
         "prompt_tps_sum": 0.0, "prompt_tps_n": 0,
         "think_tk": 0, "resp_tk": 0, "total_tk": 0,
         "tk_list": [],
+        # Anti-loop tally, folded in as samples land so /api/poll never has
+        # to re-scan Result rows every tick. "aborted_tokens" is the generated
+        # token count of aborted samples; tokens saved is derived against the
+        # run's token budget at read time (see ops/stats._anti_loop_for_poll).
+        "rejected": 0, "aborted_tokens": 0,
     }
+
+
+def _anti_loop_triggered(result_data: Dict[str, Any]) -> bool:
+    """True when this sample's result came from an anti-loop abort."""
+    sd = result_data.get("scoring_details")
+    if isinstance(sd, dict) and sd.get("repetition"):
+        return True
+    meta = result_data.get("_sample_meta")
+    if isinstance(meta, dict):
+        anti = meta.get("anti_loop")
+        if isinstance(anti, dict) and anti.get("triggered"):
+            return True
+    return str(result_data.get("error_message") or "").startswith("Repetition detected")
 
 
 def update_live_stats(run_id: int, result_data: Dict[str, Any]) -> None:
     """Fold one sample's result into the in-memory rolling stats."""
     sd = result_data.get("scoring_details") or {}
-    if isinstance(sd, dict) and sd.get("skipped"):
-        return  # skipped (no Docker) is not a graded sample
+    # R1 (stats_common): skipped (no Docker) is not a graded sample and the
+    # composite rollup pseudo-rows are not samples either. Neither may enter
+    # the live counters (a skipped row must not even create a live slot).
+    if classify_row(result_data.get("task_id"),
+                    skipped=is_skipped_details(sd)) != GRADED:
+        return
     tps = float(result_data.get("tps", 0.0) or 0.0)
     ttft = float(result_data.get("ttft", 0.0) or 0.0)
     prompt_tokens = int(result_data.get("prompt_tokens", 0) or 0)
     think = int(result_data.get("thinking_tokens", 0) or 0)
     resp = int(result_data.get("response_tokens", 0) or 0)
+    aborted = _anti_loop_triggered(result_data)
     with _live_stats_lock:
         s = _live_stats.get(run_id)
         if s is None:
@@ -228,10 +257,31 @@ def update_live_stats(run_id: int, result_data: Dict[str, Any]) -> None:
         s["think_tk"] += think
         s["resp_tk"] += resp
         s["total_tk"] += think + resp
+        if aborted:
+            s["rejected"] = int(s.get("rejected", 0)) + 1
+            s["aborted_tokens"] = int(s.get("aborted_tokens", 0)) + think + resp
         # Sorted insert keeps the median O(1) on every poll instead of
         # re-sorting the whole list each time (bisect.insort is O(n) memmove
         # but no comparison sort; n is the run's sample count).
         bisect.insort(s["tk_list"], think + resp)
+
+
+def seed_live_anti_loop(run_id: int, rejected: int, tokens_saved: int, max_tokens: int) -> bool:
+    """Seed the live anti-loop tally once from the SQL aggregate.
+
+    Resume/legacy snapshots are seeded from committed Result rows and do not
+    carry the tally. Deriving ``aborted_tokens = rejected*max_tokens -
+    tokens_saved`` makes the next derived tokens-saved equal to the aggregate
+    just computed, then new aborts accumulate on top. No-op when the tally is
+    already tracked (never double-seed).
+    """
+    with _live_stats_lock:
+        s = _live_stats.get(run_id)
+        if s is None or "rejected" in s:
+            return False
+        s["rejected"] = int(rejected)
+        s["aborted_tokens"] = max(0, int(rejected) * int(max_tokens) - int(tokens_saved))
+        return True
 
 
 def set_live_stats(run_id: int, snapshot: Dict[str, Any]) -> None:
@@ -261,33 +311,29 @@ def clear_all_live_stats() -> None:
 
 
 def live_stats_to_display(s: Dict[str, Any]) -> Dict[str, Any]:
-    """Shape a live-stats snapshot like the stats dicts poll() renders."""
+    """Shape a live-stats snapshot like the stats dicts poll() renders.
+
+    Applies the canonical aggregation rules (backend/ops/stats_common.py) so the
+    live view rounds exactly like the final SQL/row aggregates.
+    """
     total = int(s["total"])
     correct = int(s["correct"])
-    avg_tps = round(s["tps_sum"] / s["tps_n"], 1) if s["tps_n"] else 0.0
-    avg_ttft = round(s["ttft_sum"] / s["ttft_n"], 1) if s["ttft_n"] else 0.0
-    avg_prompt_tps = round(s["prompt_tps_sum"] / s["prompt_tps_n"], 1) if s["prompt_tps_n"] else 0.0
-    tk_list = s.get("tk_list") or []
-    # tk_list is kept sorted by record_live_result/set_live_stats → median O(1).
-    if tk_list:
-        n = len(tk_list)
-        mid = n // 2
-        median = float(tk_list[mid]) if n % 2 else (tk_list[mid - 1] + tk_list[mid]) / 2
-    else:
-        median = 0.0
     return {
-        "avg_tps": avg_tps,
-        "avg_ttft": avg_ttft,
-        "avg_prompt_tps": avg_prompt_tps,
-        # 2 decimals: a score of 67.69 must not display as 67.7.
-        "accuracy": round(correct / total * 100, 2) if total else 0.0,
+        "avg_tps": average_from_sums(s["tps_sum"], s["tps_n"]),
+        "avg_ttft": average_from_sums(s["ttft_sum"], s["ttft_n"]),
+        "avg_prompt_tps": average_from_sums(s["prompt_tps_sum"], s["prompt_tps_n"]),
+        "accuracy": accuracy_pct(correct, total),
         "correct": correct,
         "total": total,
         "total_tk": int(s["total_tk"]),
         "think_tk": int(s["think_tk"]),
         "resp_tk": int(s["resp_tk"]),
-        "avg_tokens": round(s["total_tk"] / total, 1) if total else 0,
-        "median_tokens": round(median, 1),
+        "avg_tokens": average_tokens(int(s["total_tk"]), total),
+        # tk_list is kept sorted by update_live_stats/set_live_stats → O(1) median.
+        "median_tokens": median_tokens_sorted(s.get("tk_list") or []),
+        # Skipped rows never enter the live fold, so the live view cannot
+        # report them (see INTENTIONAL_DIVERGENCES in stats_common).
+        "skipped": 0,
         # Shape placeholders matching _compute_batch_stats_sql() so mixed-shape
         # consumers can't KeyError (raw values are not retained in rolling form).
         "tps_vals": [], "ttft_vals": [], "prompt_tps_vals": [],

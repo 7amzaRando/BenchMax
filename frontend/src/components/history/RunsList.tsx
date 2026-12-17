@@ -8,7 +8,7 @@ import { accuracyTone } from './format'
 export const PAGE_SIZE = 25
 const RESUMMABLE = ['PAUSED', 'HALTED', 'ERROR']
 
-export interface RunsListNotes {
+interface RunsListNotes {
   editingId: number | null
   value: string
   saving: boolean
@@ -18,7 +18,7 @@ export interface RunsListNotes {
   onCancel: () => void
 }
 
-export interface RunsListProps {
+interface RunsListProps {
   runs: HistoryEntry[]
   totalRuns: number
   selectedIds: Set<number>

@@ -1,11 +1,13 @@
-"""Business-logic facade (thin re-export layer over backend/ops/*).
+"""Legacy-compatibility re-export layer over backend/ops/* (a subset, not a complete facade).
 
 Why: operations.py grew into a ~3,300-line god module holding every domain
 (run lifecycle, stats, reads, exports, datasets). The implementation now lives
-in focused modules under backend/ops/; this file re-exports every public and
-private name so existing imports (``from backend.operations import X`` in
-api.py, tests, scripts) keep working unchanged. New code should import from
-``backend.ops.<domain>`` directly.
+in focused modules under backend/ops/. This file keeps the long-standing
+``from backend.operations import X`` imports working for the names that
+historical callers (api.py, tests, scripts) actually use, plus the shared
+mutable state objects. It deliberately does NOT mirror every public name in
+backend/ops/*: many newer ops functions are only available from their domain
+module. New code should import from ``backend.ops.<domain>`` directly.
 """
 
 import logging

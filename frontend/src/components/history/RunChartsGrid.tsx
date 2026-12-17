@@ -5,7 +5,7 @@ import ChartEmpty from '@/components/ui/chart-empty'
 import { REDUCED_MOTION } from '@/lib/motion'
 import { BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer, Cell, ReferenceLine } from 'recharts'
 
-export interface RunChartsGridProps {
+interface RunChartsGridProps {
   runDetails: api.RunDetails
   tokenStats: { avgTotal: number; avgThink: number; avgResp: number }
   ttftAvg: number

@@ -167,6 +167,37 @@ class TestPollAntiLoop:
             set_active_batch(None)
         assert result["anti_loop"]["rejected"] == 2
 
+    def test_poll_uses_live_tally_without_rescanning_rows(self, monkeypatch):
+        """The 3s poll must read the in-memory tally, not re-scan Result rows."""
+        from backend.database import Run, get_db
+        from backend.ops import state
+        from backend.ops.stats import _anti_loop_for_poll
+
+        rid = _make_run(status="RUNNING", params={"max_completion_tokens": 100})
+        # Two aborted samples (30 and 70 generated tokens) + one normal sample.
+        for think, resp in ((20, 10), (50, 20)):
+            state.update_live_stats(rid, {
+                "scoring_details": {},
+                "thinking_tokens": think, "response_tokens": resp,
+                "_sample_meta": {"anti_loop": {"triggered": True}},
+            })
+        state.update_live_stats(rid, {"scoring_details": {},
+                                      "thinking_tokens": 5, "response_tokens": 5})
+
+        def _boom(*args, **kwargs):
+            raise AssertionError("live tally must not scan Result rows")
+
+        monkeypatch.setattr("backend.ops.stats.compute_anti_loop_aggregate", _boom)
+        try:
+            with get_db() as db:
+                run = db.query(Run).filter(Run.id == rid).first()
+                out = _anti_loop_for_poll(run, db)
+        finally:
+            state.clear_live_stats(rid)
+        assert out["rejected"] == 2
+        # Two aborts at a 100-token budget, 100 tokens actually generated.
+        assert out["tokens_saved"] == 2 * 100 - 100
+
 
 class TestRunDetailsAntiLoop:
     @pytest.fixture

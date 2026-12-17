@@ -432,7 +432,7 @@ class TestSupportRegistry:
         from backend.ops.bench import BENCHMARK_CLASSES
         unexpected = [name for name in BENCHMARK_CLASSES
                       if rescore.rescore_support(name)["mode"] == "unsupported"
-                      and name not in ("MMMU-Pro", "Tau3-Airline",
+                      and name not in ("MMMU-Pro", "OSWorld-G", "Tau3-Airline",
                                        "Aider Polyglot (Native)")]
         assert unexpected == []
 
