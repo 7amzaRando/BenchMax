@@ -98,12 +98,16 @@ class TestCommands:
         assert "--num-tests" not in inner_benchmark_command(self._cfg(tmp_path, num_tests=-1))
 
     def test_docker_command(self, tmp_path):
-        cmd = docker_run_command(self._cfg(tmp_path))
+        cmd = docker_run_command(
+            self._cfg(tmp_path), network="benchmax_test_net",
+            base_url="http://benchmax_test_sidecar:1234/v1")
         joined = " ".join(cmd)
         assert cmd[:3] == ["docker", "run", "--rm"]
-        assert "--add-host host.docker.internal:host-gateway" in joined
+        # No route to the host: internal network + sidecar only.
+        assert "--network benchmax_test_net" in joined
+        assert "--add-host" not in joined
         assert "--memory 12g" in joined
-        assert "OPENAI_API_BASE=http://host.docker.internal:1234/v1" in joined
+        assert "OPENAI_API_BASE=http://benchmax_test_sidecar:1234/v1" in joined
         assert "OPENAI_API_KEY=dummy" in joined
         assert "AIDER_DOCKER=1" in joined
         assert "AIDER_BENCHMARK_DIR=/benchmarks" in joined
@@ -113,7 +117,9 @@ class TestCommands:
         assert cmd[-3:-1] == ["bash", "-c"]
 
     def test_memory_override(self, tmp_path):
-        assert "--memory 8g" in " ".join(docker_run_command(self._cfg(tmp_path, memory="8g")))
+        cmd = docker_run_command(self._cfg(tmp_path, memory="8g"),
+                                 network="n", base_url="http://sc:1234/v1")
+        assert "--memory 8g" in " ".join(cmd)
 
 
 class TestContainerBaseUrl:

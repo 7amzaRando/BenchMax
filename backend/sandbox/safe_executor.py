@@ -390,27 +390,29 @@ def check_correctness_cruxeval(code, args, output, timeout=3.0) -> Dict[str, Any
             "sandbox": _sandbox_meta()}
 
 
-def check_correctness_aider(sample, edited_code, timeout=300) -> Dict[str, Any]:
+def check_correctness_aider(sample, edited_code, timeout=300,
+                            allow_network: bool = False) -> Dict[str, Any]:
     """Run an Aider Polyglot sample's tests in the sandbox container.
 
     Docker-only: all code execution runs in the benchmax-sandbox container.
     If Docker is unavailable or the daemon is not running, the benchmark fails
     with a clear error.
 
-    Samples whose bundled Cargo.toml needs crates.io are skipped (never given
-    network egress): granting a bridge interface to model-generated code would
-    expose the host/LAN. The benchmark also checks this before spending model
-    tokens; this guard covers any other caller of this function.
+    ``allow_network`` is only for samples whose own manifest needs crates.io.
+    It never grants a route to the host/LAN: the container runs on an internal
+    Docker network behind a proxy that allows public addresses only. A caller
+    that leaves it False on such a sample gets a clean ``network_dependency``
+    skip instead of a cryptic cargo fetch failure.
     """
-    if aider_sample_needs_network(sample):
+    if aider_sample_needs_network(sample) and not allow_network:
         logger.warning(
-            "Aider %s: skipped — grading needs external crates but all grading "
-            "runs with --network none", sample.get("source_path", "?"),
+            "Aider %s: skipped - grading needs external crates but network "
+            "was not allowed for this sample", sample.get("source_path", "?"),
         )
         return {
             "success": False, "stdout": "", "stderr": "",
-            "error": ("Skipped: network_dependency — sample requires crates.io "
-                      "but grading runs with --network none"),
+            "error": ("Skipped: network_dependency - sample requires crates.io "
+                      "but network was not allowed"),
             "skipped": True, "skip_reason": "network_dependency",
         }
     tmpdir = tempfile.mkdtemp(prefix=f"bm_aider_{secrets.token_hex(4)}_")
@@ -431,7 +433,8 @@ def check_correctness_aider(sample, edited_code, timeout=300) -> Dict[str, Any]:
 
     meta: Dict[str, Any] = {}
     try:
-        result = run_aider_in_container(sample, edited_code, tmpdir, timeout, meta_out=meta)
+        result = run_aider_in_container(sample, edited_code, tmpdir, timeout,
+                                        meta_out=meta, allow_network=allow_network)
         result["sandbox"] = dict(meta)
         return result
     except Exception as e:

@@ -357,6 +357,24 @@ class TestTrustedCard:
         assert "| Q6_K |" in card["text"]
         assert card["loaded_context"] == 65536
 
+    def test_kv_cache_line_from_stored_meta(self):
+        from backend.database import Run, get_db
+        from backend.operations import build_trusted_card
+        rid = _seed_run(results=2)
+        with get_db() as db:
+            run = db.query(Run).filter(Run.id == rid).one()
+            run.set_meta({"kv_cache_k_quant": "q8_0", "kv_cache_v_quant": "q4_0"})
+            db.commit()
+
+        def _offline(coro):
+            coro.close()
+            raise RuntimeError("offline")
+
+        with patch("backend.ops.exports._run_async", side_effect=_offline), \
+             patch("backend.ops.exports.get_system_metrics", return_value={"gpu_name": "Test GPU"}):
+            card = build_trusted_card(rid)
+        assert "KV cache: K q8_0 / V q4_0" in card["text"]
+
     def test_stored_quantization_wins_over_live(self):
         from backend.database import Run, get_db
         from backend.operations import build_trusted_card
@@ -375,3 +393,35 @@ class TestTrustedCard:
              patch("backend.ops.exports.get_system_metrics", return_value={"gpu_name": "Test GPU"}):
             card = build_trusted_card(rid)
         assert card["quant"] == "Q8_0"
+
+
+class TestLeaderboard:
+    def test_excludes_failed_runs(self):
+        from backend.ops.history import load_leaderboard
+        ok_id = _seed_run(status="COMPLETED", results=2)
+        bad_id = _seed_run(status="FAILED", results=2)
+        df = load_leaderboard()
+        ids = set(df["Run ID"]) if not df.empty else set()
+        assert ok_id in ids
+        assert bad_id not in ids
+
+    def test_does_not_infer_quick_test_from_sample_count(self):
+        # Full speed tests have 5 samples; a legacy run without the stored flag
+        # must stay visible instead of being hidden as a quick test.
+        from backend.database import Run, Result, get_db
+        from backend.ops.history import load_leaderboard
+        with get_db() as db:
+            run = Run(model_name="m", benchmark_name="Coding Speed Test",
+                      status="COMPLETED", current_index=5, total_samples=5,
+                      parameters="{}")
+            db.add(run)
+            db.commit()
+            db.refresh(run)
+            rid = run.id
+            db.add(Result(run_id=rid, task_id="t/0", prompt="q", raw_response="x",
+                          correct=True, elapsed_time=1.0, tps=1.0, ttft=0.1,
+                          thinking_tokens=0, response_tokens=1, prompt_tokens=1))
+            db.commit()
+        df = load_leaderboard()
+        row = df[df["Run ID"] == rid].iloc[0]
+        assert bool(row["QuickTest"]) is False

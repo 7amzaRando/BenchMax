@@ -29,6 +29,7 @@ export function useRunComposer({ setRunMsg, controlBusy, setControlBusy, onQueue
   const runProgress = useAppSelector(s => s.runStatus?.run_progress, shallowEqual)
   const liveTurn = useAppSelector(s => s.runStatus?.live_turn, shallowEqual)
   const dockerWait = useAppSelector(s => s.runStatus?.docker_wait, shallowEqual)
+  const reasoningNotice = useAppSelector(s => s.runStatus?.run_progress?.reasoning_notice, shallowEqual)
   const activeRunOverride = useAppSelector(s => s.runStatus?.active_run_override)
   const pendingRerun = useAppSelector(s => s.pendingRerun)
   const runDefaults = useAppSelector(s => s.settings.runDefaults)
@@ -42,6 +43,8 @@ export function useRunComposer({ setRunMsg, controlBusy, setControlBusy, onQueue
   const [useCustomTemp, setUseCustomTemp] = useState(() => runDefaults.useCustomTemp)
   const [maxTokens, setMaxTokens] = useState(() => runDefaults.maxTokens)
   const [systemPrompt, setSystemPrompt] = useState(() => runDefaults.systemPrompt)
+  // Launch-time annotation saved on every run row this plan creates.
+  const [runNotes, setRunNotes] = useState('')
   const [contextWindow, setContextWindow] = useState('N/A')
   const [modelQuant, setModelQuant] = useState('')
   const [showAdvanced, setShowAdvanced] = useState(false)
@@ -49,6 +52,7 @@ export function useRunComposer({ setRunMsg, controlBusy, setControlBusy, onQueue
   const [contextLength, setContextLength] = useState(() => runDefaults.contextLength)
   const [streamTimeout, setStreamTimeout] = useState(() => runDefaults.streamTimeout ?? 300)
   const [streamRetries, setStreamRetries] = useState(() => runDefaults.streamRetries ?? 1)
+  const [pauseOnNoAnswer, setPauseOnNoAnswer] = useState(() => runDefaults.pauseOnNoAnswer ?? false)
   const [benchSearch, setBenchSearch] = useState('')
   const [categoryFilter, setCategoryFilter] = useState('All')
   const [modelSearch, setModelSearch] = useState('')
@@ -275,9 +279,10 @@ export function useRunComposer({ setRunMsg, controlBusy, setControlBusy, onQueue
       const common = {
         api_url: connection.apiUrl, api_key: connection.apiKey,
         temperature: useCustomTemp ? temperature : undefined,
-        max_tokens: maxTokens, system_prompt: systemPrompt, quick_test: quickTest,
+        max_tokens: maxTokens, system_prompt: systemPrompt, notes: runNotes.trim() || undefined, quick_test: quickTest,
         disable_repetition_detection: disableRepDetection,
         context_length: contextLength, stream_timeout: streamTimeout, stream_retries: streamRetries,
+        pause_on_no_answer: pauseOnNoAnswer,
       }
       try {
         if (execKind === 'queue') {
@@ -285,12 +290,15 @@ export function useRunComposer({ setRunMsg, controlBusy, setControlBusy, onQueue
           // A locally started queue is a fresh completion candidate even if the
           // previous queue ended terminal moments ago.
           onQueueStarted()
+          setRunNotes('')
           dispatch({ type: 'SET_ACTIVE_RUN_ID', payload: null }); dispatch({ type: 'SET_ACTIVE_BATCH_ID', payload: null }); setRunMsg(r.message)
         } else if (execKind === 'batch') {
           const r = await api.startBatch({ model: selectedModels[0], benchmarks: selectedBenchmarks, ...common })
+          setRunNotes('')
           if (r.run_id) dispatch({ type:'SET_ACTIVE_RUN_ID', payload:r.run_id}); if (r.batch_id) dispatch({ type:'SET_ACTIVE_BATCH_ID', payload:r.batch_id}); setRunMsg(r.message)
         } else {
           const r = await api.startRun({ model: selectedModels[0], benchmark: selectedBenchmarks[0], ...common })
+          setRunNotes('')
           dispatch({ type:'SET_ACTIVE_RUN_ID', payload:r.run_id}); dispatch({ type:'SET_ACTIVE_BATCH_ID', payload:null}); setRunMsg(r.message)
         }
       } catch (e) { openError('Failed to start', errorMessage(e)) }
@@ -300,15 +308,16 @@ export function useRunComposer({ setRunMsg, controlBusy, setControlBusy, onQueue
   }
 
   async function handlePause(){ if(!activeRunId) return; setControlBusy('pause'); try{ const r=await api.pauseRun(activeRunId); setRunMsg(r.status)}catch{ setRunMsg('Pause failed')} finally{ setControlBusy(null) } }
-  async function handleResume(){ if(!activeRunId) return; setControlBusy('resume'); try{ const r=await api.resumeRun(activeRunId,{ api_url:connection.apiUrl, api_key:connection.apiKey, temperature: useCustomTemp? temperature:undefined, max_tokens:maxTokens, system_prompt:systemPrompt, quick_test:quickTest, disable_repetition_detection:disableRepDetection, context_length:contextLength, stream_timeout:streamTimeout, stream_retries:streamRetries}); setRunMsg(r.status)}catch{ setRunMsg('Resume failed')} finally{ setControlBusy(null) } }
+  async function handleResume(){ if(!activeRunId) return; setControlBusy('resume'); try{ const r=await api.resumeRun(activeRunId,{ api_url:connection.apiUrl, api_key:connection.apiKey, temperature: useCustomTemp? temperature:undefined, max_tokens:maxTokens, system_prompt:systemPrompt, notes: runNotes.trim() || undefined, quick_test:quickTest, disable_repetition_detection:disableRepDetection, context_length:contextLength, stream_timeout:streamTimeout, stream_retries:streamRetries, pause_on_no_answer:pauseOnNoAnswer}); setRunMsg(r.status)}catch{ setRunMsg('Resume failed')} finally{ setControlBusy(null) } }
   async function handleHalt(){ if(!activeRunId) return; setControlBusy('halt'); try{ const r=await api.haltRun(activeRunId); setRunMsg(r.status)}catch{ setRunMsg('Halt failed')} finally{ setControlBusy(null) } }
 
   return {
     connection, benchmarks, selectedBenchmarks, setSelectedBenchmarks, selectedModels,
     quickTest, setQuickTest, temperature, setTemperature, useCustomTemp, setUseCustomTemp,
-    maxTokens, setMaxTokens, systemPrompt, setSystemPrompt, showAdvanced, setShowAdvanced,
+    maxTokens, setMaxTokens, systemPrompt, setSystemPrompt, runNotes, setRunNotes, showAdvanced, setShowAdvanced,
     disableRepDetection, setDisableRepDetection, contextLength, setContextLength,
     streamTimeout, setStreamTimeout, streamRetries, setStreamRetries,
+    pauseOnNoAnswer, setPauseOnNoAnswer,
     benchSearch, setBenchSearch, categoryFilter, setCategoryFilter,
     modelSearch, setModelSearch, loadModels, setLoadModels,
     contextWindow, modelQuant, dockerReady,
@@ -317,7 +326,7 @@ export function useRunComposer({ setRunMsg, controlBusy, setControlBusy, onQueue
     moveBenchmark, moveModel, sortBenchmarksAZ, sortModelsAZ,
     toggleModel, selectAllModels, clearModels,
     starting, handleStart,
-    activeRunId, displayStatus, liveTurn, dockerWait, runProgress, handleRefresh,
+    activeRunId, displayStatus, liveTurn, dockerWait, reasoningNotice, runProgress, handleRefresh,
     handlePause, handleResume, handleHalt,
     controlBusy, haltConfirmOpen, setHaltConfirmOpen,
     errorDialog, setErrorDialog, openError, closeError,

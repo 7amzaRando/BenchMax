@@ -401,3 +401,20 @@ The dominant cost is not editing — it is waiting on `pytest` (1,251 tests) and
   are historical, untracked by design, and not shipped. Left alone.
 - **Restoring LongBench-v2**, the HuggingFace downloader (#27), or any new benchmark work.
 - **Per-commit bisectability**: explicitly traded away (see §1).
+
+---
+
+## 14. Post-release closure (2026-12-17)
+
+The plan was executed as v3.0.0; this audit ran after v3.1.0. The section 12 checklist is
+the 2026-11-19 snapshot and is left as history - these are the results per item:
+
+| Item | Result |
+|---|---|
+| Local-only docs excluded from git | Verified: `git ls-files` contains no `JOURNAL.md`, `PROJECT_STATE.md`, `SESSION_CONTEXT.md`, audit or briefing file; `NOTICE.md` is tracked. |
+| Every full dataset tracked or fetchable | Verified by `test_datasets_config_covers_every_benchmark_and_files_exist`. |
+| CI green on Linux Docker job | The `docker-tests` job exists on `ubuntu-latest`; a full Linux backend-suite job was added next to it (2026-12-17). |
+| README matches the shipped tree | Fixed: counts, tables and the site count are generated from `BENCHMARK_REGISTRY` (`scripts/gen_docs.py`) and drift-checked by `tests/test_project_invariants.py`. |
+| ZebraLogic / XSTest redistribution | Both full and mini datasets stay tracked by operator decision (2026-12-17). `NOTICE.md` keeps the unverified-terms warning; the fetch scripts remain canonical. |
+| 1,251 backend / 212 frontend tests | Historical snapshot, superseded - counts are refreshed on every release. |
+| `git status` clean, release artifacts, `.exe` smoke test | Release-time items for v3.0.0; the project is now at v3.1.0. |

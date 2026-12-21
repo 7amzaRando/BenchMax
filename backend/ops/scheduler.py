@@ -548,6 +548,8 @@ def _trigger(schedule, params: dict) -> dict:
             context_length=params.get("context_length"),
             stream_timeout=params.get("stream_timeout"),
             stream_retries=params.get("stream_retries"),
+            pause_on_no_answer=params.get("pause_on_no_answer"),
+            notes=params.get("notes", ""),
         )
     except Exception as exc:  # never let a provider/run error kill the tick
         schedule.last_status = f"error: {exc}"

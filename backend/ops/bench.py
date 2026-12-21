@@ -165,6 +165,10 @@ def _build_run_params(options: RunOptions) -> dict:
     timeout, retries = clamp_stream_opts(options.stream_timeout, options.stream_retries)
     params["stream_timeout"] = timeout
     params["stream_retries"] = retries
+    params["pause_on_no_answer"] = bool(options.pause_on_no_answer)  # None -> off
+    notes = (options.notes or "").strip()[:2000]
+    if notes:
+        params["notes"] = notes
     # Staged metadata: moved into Run.run_meta_json when the thread starts,
     # so it never pollutes the parameter contract exposed by resume/retry.
     from backend.observability import environment_meta
@@ -181,6 +185,7 @@ def _build_run_params(options: RunOptions) -> dict:
             "stream_timeout": timeout,
             "stream_retries": retries,
             "disable_repetition_detection": bool(disable_rep_detection),
+            "notes": notes,
         },
     }
     return params

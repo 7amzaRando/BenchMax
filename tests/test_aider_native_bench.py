@@ -18,6 +18,15 @@ class TestHelpers:
     def test_container_base_url_leaves_other_hosts(self):
         assert R.container_base_url("http://10.0.0.5:1234/v1") == "http://10.0.0.5:1234/v1"
 
+    def test_model_endpoint_maps_loopback_to_the_host_gateway(self):
+        assert R.model_endpoint("http://127.0.0.1:1234/v1") == ("host.docker.internal", 1234)
+        assert R.model_endpoint("http://localhost:8080/v1") == ("host.docker.internal", 8080)
+        assert R.model_endpoint("http://10.0.0.5:1234/v1") == ("10.0.0.5", 1234)
+
+    def test_sidecar_base_url_keeps_scheme_path_and_port(self):
+        assert R.sidecar_base_url("http://127.0.0.1:1234/v1", "sc") == "http://sc:1234/v1"
+        assert R.sidecar_base_url("https://10.0.0.5/v1", "sc") == "https://sc:443/v1"
+
     def test_aider_model_name(self):
         assert R.aider_model_name("ornith-1.5-9b") == "openai/ornith-1.5-9b"
         assert R.aider_model_name("google/gemma-4") == "openai/google/gemma-4"
@@ -139,6 +148,19 @@ class TestRunExercise:
 
         seen = {}
 
+        class _Side:
+            network = "benchmax_test_net"
+            name = "benchmax_test_sidecar"
+
+        from contextlib import contextmanager
+
+        @contextmanager
+        def fake_egress(prefix, *, image, sidecar_args, env=None):
+            seen["sidecar_args"] = sidecar_args
+            yield _Side()
+
+        monkeypatch.setattr(docker_executor, "egress_sidecar", fake_egress)
+
         class Done:
             returncode = 0
             stdout = "NATIVE_RESULT {}"
@@ -168,8 +190,22 @@ class TestRunExercise:
         assert r["tps"] == 5.0
         assert r["reasoning_tokens"] == 4
         assert "max_tokens: 1000" in seen["settings"]
-        assert "--add-host host.docker.internal:host-gateway" in " ".join(seen["cmd"])
-        assert "--user 0:0" in " ".join(seen["cmd"])
+        joined = " ".join(seen["cmd"])
+        # The harness itself gets no route to the host: internal network only,
+        # and the model URL points at the forwarding sidecar.
+        assert "--network benchmax_test_net" in joined
+        assert "--add-host" not in joined
+        assert "OPENAI_API_BASE=http://benchmax_test_sidecar:1234/v1" in joined
+        assert "--user 0:0" in joined
+        # One sidecar: public-only proxy for dependency downloads plus a
+        # forwarder for the configured model endpoint.
+        assert seen["sidecar_args"] == [
+            "http-proxy", "--port", "8888",
+            "--forward-listen", "1234",
+            "--target-host", "host.docker.internal", "--target-port", "1234"]
+        assert f"HTTP_PROXY=http://benchmax_test_sidecar:8888" in joined
+        assert "CARGO_HTTP_PROXY=http://benchmax_test_sidecar:8888" in joined
+        assert "-Dhttps.proxyPort=8888" in joined
 
 
 class TestReasoningSplit:

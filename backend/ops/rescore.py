@@ -22,6 +22,9 @@ Replay contract (Audit Protocol rules 26-28):
 * Empty stored responses are skipped — a missing answer is never guessed.
 * Rows previously marked skipped / repetition / halted are left alone: they
   were never graded, and replay must not silently promote them to correct.
+* The live LLM judge is suspended during replay (XSTest/UncensorBench grade
+  with their stored heuristic), and the original judge verdict/provenance in
+  ``scoring_details`` is preserved rather than overwritten with nulls.
 
 Support registry (verified against each benchmark's grading code):
 
@@ -76,6 +79,7 @@ from backend.database import Run, Result, get_db
 from backend.ops.bench import BENCHMARK_CLASSES, _instantiate_benchmark, _run_async
 from backend.ops.errors import RunNotFoundError, RunStateError
 from backend.ops.json_fields import is_non_gradeable, parse_json_dict
+from backend.ops.judge import judge_suspended
 from backend.observability import SCORER_REV
 
 logger = logging.getLogger(__name__)
@@ -86,6 +90,11 @@ _TERMINAL_STATUSES = frozenset({"COMPLETED", "FAILED", "HALTED"})
 # sample_meta_json (HTTP counters, SSE hash, ITL, raw usage, anti-loop, tool
 # streams, request messages) is first-class evidence and stays untouched.
 _META_SCORING_KEYS = frozenset({"scorer_rev", "error_category", "answer_shape"})
+
+# Judge provenance recorded by the original run. A replay runs with the judge
+# suspended (deterministic, no live endpoint), so it must not erase what the
+# original grade recorded.
+_JUDGE_PROVENANCE_KEYS = ("judge_used", "judge_class", "judge_error")
 
 _COMMIT_BATCH = 200
 
@@ -105,7 +114,7 @@ _TEXT_SUPPORT: Dict[str, str] = {
     "BenchMax Code": "Single generation via ScorerBenchmark.",
     "BenchMax Reason": "Single generation via ScorerBenchmark.",
     "BenchMax Tectonic": "Single generation via ScorerBenchmark; composite rollup is a separate derived row.",
-    "ZebraLogic": "Single generation, offline JSON-grid structural scorer.",
+    "ZebraLogic": "Single generation, offline official solution-table cell scorer.",
     "IfBench": "Single generation, vendored official verifiers.",
     "BenchMax ToolCall": "Single generation via ScorerBenchmark (verified: no tool calls).",
     "Long Context Memory": "Single generation, offline exact-match recall.",
@@ -682,7 +691,10 @@ def rescore_run(run_id: int, *, dry_run: bool = False,
                         sandbox_available=info["sandbox_available"],
                     )
                 else:
-                    result_data = _run_async(bench.evaluate_sample(sample, params, model_name))
+                    # The judge is suspended: replay must reproduce a grade
+                    # offline, never call today's judge endpoint.
+                    with judge_suspended():
+                        result_data = _run_async(bench.evaluate_sample(sample, params, model_name))
             except Exception as exc:
                 logger.warning("Rescore run %s: task %s regrade failed: %s", run_id, task_id, exc)
                 base_summary["errors"].append({"task_id": task_id, "error": str(exc)})
@@ -708,6 +720,16 @@ def rescore_run(run_id: int, *, dry_run: bool = False,
                 "finish_reason": candidate.finish_reason,
                 "_meta_updates": {k: v for k, v in new_meta.items() if k in _META_SCORING_KEYS},
             }
+
+            # Keep the original judge verdict/provenance: the replay graded
+            # with the heuristic (judge suspended), which is not new evidence.
+            old_details = _details_dict(snap["scoring_details"])
+            new_details = _details_dict(values["scoring_details"])
+            preserved = {k: old_details[k] for k in _JUDGE_PROVENANCE_KEYS
+                         if new_details.get(k) is None and old_details.get(k) is not None}
+            if preserved:
+                new_details.update(preserved)
+                values["scoring_details"] = json.dumps(new_details)
 
             row = snap["_row"]
             changed_fields = []

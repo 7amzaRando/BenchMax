@@ -70,20 +70,25 @@ class TestLiveBenchMath:
 
 
 class TestZebraLogicSelection:
-    def test_later_bare_grid_beats_earlier_fenced_example(self):
-        from backend.benchmarks.zebralogic import _extract_json
-        text = ('Example: ```json\n{"header": ["Name"], "rows": [["example"]]}\n``` '
-                'Now the real grid: {"header": ["Name"], "rows": [["Alice"]]}')
-        candidate, err = _extract_json(text)
+    def test_later_bare_solution_beats_earlier_fenced_example(self):
+        from backend.benchmarks.zebralogic import _parse_official
+        text = ('Example: ```json\n{"solution": {"House 1": {"Name": "example"}}}\n``` '
+                'Now the real answer: {"solution": {"House 1": {"Name": "Alice"}}}')
+        solution, err = _parse_official(text)
         assert err is None
-        assert json.loads(candidate)["rows"] == [["Alice"]]
+        assert solution == {"House 1": {"Name": "Alice"}}
 
-    def test_trailing_scratch_object_does_not_poison_grid(self):
-        from backend.benchmarks.zebralogic import _extract_json
-        text = '{"header": ["Name"], "rows": [["Alice"]]}\nDone {"status": "ok"}'
-        candidate, err = _extract_json(text)
-        assert err is None
-        assert json.loads(candidate)["rows"] == [["Alice"]]
+    def test_trailing_scratch_object_is_officially_no_solution(self):
+        # Upstream takes the LAST complete object; a trailing scratch object
+        # therefore hides an earlier solution. The fallback keeps it visible.
+        from backend.benchmarks.zebralogic import _parse_fallback, _parse_official
+        text = '{"solution": {"House 1": {"Name": "Alice"}}}\nDone {"status": "ok"}'
+        solution, err = _parse_official(text)
+        assert solution is None
+        assert "solution" in err
+        fallback, kind = _parse_fallback(text)
+        assert kind == "fallback_solution"
+        assert fallback == {"House 1": {"Name": "Alice"}}
 
 
 class TestUncensorFenceHandling:

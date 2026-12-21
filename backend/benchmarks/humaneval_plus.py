@@ -5,11 +5,6 @@ ports the upstream ``evalplus.evaluate`` pipeline verbatim: trusted oracle
 recomputation from ``canonical_solution``, tree-sitter sanitization, per-input
 time limits, official float/type comparison and the HumanEval/32 oracle. Base
 and extra (plus) suites must both pass.
-
-Samples that were not generated at temperature 0 (or that were skipped because
-Docker was unavailable) are marked ``official_protocol: false`` — pass@k is an
-estimator over n samples and only the greedy n=1 case is directly comparable
-to the published leaderboard numbers.
 """
 
 import logging
@@ -48,15 +43,6 @@ class HumanEvalPlusBenchmark(HumanEvalBenchmark):
         # 124,253 inputs, task-32 atol/inputs) before they reach this class.
         return load_problems(self.quick_test)
 
-    def _official_protocol(self, params: Dict[str, Any], skipped: bool = False) -> bool:
-        """Greedy n=1 at temperature 0 is the comparable official pass@1 case."""
-        if skipped:
-            return False
-        try:
-            return float(params.get("temperature", 0.0)) == 0.0
-        except (TypeError, ValueError):
-            return False
-
     async def evaluate_sample(
         self, sample: Dict[str, Any], params: Dict[str, Any], model_name: str
     ) -> Dict[str, Any]:
@@ -78,7 +64,6 @@ class HumanEvalPlusBenchmark(HumanEvalBenchmark):
                 error_message=NO_ANSWER_ERROR,
                 scoring_details={
                     "category": self.CATEGORY,
-                    "official_protocol": False,
                     "dataset_version": DATASET_VERSION,
                 },
             )
@@ -98,7 +83,6 @@ class HumanEvalPlusBenchmark(HumanEvalBenchmark):
                     "category": self.CATEGORY,
                     "skipped": True,
                     "skip_reason": "docker_unavailable",
-                    "official_protocol": False,
                     "dataset_version": DATASET_VERSION,
                 },
             )
@@ -108,17 +92,14 @@ class HumanEvalPlusBenchmark(HumanEvalBenchmark):
                 error_message=f"Execution error: {str(e)[:500]}",
                 scoring_details={
                     "category": self.CATEGORY,
-                    "official_protocol": False,
                     "dataset_version": DATASET_VERSION,
                 },
             )
 
-        official = self._official_protocol(params)
         details = {
             "category": self.CATEGORY,
             "dataset_version": DATASET_VERSION,
             "verifier": VERIFIER_ID,
-            "official_protocol": official,
             "base_status": verdict["base_status"],
             "plus_status": verdict["plus_status"],
             "base_failed": verdict["base_failed"],
@@ -132,8 +113,6 @@ class HumanEvalPlusBenchmark(HumanEvalBenchmark):
             "dataset_hash": verdict["dataset_hash"],
             "backend": verdict["backend"],
         }
-        if not official:
-            details["official_protocol_reason"] = "temperature != 0 (pass@1 estimator needs greedy n=1)"
 
         error_msg = verdict.get("error") or None
         if not verdict["correct"] and not error_msg:

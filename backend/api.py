@@ -49,6 +49,7 @@ from backend.config import BENCHMARKS  # noqa: E402
 from backend.ops.bench import expand_paired_benchmarks  # noqa: E402
 from backend.ops.run_options import RunOptions  # noqa: E402
 from backend.ops.datasets import mask_secret, scan_datasets, load_hf_token, save_hf_token  # noqa: E402
+from backend.ops.judge import public_judge_config, save_judge_config  # noqa: E402
 from backend.ops.webhooks import mask_webhook_url  # noqa: E402
 logger = logging.getLogger(__name__)
 
@@ -96,6 +97,8 @@ class BaseRunParams(BaseModel):
     context_length: Optional[int] = None
     stream_timeout: Optional[float] = None
     stream_retries: Optional[int] = None
+    pause_on_no_answer: Optional[bool] = None
+    notes: str = ""
 
 
 class RunRequest(BaseRunParams):
@@ -179,6 +182,13 @@ class WebhookEventsRequest(BaseModel):
 
 class HfTokenRequest(BaseModel):
     token: str = ""
+
+
+class JudgeRequest(BaseModel):
+    api_url: str = ""
+    api_key: str | None = None  # omit to keep the stored key; "" clears it
+    model: str = ""
+    enabled: bool = True
 
 class InstallRequest(BaseModel):
     hf_token: str = ""
@@ -410,6 +420,26 @@ def api_get_hf_token():
 def api_set_hf_token(req: HfTokenRequest):
     """Save a HuggingFace API token for dataset downloads."""
     return {"status": save_hf_token(req.token)}
+
+
+@router.get("/judge")
+@handle_api_errors
+def api_get_judge():
+    """Optional LLM judge endpoint for refusal benchmarks (key masked)."""
+    return public_judge_config()
+
+
+@router.post("/judge")
+@handle_api_errors
+def api_set_judge(req: JudgeRequest):
+    """Configure the optional judge. Omit api_key to keep the stored key.
+
+    The judge is the user's own model, never the official benchmark judge.
+    """
+    try:
+        return save_judge_config(req.api_url, req.api_key, req.model, req.enabled)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
 
 
 @router.post("/run/start", status_code=201)

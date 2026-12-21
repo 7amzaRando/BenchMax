@@ -30,6 +30,7 @@ logger = logging.getLogger(__name__)
 
 BACKFILL_ENV = "BENCHMAX_PAIR_BACKFILL"
 _MODEL_META_KEYS = ("model_instance_id", "model_quantization",
+                    "kv_cache_k_quant", "kv_cache_v_quant",
                     "context_length_actual", "context_length_loaded")
 
 _thread: Optional[threading.Thread] = None

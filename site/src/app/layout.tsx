@@ -3,6 +3,7 @@ import '@/styles/globals.css'
 import Navbar from '@/components/layout/Navbar'
 import Footer from '@/components/layout/Footer'
 import AnimatedBackground from '@/components/layout/AnimatedBackground'
+import { BENCHMARK_COUNT } from '@/lib/generated-counts'
 
 export const metadata: Metadata = {
   title: {
@@ -10,7 +11,7 @@ export const metadata: Metadata = {
     template: '%s | BenchMax',
   },
   description:
-    'Evaluate any LLM against 35 standardized benchmarks: 40k samples across code, knowledge, math, reasoning, vision, tool use and more. Works with LM Studio, Ollama, OpenAI and any compatible service. Free and open source (AGPL v3).',
+    `Evaluate any LLM against ${BENCHMARK_COUNT} standardized benchmarks: 40k samples across code, knowledge, math, reasoning, vision, tool use and more. Works with LM Studio, Ollama, OpenAI and any compatible service. Free and open source (AGPL v3).`,
   keywords: [
     'LLM benchmark', 'LLM evaluation', 'HumanEval', 'MMLU', 'IFEval', 'BFCL',
     'LM Studio', 'Ollama', 'local LLM', 'open source', 'AGPL', 'BenchMax',
@@ -24,12 +25,12 @@ export const metadata: Metadata = {
     url: 'https://7amzarando.github.io/BenchMax/',
     siteName: 'BenchMax',
     title: 'BenchMax: Local LLM Benchmarking Suite',
-    description: '39 benchmarks, 40k samples, 8 providers, sandboxed code tests. Free and open source.',
+    description: `${BENCHMARK_COUNT} benchmarks, 40k samples, 8 providers, sandboxed code tests. Free and open source.`,
   },
   twitter: {
     card: 'summary_large_image',
     title: 'BenchMax: Local LLM Benchmarking Suite',
-    description: '39 benchmarks, 40k samples. Local-first LLM evaluation. Free and open source (AGPL v3).',
+    description: `${BENCHMARK_COUNT} benchmarks, 40k samples. Local-first LLM evaluation. Free and open source (AGPL v3).`,
   },
   robots: { index: true, follow: true },
 }

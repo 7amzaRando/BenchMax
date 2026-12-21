@@ -22,11 +22,13 @@ export function startRun(params: {
   temperature?: number;
   max_tokens?: number;
   system_prompt?: string;
+  notes?: string;
   quick_test?: boolean;
   disable_repetition_detection?: boolean;
   context_length?: number;
   stream_timeout?: number;
   stream_retries?: number;
+  pause_on_no_answer?: boolean;
 }) {
   return fetchJson<RunResponse>('/run/start', {
     method: 'POST',
@@ -42,11 +44,13 @@ export function startBatch(params: {
   temperature?: number;
   max_tokens?: number;
   system_prompt?: string;
+  notes?: string;
   quick_test?: boolean;
   disable_repetition_detection?: boolean;
   context_length?: number;
   stream_timeout?: number;
   stream_retries?: number;
+  pause_on_no_answer?: boolean;
 }) {
   return fetchJson<BatchResponse>('/batch/start', {
     method: 'POST',
@@ -64,11 +68,13 @@ export function resumeRun(runId: number, params: {
   temperature?: number;
   max_tokens?: number;
   system_prompt?: string;
+  notes?: string;
   quick_test?: boolean;
   disable_repetition_detection?: boolean;
   context_length?: number;
   stream_timeout?: number;
   stream_retries?: number;
+  pause_on_no_answer?: boolean;
 } = {}) {
   return fetchJson<{ status: string }>(`/run/${runId}/resume`, {
     method: 'POST',
@@ -173,6 +179,18 @@ export interface PollResponse {
     token_stats: string;
     eta?: string;
     eta_seconds?: number | null;
+    /** Samples with no final answer (cut off mid-thinking), live. */
+    no_answer?: number;
+    /** Set when the no-answer rate suggests the token budget is too small. */
+    reasoning_notice?: {
+      run_id: number;
+      no_answer: number;
+      total: number;
+      rate: number;
+      max_tokens: number | null;
+      auto_pause: boolean;
+      message: string;
+    } | null;
   };
   batch_progress: {
     progress: number;

@@ -1,8 +1,8 @@
 # BenchMax REST API
 
-90 route handlers under `/api/` - 88 in `backend/api.py` plus `GET /api/health` and `POST /api/shutdown` in `backend/main.py` (77 unique paths). Interactive docs (Swagger UI) at **http://localhost:8000/docs** when the server is running. MCP lives at `POST /mcp` (Streamable HTTP, outside the `/api` router).
+<!-- BEGIN GENERATED:api-counts -->92 route handlers under `/api/` - 90 in `backend/api.py` plus `GET /api/health` and `POST /api/shutdown` in `backend/main.py` (78 unique paths). Interactive docs (Swagger UI) at **http://localhost:8000/docs** when the server is running. MCP lives at `POST /mcp` (Streamable HTTP, outside the `/api` router).<!-- END GENERATED:api-counts -->
 
-**Versioning:** `/api/*` is frozen for back-compat. The same router is also served under `/api/v1/*` (same paths, e.g. `GET /api/v1/poll`) so new clients can pin a versioned base path; future breaking changes go under `/api/v2`.
+**Versioning:** `/api/*` is the live, stable surface where new endpoints appear. `/api/v1/*` is a **frozen snapshot** of the route list taken when the server starts (`api.py` copies the router's routes at import time), so it keeps serving exactly what v1 clients pinned - e.g. `GET /api/v1/poll` - and a newly added endpoint is only under `/api`, never silently in v1. Both prefixes share the same route objects, so a fix to an existing handler applies to both. Breaking changes go under `/api/v2`.
 
 ## Core Endpoints
 
@@ -55,11 +55,14 @@ All three share a `BaseRunParams` base:
   "disable_repetition_detection": false,
   "context_length": null,
   "stream_timeout": 300,
-  "stream_retries": 1
+  "stream_retries": 1,
+  "pause_on_no_answer": false
 }
 ```
 
 `stream_timeout` (30–3600s, default 300) is the max silence from the model before a sample is declared stalled; `stream_retries` (0–5, default 1) is how many extra attempts a stalled stream gets. Both are optional — omit them for defaults — and the server clamps out-of-range values. Set them in the app under Settings → Connection resilience (defaults for new runs) or per run in the Run tab's advanced settings.
+
+`pause_on_no_answer` (default false) pauses the run once when at least half of the first samples produced no final answer (a reasoning model burning the whole budget mid-thinking). The warning itself always shows in `GET /api/poll` as `run_progress.reasoning_notice` with the live `no_answer` count; the flag only adds the automatic pause. Raise the token budget, then resume.
 
 `BatchRequest` replaces `benchmark` with `benchmarks: ["HumanEval", "MMLU-Pro"]`.
 `ModelQueueRequest` adds `models: ["model-a", "model-b"]`.
@@ -179,6 +182,8 @@ Body: `{keep?, confirm?, dry_run?}`. Invalid `keep` → 400; VACUUM during an ac
 | `POST` | `/api/datasets/install-all` | Install all missing datasets |
 | `GET` | `/api/hf-token` | Get HuggingFace token (masked) |
 | `POST` | `/api/hf-token` | Set HuggingFace token |
+| `GET` | `/api/judge` | Optional LLM judge endpoint for XSTest/UncensorBench (key masked) |
+| `POST` | `/api/judge` | Configure the judge (`{api_url, model, api_key?, enabled?}`; omit `api_key` to keep it) |
 | `POST` | `/api/docker/build` | Build Docker sandbox image (`benchmax-sandbox`) |
 | `GET` | `/api/docker/status` | Docker availability + image status |
 | `GET` | `/api/lan` | Runtime LAN-access switch state (loopback only; returns `{enabled, password_set}`) |
@@ -227,7 +232,7 @@ in the Run tab under the **Custom** category without a server restart.
 
 ## CLI Reference
 
-`cli.py` wraps every endpoint — 64 commands for scripting and agent automation:
+`cli.py` wraps every endpoint — <!-- BEGIN GENERATED:cli-count -->65<!-- END GENERATED:cli-count --> commands for scripting and agent automation:
 
 ```powershell
 py cli.py serve                                            # Start the server (auto-starts if not running)
@@ -249,6 +254,7 @@ py cli.py results --run-id 1 --json                        # Results as JSON
 | `install-dataset NAME` | Install a benchmark dataset |
 | `install-all` | Install all missing datasets |
 | `hf-token --token HF_...` | Get/set HuggingFace token |
+| `judge [--url U --model M]` | Get/set the optional LLM judge endpoint |
 | `run --model M --benchmark B` | Run a single benchmark |
 | `batch --model M --benchmarks B1 B2` | Run multiple benchmarks |
 | `model-queue --models M1 M2 --benchmarks B1 B2` | Run across multiple models |
@@ -330,7 +336,7 @@ Register an HTTP(S) URL once and choose which run events it receives. Completion
 
 BenchMax speaks the Model Context Protocol two ways (31 tools): benchmarks and runs (`list_benchmarks`, `run_benchmark`, `run_batch`, `get_status`, `control_run`), retry and rescore (`retry_failed_samples`, `rescore_preview`, `rescore_run`, `sample_meta`), the run queue (`resume_queue`, `cancel_resume`, `move_queued_resume`), reads (`get_results`, `list_history`, `compare_runs`, `get_telemetry`), endpoint and models (`set_endpoint`, `get_endpoint`, `list_models`, `check_endpoint_health`), webhooks (`register_webhook`, `list_webhooks`, `list_webhook_events`, `set_webhook_events`, `delete_webhook`), data maintenance (`maintenance_overview`, `run_maintenance`), and schedules (`list_schedules`, `create_schedule`, `delete_schedule`, `run_schedule_now`). `retry_failed_samples(run_id, failure_types=[...])` takes the same bucket list as the REST body; `get_results(run_id)` proxies `GET /api/runs/{id}` and exposes each run's `failure_breakdown`/`failure_total`:
 
-- **Stdio** (same machine): `.venv\Scripts\python mcp_server.py` — point any MCP client at it.
+- **Stdio** (same machine): `.venv\Scripts\python mcp_server.py` — point any MCP client at it. Both modes require a running BenchMax server: the stdio process refuses to start when nothing answers at `BENCHMAX_URL`, and tool calls report a clear error if the server stops mid-session.
 - **Remote** (LAN included): `http://127.0.0.1:8000/mcp` (Streamable HTTP, LAN clients need the Bearer token).
 
 One-command setup writes the entries for you:

@@ -460,10 +460,11 @@ try:
     logger.info("MCP endpoint mounted at /mcp")
 except Exception as e:
     logger.warning(f"MCP endpoint not mounted: {e}")
-# API versioning: /api/* is frozen (back-compat). /api/v1/* serves the same
-# router so new clients can pin a versioned base path; new breaking
-# endpoints go under /api/v2. Excluded from OpenAPI schema to avoid
-# duplicate operation IDs in /docs.
+# API versioning: /api/* is the live stable surface (new endpoints appear here).
+# /api/v1/* is a frozen snapshot of the route list taken at import time in
+# api.py, so pinned v1 clients keep exactly what they had; breaking changes go
+# under /api/v2. Excluded from the OpenAPI schema to avoid duplicate operation
+# IDs in /docs.
 app.include_router(api_v1_router, prefix="/api/v1", include_in_schema=False)
 
 # Diagnostic endpoints

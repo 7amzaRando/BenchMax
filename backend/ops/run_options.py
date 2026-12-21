@@ -35,6 +35,13 @@ class RunOptions:
     context_length: Optional[int] = None
     stream_timeout: Optional[float] = None
     stream_retries: Optional[int] = None
+    # Pause the run when the no-answer rate climbs (reasoning models burning
+    # the whole budget mid-thinking). Warn-only in the UI unless checked.
+    # None means "not specified" so a resume keeps the run's stored value.
+    pause_on_no_answer: Optional[bool] = None
+    # Free-text annotation saved on the Run row at launch (e.g. "KV cache:
+    # Q8_0 · Batch size: 512") so runs of the same model can be compared.
+    notes: str = ""
 
     @classmethod
     def from_mapping(cls, data: Mapping[str, Any], *, ignore_unknown: bool = True,

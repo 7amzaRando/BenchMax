@@ -85,6 +85,44 @@ export function useRunHistory({ selectedRunId, onOpenRun, onDetachRun, onClearDe
   const paginatedRuns = filteredRuns.slice(safePage * PAGE_SIZE, (safePage + 1) * PAGE_SIZE)
   useEffect(() => { setPage(0) }, [historyFilter])
 
+  // Leaderboard "View" hands us a run id: clear any filter hiding it, page to
+  // it, open it, and scroll once the row is actually rendered.
+  const historyFocusRunId = useAppSelector(s => s.historyFocusRunId)
+  const pendingScrollRef = useRef<number | null>(null)
+  const focusLoadAllRef = useRef<number | null>(null)
+  useEffect(() => {
+    if (historyFocusRunId === null || activeTab !== 'history') return
+    const idx = filteredRuns.findIndex(r => r['Run ID'] === historyFocusRunId)
+    if (idx === -1) {
+      if (historyFilter !== '') { setHistoryFilter(''); return }
+      // Runs not loaded yet: wait for the load.
+      if (runs.length === 0) return
+      // Only the first 500 are loaded but more exist (e.g. a Leaderboard
+      // entry older than the loaded page): fetch them all once, then retry.
+      if (historyTotal > runs.length && focusLoadAllRef.current !== historyFocusRunId) {
+        focusLoadAllRef.current = historyFocusRunId
+        void loadRuns(0)
+        return
+      }
+      // Loaded everything we have and it still isn't here: give up (and drop
+      // any stale pending scroll so a later render doesn't jump unexpectedly).
+      pendingScrollRef.current = null
+      dispatch({ type: 'SET_HISTORY_FOCUS_RUN', payload: null })
+      return
+    }
+    setPage(Math.floor(idx / PAGE_SIZE))
+    onOpenRun(historyFocusRunId)
+    pendingScrollRef.current = historyFocusRunId
+    dispatch({ type: 'SET_HISTORY_FOCUS_RUN', payload: null })
+  }, [historyFocusRunId, activeTab, filteredRuns, historyFilter, runs.length, historyTotal, onOpenRun, dispatch])
+
+  useEffect(() => {
+    const id = pendingScrollRef.current
+    if (id === null) return
+    const el = document.querySelector(`[data-run-id="${id}"]`)
+    if (el) { el.scrollIntoView({ behavior: 'smooth', block: 'center' }); pendingScrollRef.current = null }
+  }, [paginatedRuns])
+
   const stats = useMemo(() => {
     const total = filteredRuns.length
     const completed = filteredRuns.filter(r => r.Status === 'COMPLETED').length

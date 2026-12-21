@@ -218,28 +218,13 @@ class AiderPolyglotBenchmark(BaseBenchmark):
                               model_name: str) -> Dict[str, Any]:
         prompt = self._build_prompt(sample)
 
-        # Security policy: ALL grading runs with --network none. Three Rust
-        # samples ship manifests with external crates.io dependencies; we skip
-        # them cleanly (before spending model tokens) instead of granting the
-        # container egress to the host/LAN. Skipped samples are excluded from
-        # accuracy/token averages by the stats layer.
-        if aider_sample_needs_network(sample):
-            logger.warning(
-                "Aider %s: skipping sample — requires network_dependency "
-                "(external crates) but grading is fully offline",
-                sample.get("source_path", sample.get("task_id", "?")),
-            )
-            return {
-                "prompt": prompt, "raw_response": "", "extracted_code": "",
-                "correct": False,
-                "error_message": "Skipped: network_dependency (external crates require network; grading is offline)",
-                "elapsed_time": 0.0, "tps": 0.0, "ttft": 0.0,
-                "thinking_tokens": 0, "response_tokens": 0, "prompt_tokens": 0,
-                "scoring_details": {
-                    "category": sample.get("language", "unknown"), "attempts": 0,
-                    "skipped": True, "skip_reason": "network_dependency",
-                },
-            }
+        # Three Rust samples ship manifests with external crates.io
+        # dependencies. They are graded like the rest, but their container gets
+        # public-internet egress only through the filtering proxy (internal
+        # Docker network; the host and LAN stay unreachable). Everything else
+        # runs with --network none.
+        needs_network = aider_sample_needs_network(sample)
+        network_policy = "filtered-egress" if needs_network else "none"
 
         gen = await self.client.generate_completion(
             prompt=prompt,
@@ -268,7 +253,8 @@ class AiderPolyglotBenchmark(BaseBenchmark):
                 "thinking_tokens": gen["thinking_tokens"],
                 "response_tokens": gen["response_tokens"],
                 "prompt_tokens": gen.get("prompt_tokens", 0),
-                "scoring_details": {"category": sample.get("language", "unknown"), "attempts": 1},
+                "scoring_details": {"category": sample.get("language", "unknown"), "attempts": 1,
+                                     "network_policy": network_policy},
             }
 
         _t0 = time.monotonic()
@@ -276,6 +262,7 @@ class AiderPolyglotBenchmark(BaseBenchmark):
             tr = check_correctness_aider(
                 sample, edited_code,
                 timeout=300,
+                allow_network=needs_network,
             )
         except SandboxUnavailableError as e:
             # Docker unreachable: never graded — skip, don't fail.
@@ -338,6 +325,7 @@ class AiderPolyglotBenchmark(BaseBenchmark):
             tr2 = check_correctness_aider(
                 sample, edited_code2,
                 timeout=300,
+                allow_network=needs_network,
             )
         except SandboxUnavailableError as e:
             logger.warning("Aider %s (retry): Docker unavailable (%s) — skipping",
@@ -386,5 +374,6 @@ class AiderPolyglotBenchmark(BaseBenchmark):
             ),
             "response_tokens": total_resp,
             "prompt_tokens": gen.get("prompt_tokens", 0) + gen2.get("prompt_tokens", 0),
-            "scoring_details": {"category": sample.get("language", "unknown"), "attempts": 2},
+            "scoring_details": {"category": sample.get("language", "unknown"), "attempts": 2,
+                                     "network_policy": network_policy},
         }

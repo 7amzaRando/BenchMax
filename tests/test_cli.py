@@ -108,3 +108,37 @@ class TestCmdResults:
             "samples": [{"Correct": "✅", "TPS": 0, "Tokens": 0}],
         }, capsys)
         assert "?" in out
+
+
+class TestRunNotesFlag:
+    def test_notes_parsed_on_start_commands(self):
+        parser = cli.build_parser()
+        note = "KV cache: Q8_0 · Batch size: 512"
+        run = parser.parse_args(["run", "--model", "m", "--benchmark", "HumanEval", "--notes", note])
+        assert run.notes == note
+        batch = parser.parse_args(["batch", "--model", "m", "--benchmarks", "HumanEval", "--notes", note])
+        assert batch.notes == note
+        queue = parser.parse_args(["model-queue", "--models", "m", "--benchmarks", "HumanEval", "--notes", note])
+        assert queue.notes == note
+        resume = parser.parse_args(["resume", "--run-id", "7", "--notes", note])
+        assert resume.notes == note
+
+    def test_notes_default_empty_and_in_request_body(self):
+        parser = cli.build_parser()
+        args = parser.parse_args(["run", "--model", "m", "--benchmark", "HumanEval"])
+        assert args.notes == ""
+        body = cli._build_run_body(args, saved={"api_url": "http://127.0.0.1:1234/v1", "api_key": ""})
+        assert body["notes"] == ""
+        args.notes = "KV cache: F16"
+        body = cli._build_run_body(args, saved={"api_url": "http://127.0.0.1:1234/v1", "api_key": ""})
+        assert body["notes"] == "KV cache: F16"
+
+    def test_pause_on_no_answer_is_opt_in(self):
+        parser = cli.build_parser()
+        saved = {"api_url": "http://127.0.0.1:1234/v1", "api_key": ""}
+        args = parser.parse_args(["run", "--model", "m", "--benchmark", "HumanEval"])
+        assert args.pause_on_no_answer is None
+        assert "pause_on_no_answer" not in cli._build_run_body(args, saved=saved)
+        args = parser.parse_args(
+            ["run", "--model", "m", "--benchmark", "HumanEval", "--pause-on-no-answer"])
+        assert cli._build_run_body(args, saved=saved)["pause_on_no_answer"] is True

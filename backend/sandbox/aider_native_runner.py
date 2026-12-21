@@ -7,8 +7,10 @@ against LM Studio. That reuses Aider's real coder, edit formats, solution-file
 selection (``.meta/config.json``), retry-with-test-output loop and per-language
 test commands, so the score matches a standalone Aider Polyglot run.
 
-The container needs bridge networking to reach the model server on the host;
-this is the documented tradeoff of native mode (see docs/AIDER_NATIVE.md).
+The container runs on an internal Docker network: a sidecar attached to both
+that network and the default bridge forwards only to the configured model
+endpoint, so the harness (and any model-authored code) cannot reach the host
+or LAN. See docs/AIDER_NATIVE.md.
 """
 
 from __future__ import annotations
@@ -109,12 +111,39 @@ sys.stdout.write("NATIVE_RESULT " + json.dumps(res or {}) + "\n")
 
 
 def container_base_url(url: str) -> str:
-    """Map a host loopback URL onto the host gateway used inside Docker."""
+    """Map a host loopback URL onto the host gateway used inside Docker.
+
+    Kept for callers/tests that render a URL for a bridge container; the
+    native runner itself now reaches the model through a sidecar on an
+    internal network (see ``model_endpoint`` / ``sidecar_base_url``).
+    """
     parts = urlsplit(url)
     if parts.hostname in ("127.0.0.1", "localhost", "::1"):
         netloc = parts.netloc.replace(parts.hostname, "host.docker.internal", 1)
         return urlunsplit((parts.scheme, netloc, parts.path, parts.query, parts.fragment))
     return url
+
+
+def model_endpoint(url: str) -> tuple[str, int]:
+    """(host, port) the sidecar must forward to for this model URL.
+
+    Loopback servers live on the host, which the sidecar reaches as
+    host.docker.internal; any other host is used verbatim.
+    """
+    parts = urlsplit(url)
+    host = parts.hostname or "127.0.0.1"
+    port = parts.port or (443 if parts.scheme == "https" else 80)
+    if host in ("127.0.0.1", "localhost", "::1"):
+        host = "host.docker.internal"
+    return host, port
+
+
+def sidecar_base_url(url: str, sidecar_name: str) -> str:
+    """The same model URL, pointed at the internal-network sidecar."""
+    parts = urlsplit(url)
+    _, port = model_endpoint(url)
+    return urlunsplit((parts.scheme, f"{sidecar_name}:{port}", parts.path,
+                       parts.query, parts.fragment))
 
 
 def aider_model_name(model_name: str) -> str:
@@ -195,7 +224,8 @@ def run_exercise(sample: Dict[str, Any], params: Dict[str, Any],
                  model_name: str, base_url: str = DEFAULT_BASE_URL,
                  timeout: float = DEFAULT_TIMEOUT) -> Dict[str, Any]:
     """Run one exercise through upstream's harness and return a result dict."""
-    from backend.sandbox.docker_executor import is_docker_available
+    from backend.sandbox.docker_executor import (
+        egress_sidecar, is_docker_available, proxy_env)
 
     if not is_docker_available():
         raise SandboxUnavailableError(
@@ -237,34 +267,57 @@ def run_exercise(sample: Dict[str, Any], params: Dict[str, Any],
             "/work/_model_settings.yml", str(num_ctx),
         ]
         inner = "cd /aider/benchmark && python " + " ".join(shlex.quote(a) for a in args)
-        cmd = [
-            "docker", "run", "--rm", "--name", name,
-            # Upstream's docker.sh runs the harness as root. The bind-mounted
-            # Windows files are root-owned, and upstream's shutil.copy() chmods
-            # them, which EPERM-fails for a non-root user.
-            "--user", "0:0",
-            # Drop capabilities / block privilege escalation even as root: the
-            # harness only needs file I/O and the network to the model endpoint.
-            "--cap-drop", "ALL",
-            "--security-opt", "no-new-privileges",
-            "--add-host", "host.docker.internal:host-gateway",
-            "--memory", memory, "--memory-swap", memory,
-            "-v", f"{tmpdir}:/work",
-            "-v", f"{POLYGLOT_DIR}:/polyglot-benchmark:ro",
-            "-v", f"{AIDER_DIR}:/aider:ro",
-            "-e", f"OPENAI_API_BASE={container_base_url(base_url)}",
-            "-e", "OPENAI_API_KEY=dummy",
-            "-e", "AIDER_DOCKER=1",
-            AIDER_NATIVE_IMAGE,
-            "bash", "-c", inner,
-        ]
-        try:
-            proc = subprocess.run(cmd, capture_output=True, text=True,
-                                  timeout=timeout, encoding="utf-8", errors="replace")
-            stderr = proc.stderr or ""
-        except subprocess.TimeoutExpired:
-            subprocess.run(["docker", "kill", name], capture_output=True, timeout=15)
-            stderr = f"timed out after {timeout:.0f}s"
+        target_host, target_port = model_endpoint(base_url)
+        # No bridge network and no host-gateway entry on the harness itself:
+        # it runs on an internal network whose only exits are the sidecar's
+        # public-only proxy (dependency downloads) and its forwarder to the
+        # one configured model endpoint.
+        proxy_port = 8889 if target_port == 8888 else 8888
+        with egress_sidecar(
+                f"aider_{name}", image=AIDER_NATIVE_IMAGE,
+                sidecar_args=["http-proxy", "--port", str(proxy_port),
+                              "--forward-listen", str(target_port),
+                              "--target-host", target_host,
+                              "--target-port", str(target_port)]) as side:
+            proxy = f"http://{side.name}:{proxy_port}"
+            # Gradle ignores proxy env vars; pass them as JVM properties.
+            egress_env = proxy_env(proxy, {
+                # The model endpoint is the sidecar itself (a private Docker
+                # name the egress proxy would reject) — bypass the proxy for it.
+                "NO_PROXY": side.name, "no_proxy": side.name,
+                "GRADLE_OPTS": (
+                    f"-Dhttp.proxyHost={side.name} -Dhttp.proxyPort={proxy_port} "
+                    f"-Dhttps.proxyHost={side.name} -Dhttps.proxyPort={proxy_port}"),
+            })
+            cmd = [
+                "docker", "run", "--rm", "--name", name,
+                # Upstream's docker.sh runs the harness as root. The bind-mounted
+                # Windows files are root-owned, and upstream's shutil.copy() chmods
+                # them, which EPERM-fails for a non-root user.
+                "--user", "0:0",
+                # Drop capabilities / block privilege escalation even as root:
+                # the harness only needs file I/O and the sidecar.
+                "--cap-drop", "ALL",
+                "--security-opt", "no-new-privileges",
+                "--network", side.network,
+                "--memory", memory, "--memory-swap", memory,
+                "-v", f"{tmpdir}:/work",
+                "-v", f"{POLYGLOT_DIR}:/polyglot-benchmark:ro",
+                "-v", f"{AIDER_DIR}:/aider:ro",
+                "-e", f"OPENAI_API_BASE={sidecar_base_url(base_url, side.name)}",
+                "-e", "OPENAI_API_KEY=dummy",
+                "-e", "AIDER_DOCKER=1",
+            ]
+            for key, value in egress_env.items():
+                cmd += ["-e", f"{key}={value}"]
+            cmd += [AIDER_NATIVE_IMAGE, "bash", "-c", inner]
+            try:
+                proc = subprocess.run(cmd, capture_output=True, text=True,
+                                      timeout=timeout, encoding="utf-8", errors="replace")
+                stderr = proc.stderr or ""
+            except subprocess.TimeoutExpired:
+                subprocess.run(["docker", "kill", name], capture_output=True, timeout=15)
+                stderr = f"timed out after {timeout:.0f}s"
 
         elapsed = time.monotonic() - t0
         data = _read_results(testdir)

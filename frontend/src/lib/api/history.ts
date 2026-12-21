@@ -324,8 +324,9 @@ export interface LeaderboardEntry {
   Benchmark: string;
   Accuracy: string;
   Needles?: string;
-  'Avg TPS': string;
-  'Avg TTFT': string;
+  'Avg TPS': number;
+  'Avg TTFT': number;
+  'Avg Prompt TPS'?: number;
   Passed: string;
   Tokens: number;
   'Context Length'?: string;

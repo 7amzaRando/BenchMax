@@ -170,6 +170,13 @@ class TestLifecycleInvariants:
             "marker_batch_id": "batch", "benchmark_name": "MMLU-Pro",
             "previous_status": "PAUSED",
         }
+        # Notes / pause flag survive a queue round-trip; defaults stay out of
+        # the entry so older queue rows keep their exact shape.
+        with_notes = lifecycle._RunRequest(
+            RunOptions(notes="KV cache: Q8_0", pause_on_no_answer=True)).to_entry(8)
+        assert with_notes["notes"] == "KV cache: Q8_0"
+        assert with_notes["pause_on_no_answer"] is True
+        assert "notes" not in lifecycle._RunRequest(RunOptions()).to_entry(9)
 
     def test_enqueue_request_delegates_to_resume_queue(self):
         request = lifecycle._RunRequest(

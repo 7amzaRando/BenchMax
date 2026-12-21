@@ -21,16 +21,13 @@ except ImportError:
 
 REPO_ROOT = Path(__file__).parents[1]
 DATA_DIR = REPO_ROOT / "data"
+sys.path.insert(0, str(REPO_ROOT))
+
+from backend.benchmarks.zebralogic import build_official_prompt  # noqa: E402
 
 
 def build_prompt(item) -> str:
-    header = item["solution"]["header"]
-    return (
-        f"{item['puzzle']}\n\n"
-        f"{header}\n"
-        "Solve the puzzle. Output ONLY a JSON object with this exact shape:\n"
-        '{"header": ["House", "Name", ...], "rows": [["1", ...], ["2", ...], ...]}'
-    )
+    return build_official_prompt(item["puzzle"], item["solution"])
 
 
 def download_zebralogic():

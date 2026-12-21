@@ -161,9 +161,6 @@ looplab/
 !data/taubench_airline_policy.md
 !data/taubench_airline_user_guidelines.md
 
-# Generated project map (docs/PROJECT_MAP.md stays tracked; the HTML build does not)
-docs/PROJECT_MAP.html
-
 # ── Ad-hoc debugging scripts (not part of test suite) ───────────────
 test_*.py
 !tests/test_*.py

@@ -1,6 +1,7 @@
 """MCP surface: tool registration, /mcp route, install-mcp config merge."""
 import json
 
+import httpx
 import pytest
 from httpx import AsyncClient, ASGITransport
 from backend.main import app
@@ -41,6 +42,79 @@ def test_mcp_route_mounted():
 def test_control_run_rejects_bad_action():
     from mcp_server import control_run
     assert control_run("1", "explode")["error"].startswith("action must be")
+
+
+def _mock_mcp_httpx(monkeypatch, handler):
+    """Swap mcp_server's httpx for a shim whose client routes through handler."""
+    import mcp_server
+
+    class _FakeClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def request(self, method, path, json=None, params=None):
+            return handler(httpx.Request(method, mcp_server.BASE + path,
+                                         json=json, params=params))
+
+        def get(self, path):
+            return handler(httpx.Request("GET", mcp_server.BASE + path))
+
+    class _Shim:
+        Client = _FakeClient
+        ConnectError = httpx.ConnectError
+        ConnectTimeout = httpx.ConnectTimeout
+
+    monkeypatch.setattr(mcp_server, "httpx", _Shim)
+
+
+def test_api_reports_stopped_server_clearly(monkeypatch):
+    import mcp_server
+
+    def refuse(request):
+        raise httpx.ConnectError("connection refused")
+
+    _mock_mcp_httpx(monkeypatch, refuse)
+    with pytest.raises(RuntimeError, match="not running"):
+        mcp_server._api("GET", "/api/health")
+
+
+def test_server_running_probe(monkeypatch):
+    import mcp_server
+
+    def healthy(request):
+        assert request.url.path == "/api/health"
+        return httpx.Response(200, json={"app": "BenchMax", "version": "9.9.9"},
+                              request=request)
+
+    _mock_mcp_httpx(monkeypatch, healthy)
+    assert mcp_server._server_running() == (True, f"BenchMax 9.9.9 at {mcp_server.BASE}")
+
+    def refuse(request):
+        raise httpx.ConnectError("connection refused")
+
+    _mock_mcp_httpx(monkeypatch, refuse)
+    running, detail = mcp_server._server_running()
+    assert running is False and "ConnectError" in detail
+
+
+def test_stdio_requires_running_server(monkeypatch, capsys):
+    import mcp_server
+
+    monkeypatch.setattr(mcp_server, "_server_running",
+                        lambda: (False, "ConnectError: connection refused"))
+    with pytest.raises(SystemExit) as exc:
+        mcp_server._require_running_server()
+    assert exc.value.code == 1
+    assert "no BenchMax server is running" in capsys.readouterr().err
+
+    monkeypatch.setattr(mcp_server, "_server_running", lambda: (True, "ok"))
+    mcp_server._require_running_server()  # running server: no exit
 
 
 def test_get_mcp_info_shape():

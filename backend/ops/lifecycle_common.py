@@ -89,7 +89,7 @@ class _RunRequest:
     def to_entry(self, run_id: int) -> dict:
         """Shape consumed by ``_enqueue_resume``/``_drain_resume_queue``."""
         opts = self.options
-        return {
+        entry = {
             "run_id": run_id,
             "api_url": opts.api_url,
             "api_key": opts.api_key,
@@ -103,6 +103,19 @@ class _RunRequest:
             "benchmark_name": self.benchmark_name,
             "previous_status": self.previous_status,
         }
+        # Only non-default values are added so older queue rows/consumers keep
+        # the exact legacy shape; from_mapping() defaults the rest on restore.
+        if opts.notes:
+            entry["notes"] = opts.notes
+        if opts.pause_on_no_answer is not None:
+            entry["pause_on_no_answer"] = opts.pause_on_no_answer
+        if opts.disable_repetition_detection:
+            entry["disable_repetition_detection"] = True
+        if opts.stream_timeout is not None:
+            entry["stream_timeout"] = opts.stream_timeout
+        if opts.stream_retries is not None:
+            entry["stream_retries"] = opts.stream_retries
+        return entry
 
 
 def _create_run_row(db, model_name: str, benchmark_name: str, params: dict,
@@ -114,6 +127,7 @@ def _create_run_row(db, model_name: str, benchmark_name: str, params: dict,
         status="PENDING",
         batch_id=batch_id,
         parameters=json.dumps(params),
+        notes=(params.get("notes") or "")[:2000] or None,
     )
     db.add(run)
     db.commit()

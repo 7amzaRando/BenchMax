@@ -455,6 +455,51 @@ def resume_run(
             if run.status == "RUNNING":
                 raise RunStateError(f"Cannot resume — run {run_id} is currently RUNNING.")
 
+            # Resolve explicit option updates against the run's stored settings
+            # (omitted fields keep the stored value) and apply them now, before
+            # any resume path: the model-queue-paused branch below re-opens the
+            # run from its stored parameters and must see the same updates.
+            original_params = run.get_parameters()
+            original_notes = run.notes
+            stored = original_params
+            api_url = stored.get("api_url") or options.api_url
+            api_key = stored.get("api_key") or options.api_key
+            temp = stored.get("temperature", options.temperature)
+            max_tokens = stored.get("max_completion_tokens", options.max_tokens)
+            sys_prompt = stored.get("system_prompt", options.system_prompt)
+            quick_test = options.quick_test
+            if quick_test is None:
+                quick_test = stored.get("quick_test", False)
+            disable_rep_detection = options.disable_repetition_detection
+            if disable_rep_detection is None:
+                disable_rep_detection = stored.get("disable_repetition_detection", False)
+            stream_timeout = options.stream_timeout
+            if stream_timeout is None:
+                stream_timeout = stored.get("stream_timeout")
+            stream_retries = options.stream_retries
+            if stream_retries is None:
+                stream_retries = stored.get("stream_retries")
+            stream_timeout, stream_retries = clamp_stream_opts(stream_timeout, stream_retries)
+            # Only an explicit value changes the run's setting: a bare resume
+            # from History must keep a previously enabled auto-pause.
+            pause_on_no_answer = options.pause_on_no_answer
+            if pause_on_no_answer is None:
+                pause_on_no_answer = bool(stored.get("pause_on_no_answer"))
+            stored_params = dict(stored)
+            stored_params["disable_repetition_detection"] = disable_rep_detection
+            stored_params["stream_timeout"] = stream_timeout
+            stored_params["stream_retries"] = stream_retries
+            stored_params["pause_on_no_answer"] = bool(pause_on_no_answer)
+            if options.context_length is not None:
+                stored_params["context_length"] = options.context_length
+            # Notes are set at launch; a resume only overwrites them when the
+            # caller explicitly sends a non-empty value (the API default is "").
+            resume_notes = (options.notes or "").strip()[:2000]
+            if resume_notes:
+                stored_params["notes"] = resume_notes
+                run.notes = resume_notes
+            run.set_parameters(stored_params)
+
             # Paused inside a live model queue: the queue worker is holding the
             # model loaded and waiting for this exact run. Do NOT enqueue a new
             # benchmark thread (it would score against whatever model happens
@@ -489,26 +534,6 @@ def resume_run(
                 )
                 return f"Run {run_id} resumed in model queue."
 
-            stored = run.get_parameters()
-            api_url = stored.get("api_url") or options.api_url
-            api_key = stored.get("api_key") or options.api_key
-            temp = stored.get("temperature", options.temperature)
-            max_tokens = stored.get("max_completion_tokens", options.max_tokens)
-            sys_prompt = stored.get("system_prompt", options.system_prompt)
-            quick_test = options.quick_test
-            if quick_test is None:
-                quick_test = stored.get("quick_test", False)
-            disable_rep_detection = options.disable_repetition_detection
-            if disable_rep_detection is None:
-                disable_rep_detection = stored.get("disable_repetition_detection", False)
-            stream_timeout = options.stream_timeout
-            if stream_timeout is None:
-                stream_timeout = stored.get("stream_timeout")
-            stream_retries = options.stream_retries
-            if stream_retries is None:
-                stream_retries = stored.get("stream_retries")
-            stream_timeout, stream_retries = clamp_stream_opts(stream_timeout, stream_retries)
-
             remaining_ids = None
             marker_batch_id = None
             if run.batch_id:
@@ -540,14 +565,6 @@ def resume_run(
             # Queue it and drain synchronously: on an idle server this starts
             # the run right away, otherwise it stays queued and starts when
             # the active run's thread finishes.
-            original_params = run.get_parameters()
-            stored_params = dict(original_params)
-            stored_params["disable_repetition_detection"] = disable_rep_detection
-            stored_params["stream_timeout"] = stream_timeout
-            stored_params["stream_retries"] = stream_retries
-            if options.context_length is not None:
-                stored_params["context_length"] = options.context_length
-            run.set_parameters(stored_params)
             previous_status = run.status
             run.status = "PENDING"
             run.ended_at = None
@@ -589,6 +606,7 @@ def resume_run(
                 # so the user's new params must not be persisted.
                 run.status = previous_status
                 run.set_parameters(original_params)
+                run.notes = original_notes
                 db.commit()
                 logger.info(f"Resume for run {run_id} already queued — leaving it queued.")
                 return f"Run {run_id} is already queued to resume — it will start when the active run finishes."
@@ -711,5 +729,14 @@ def update_run_notes(run_id: int, notes: str) -> str:
         if not run:
             raise RunNotFoundError(run_id)
         run.notes = notes or ""
+        # Launch-time notes also live in parameters (staged by
+        # _build_run_params); keep the two copies from diverging so a resume
+        # or export never resurrects a stale annotation.
+        params = run.get_parameters()
+        if notes:
+            params["notes"] = notes
+        else:
+            params.pop("notes", None)
+        run.set_parameters(params)
         db.commit()
         return run.notes

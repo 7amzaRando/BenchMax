@@ -13,8 +13,9 @@ from backend.database import Run, Result
 from backend.paths import dataset_load_dirs
 from backend.lm_studio.client import LMStudioClient
 from backend.observability import (SCORER_REV, classify_error,
-                                       answer_shape, itl_stats,
+                                       answer_shape, itl_stats, json_safe,
                                        sanitize_messages)
+from backend.benchmarks.scoring import answer_text
 
 logger = logging.getLogger(__name__)
 
@@ -188,6 +189,11 @@ _STATUS_CHECK_INTERVAL = 50
 # ... or when the last check is older than this (slow long-context samples
 # where N iterations could take an hour — pause/halt UI feedback stays fresh).
 _STATUS_STALE_SECS = 5.0
+
+# Reasoning-budget auto-pause: same shape as the poll warning (enough graded
+# samples, at least half without a final answer).
+_NO_ANSWER_PAUSE_MIN = 5
+_NO_ANSWER_PAUSE_RATE = 0.5
 
 
 def resolve_data_file(caller_file: str, filename: str) -> str | None:
@@ -446,6 +452,16 @@ class BaseBenchmark(ABC):
         if scoring_details is not None:
             d["scoring_details"] = scoring_details
         d.update(extra)
+
+        # One no-answer definition for every benchmark: the model spent its
+        # budget thinking and nothing gradeable followed. Stamped centrally so
+        # the reasoning-budget notice and auto-pause count identically for all
+        # benchmarks instead of depending on each one's error wording.
+        _, no_answer = answer_text(gen)
+        if no_answer:
+            sd = dict(d.get("scoring_details") or {})
+            sd.setdefault("no_answer", True)
+            d["scoring_details"] = sd
 
         # Expanded per-sample observability. Kept under one reserved key so it
         # surfaces in exports/API via sample_meta without polluting existing
@@ -759,6 +775,12 @@ class BaseBenchmark(ABC):
                     else_=0)).label("pt_n"),
                 _sa_func.sum(_sa_case((_not_skipped, _sa_func.coalesce(Result.thinking_tokens, 0)), else_=0)).label("think"),
                 _sa_func.sum(_sa_case((_not_skipped, _sa_func.coalesce(Result.response_tokens, 0)), else_=0)).label("resp"),
+                _sa_func.sum(_sa_case((
+                    _not_skipped & _sa_or(
+                        Result.error_message.like("%cut off mid-thinking%"),
+                        _sd.like('%"no_answer": true%'),
+                        _sd.like('%"no_answer":true%')),
+                    1), else_=0)).label("noanswer"),
             ).filter(Result.run_id == run_id).first()
             if agg is not None:
                 try:
@@ -782,6 +804,7 @@ class BaseBenchmark(ABC):
                         "resp_tk": int(agg.resp or 0),
                         "total_tk": int((agg.think or 0) + (agg.resp or 0)),
                         "tk_list": tk_list,
+                        "no_answer": int(agg.noanswer or 0),
                     }
         except Exception:
             logger.debug("Live stats seeding failed for run %s", run_id, exc_info=True)
@@ -888,6 +911,35 @@ class BaseBenchmark(ABC):
             return "halted", last_check
         return "ok", last_check
 
+    def _maybe_pause_on_no_answer(self, run, run_id: int,
+                                  params: Dict[str, Any],
+                                  run_logger, ctx) -> None:
+        """Pause the run once when most samples had no final answer.
+
+        Opt-in (``pause_on_no_answer`` run option). The normal pause path then
+        takes over: the loop flushes and leaves the run PAUSED, resumable with a
+        larger budget. A queued model-queue run pauses in place instead.
+        """
+        if not params.get("pause_on_no_answer"):
+            return
+        if params.get("_no_answer_auto_paused") or run.status != "RUNNING":
+            return
+        live = get_live_stats(run_id) or {}
+        total = int(live.get("total") or 0)
+        no_answer = int(live.get("no_answer") or 0)
+        if total < _NO_ANSWER_PAUSE_MIN or no_answer / total < _NO_ANSWER_PAUSE_RATE:
+            return
+        params["_no_answer_auto_paused"] = True
+        run.set_parameters({k: v for k, v in params.items()
+                            if k not in ("_halt_event", "_pause_event")})
+        run.status = "PAUSED"
+        self.db.commit()
+        ctx.last_status_check = 0.0  # force the pause check next iteration
+        run_logger.warning(
+            "Auto-paused: %d/%d samples had no final answer (the model may be "
+            "running out of budget mid-thinking). Raise max tokens, then resume.",
+            no_answer, total)
+
     def _store_repetition(self, run_id: int, run, sample: Dict[str, Any],
                           i: int, result_data: Dict[str, Any], run_logger,
                           params: Dict[str, Any] | None = None) -> None:
@@ -973,13 +1025,16 @@ class BaseBenchmark(ABC):
         extra = {k: v for k, v in result_data.items() if k not in standard_keys}
         if "scoring_details" in result_data:
             sd = _with_persisted_category(sample, result_data["scoring_details"])
-            scoring_details = json.dumps(sd) if not isinstance(sd, str) else sd
         elif extra:
-            extra = _with_persisted_category(sample, extra)
-            scoring_details = json.dumps(extra)
+            sd = _with_persisted_category(sample, extra)
         else:
-            persisted = _with_persisted_category(sample, None)
-            scoring_details = json.dumps(persisted) if persisted else None
+            sd = _with_persisted_category(sample, None)
+        if isinstance(sd, str):
+            scoring_details = sd  # already serialized by the benchmark
+        else:
+            # NaN/Inf are not valid JSON and would poison exports (they bypass
+            # the API layer's sanitizer).
+            scoring_details = json.dumps(json_safe(sd)) if sd else None
         return Result(
             run_id=run_id,
             task_id=sample.get("task_id", f"sample_{i}"),
@@ -999,7 +1054,7 @@ class BaseBenchmark(ABC):
             error_category=error_category,
             attempt_index=retry_count,
             retried_task_ids=retried_ids_json,
-            sample_meta_json=json.dumps(sample_meta, default=str) if sample_meta else None,
+            sample_meta_json=json.dumps(json_safe(sample_meta), default=str) if sample_meta else None,
         )
 
     def _store_sample_failure(self, run_id: int, run, sample: Dict[str, Any], i: int,
@@ -1216,13 +1271,16 @@ class BaseBenchmark(ABC):
                             continue
                         docker_give_up = docker_action == "give_up"
 
-                        result_record = self._result_to_record(run_id, sample, i, result_data, params)
+                        result_record = self._result_to_record(
+                            run_id, sample, i, result_data, params)
                         ctx.result_buffer.append(result_record)
                         ctx.batch_count += 1
                         ctx.consecutive_failures = 0
                         run.current_index = i + 1
                         set_live_progress(run_id, i + 1)
                         update_live_stats(run_id, result_data)
+                        self._maybe_pause_on_no_answer(run, run_id, params,
+                                                       run_logger, ctx)
 
                         # Push progress to opted-in webhooks. The callee throttles
                         # (10s minimum per run) and never raises — a broken hook

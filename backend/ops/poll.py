@@ -35,6 +35,11 @@ from backend.ops.stats import (
 
 logger = logging.getLogger(__name__)
 
+# Mid-run reasoning-budget warning: enough graded samples to be meaningful and
+# at least half of them without a final answer.
+_NO_ANSWER_NOTICE_MIN = 5
+_NO_ANSWER_NOTICE_RATE = 0.5
+
 
 def _diag_history_enabled() -> bool:
     """Whether the telemetry ring buffer has a consumer.
@@ -133,6 +138,8 @@ def build_poll_payload(result: dict):
             "token_stats": result["token_stats"],
             "eta": result.get("run_eta_str", ""),
             "eta_seconds": result.get("run_eta_seconds"),
+            "no_answer": result.get("no_answer", 0),
+            "reasoning_notice": result.get("reasoning_notice"),
         },
         "batch_progress": {
             "progress": result["batch_prog_val"],
@@ -202,6 +209,8 @@ def poll(active_run_id: int | None = None) -> dict:
         "run_eta_str": "", "run_eta_seconds": None,
         "anti_loop": {"rejected": 0, "tokens_saved": 0, "time_saved_s": 0.0},
         "docker_wait": None,
+        "no_answer": 0,
+        "reasoning_notice": None,
     }
 
     def _apply_run(run, db) -> None:
@@ -230,6 +239,31 @@ def poll(active_run_id: int | None = None) -> dict:
             "run_eta_seconds": rp.get("eta_seconds"),
         })
         run_prog["anti_loop"] = _anti_loop_for_poll(run, db)
+        # Reasoning-budget signal: many samples with no final answer usually
+        # means the model spent the whole max_tokens budget thinking. Warn
+        # mid-run instead of leaving it to a TROUBLESHOOTING row after the fact.
+        total_na = int(stats.get("total") or 0)
+        na = int(stats.get("no_answer") or 0)
+        run_prog["no_answer"] = na
+        notice = None
+        if total_na >= _NO_ANSWER_NOTICE_MIN and na / total_na >= _NO_ANSWER_NOTICE_RATE:
+            p = run.get_parameters() or {}
+            budget = p.get("max_completion_tokens") or p.get("max_tokens")
+            notice = {
+                "run_id": run.id,
+                "no_answer": na,
+                "total": total_na,
+                "rate": round(na / total_na, 3),
+                "max_tokens": budget,
+                "auto_pause": bool(p.get("pause_on_no_answer")),
+                "message": (
+                    f"{na} of {total_na} samples produced no final answer - the model "
+                    f"is likely running out of budget mid-thinking"
+                    + (f" (max tokens: {budget})" if budget else "")
+                    + ". Raise the token budget or retry the no-answer samples."
+                ),
+            }
+        run_prog["reasoning_notice"] = notice
         # Mid-run Docker-loss wait: surface it in the structured payload and
         # in the status line the UI already renders, so the pause is visible.
         docker_wait = _state.get_docker_wait(run.id)

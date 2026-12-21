@@ -105,7 +105,65 @@ class TestBuildRunParams:
         assert params["stream_timeout"] == 300.0
         assert params["stream_retries"] == 0
 
+    def test_notes_included_when_set(self):
+        from backend.operations import _build_run_params
+        from backend.ops.run_options import RunOptions
+        params = _build_run_params(RunOptions(notes="  KV cache: Q8_0 · Batch size: 512  "))
+        assert params["notes"] == "KV cache: Q8_0 · Batch size: 512"
+        assert params["_run_meta"]["effective_config"]["notes"] == params["notes"]
 
+    def test_notes_absent_when_empty_and_capped(self):
+        from backend.operations import _build_run_params
+        from backend.ops.run_options import RunOptions
+        assert "notes" not in _build_run_params(RunOptions(notes="   "))
+        long_params = _build_run_params(RunOptions(notes="x" * 5000))
+        assert len(long_params["notes"]) == 2000
+
+    def test_create_run_row_carries_notes(self):
+        from unittest.mock import MagicMock
+        from backend.ops.lifecycle_common import _create_run_row
+        db = MagicMock()
+        row = _create_run_row(db, "m", "MMLU-Pro", {"notes": "KV cache: F16"}, "batch")
+        assert row.notes == "KV cache: F16"
+        row2 = _create_run_row(db, "m", "MMLU-Pro", {"a": 1}, "batch")
+        assert row2.notes is None
+
+
+class TestUpdateRunNotes:
+    def test_notes_update_keeps_parameters_in_sync(self, monkeypatch):
+        from contextlib import contextmanager
+        from backend.database import Run
+        from backend.ops import lifecycle_run
+
+        run = Run(model_name="m", benchmark_name="b", status="COMPLETED",
+                  parameters='{"temperature": 0.5, "notes": "old"}')
+
+        class _Query:
+            def filter(self, *_a):
+                return self
+
+            def first(self):
+                return run
+
+        class _DB:
+            def query(self, *_a):
+                return _Query()
+
+            def commit(self):
+                pass
+
+        @contextmanager
+        def _fake_get_db():
+            yield _DB()
+
+        monkeypatch.setattr(lifecycle_run, "get_db", _fake_get_db)
+        assert lifecycle_run.update_run_notes(1, "KV cache: Q8_0") == "KV cache: Q8_0"
+        assert run.notes == "KV cache: Q8_0"
+        assert run.get_parameters()["notes"] == "KV cache: Q8_0"
+        assert run.get_parameters()["temperature"] == 0.5  # other params intact
+        lifecycle_run.update_run_notes(1, "")
+        assert run.notes == ""
+        assert "notes" not in run.get_parameters()
 
 
 class TestPollStructure:

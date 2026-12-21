@@ -22,6 +22,7 @@ export interface RunDefaults {
   contextLength: number
   streamTimeout: number
   streamRetries: number
+  pauseOnNoAnswer: boolean
 }
 
 export interface Settings {
@@ -40,6 +41,8 @@ interface BenchMaxState {
   activeTab: string
   activeRunId: number | null
   activeBatchId: string | null
+  /** Run the History tab should reveal (set by Leaderboard's "View"). */
+  historyFocusRunId: number | null
   connection: ConnectionState
   runStatus: PollResponse | null
   theme: ThemeId
@@ -63,6 +66,7 @@ export type Action =
   | { type: 'SET_ACTIVE_TAB'; payload: string }
   | { type: 'SET_ACTIVE_RUN_ID'; payload: number | null }
   | { type: 'SET_ACTIVE_BATCH_ID'; payload: string | null }
+  | { type: 'SET_HISTORY_FOCUS_RUN'; payload: number | null }
   | { type: 'SET_CONNECTION'; payload: Partial<ConnectionState> }
   | { type: 'SET_RUN_STATUS'; payload: PollResponse | null }
   | { type: 'SET_THEME'; payload: ThemeId }
@@ -118,6 +122,7 @@ export const DEFAULT_SETTINGS: Settings = {
     contextLength: 65536,
     streamTimeout: 300,
     streamRetries: 1,
+    pauseOnNoAnswer: false,
   },
   exportFormat: 'CSV',
   runPollMs: 3000,
@@ -168,6 +173,7 @@ export function sanitizeSettingsPatch(input: unknown): Omit<Partial<Settings>, '
   const contextLength = _num(rdIn.contextLength, 0, 1048576); if (contextLength !== undefined) rd.contextLength = Math.round(contextLength)
   const streamTimeout = _num(rdIn.streamTimeout, 0, 7200); if (streamTimeout !== undefined) rd.streamTimeout = streamTimeout
   const streamRetries = _num(rdIn.streamRetries, 0, 5); if (streamRetries !== undefined) rd.streamRetries = Math.round(streamRetries)
+  const pauseOnNoAnswer = _bool(rdIn.pauseOnNoAnswer); if (pauseOnNoAnswer !== undefined) rd.pauseOnNoAnswer = pauseOnNoAnswer
   if (Object.keys(rd).length) out.runDefaults = rd
 
   const exportFormat = _oneOf(i.exportFormat, ['CSV', 'JSON', 'XLSX'] as const); if (exportFormat !== undefined) out.exportFormat = exportFormat
@@ -208,6 +214,7 @@ const initialState: BenchMaxState = {
   activeTab: 'connection',
   activeRunId: null,
   activeBatchId: null,
+  historyFocusRunId: null,
   connection: { ...defaultConnection, apiUrl: loadedSettings.providerUrl || defaultConnection.apiUrl },
   runStatus: null,
   theme: loadInitialTheme(),
@@ -242,6 +249,10 @@ function reducer(state: BenchMaxState, action: Action): BenchMaxState {
       return { ...state, activeRunId: action.payload }
     case 'SET_ACTIVE_BATCH_ID':
       return { ...state, activeBatchId: action.payload }
+    case 'SET_HISTORY_FOCUS_RUN':
+      return state.historyFocusRunId === action.payload
+        ? state
+        : { ...state, historyFocusRunId: action.payload }
     case 'SET_CONNECTION':
       return { ...state, connection: { ...state.connection, ...action.payload } }
     case 'SET_RUN_STATUS':

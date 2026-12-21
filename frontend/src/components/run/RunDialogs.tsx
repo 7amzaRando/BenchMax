@@ -13,6 +13,7 @@ export function RunDialogs({ composer, queue }: { composer: RunComposerControlle
     errorDialog, setErrorDialog, scheduleOpen, setScheduleOpen,
     selectedModels, selectedBenchmarks, connection, useCustomTemp, temperature, maxTokens,
     systemPrompt, quickTest, disableRepDetection, contextLength, streamTimeout, streamRetries,
+    runNotes, pauseOnNoAnswer,
   } = { ...composer, ...queue }
   return (
     <>
@@ -30,6 +31,8 @@ export function RunDialogs({ composer, queue }: { composer: RunComposerControlle
           temperature: useCustomTemp ? temperature : undefined,
           max_completion_tokens: maxTokens,
           system_prompt: systemPrompt,
+          notes: runNotes.trim() || undefined,
+          pause_on_no_answer: pauseOnNoAnswer,
           quick_test: quickTest,
           disable_repetition_detection: disableRepDetection,
           context_length: contextLength,

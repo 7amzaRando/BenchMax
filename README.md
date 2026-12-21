@@ -40,7 +40,7 @@ Docker sandbox.
   comparisons, not billing.
 - **Built for comparing models.** Batch queues, multi-model load/unload queues, pause/resume
   from the exact sample, in-place retries, head-to-head charts and exports.
-- **Agent-ready.** A 64-command CLI, a 31-tool MCP server, a REST API and run-event webhooks.
+- **Agent-ready.** A <!-- BEGIN GENERATED:cli-count -->65<!-- END GENERATED:cli-count --> CLI, a 31-tool MCP server, a REST API and run-event webhooks.
 - **Extensible.** Drop a JSON benchmark into Settings and run it with the same scorers - no
   Python and no rebuild.
 - **Free and open source** (AGPL v3) by [**Rando**](https://github.com/7amzaRando).
@@ -107,16 +107,17 @@ version tag (`vX.Y.Z`) also builds one on GitHub Actions and attaches it to the 
 
 **Docker is optional.** Seven benchmarks require Docker: HumanEval, HumanEval+, BigCodeBench
 (both subsets), LiveCodeBench and Aider Polyglot run in the `benchmax-sandbox` container
-(BigCodeBench uses network access to match the official harness), and Aider Polyglot (Native)
-runs in its own `benchmax-aider-bench` image. The other 32 run with zero setup. Build the sandbox
-image once from **Connection → Build Docker Image** (Docker Desktop required). LiveBench's coding
-slice and CRUXEval's input tasks use Docker when it is available and skip cleanly when it is not.
+(BigCodeBench reaches the public internet through a filtering egress proxy that blocks the host
+and LAN, matching the official harness), and Aider Polyglot (Native) runs in its own
+`benchmax-aider-bench` image. The other 32 run with zero setup. Build the sandbox image once from
+**Connection → Build Docker Image** (Docker Desktop required). LiveBench's coding slice and
+CRUXEval's input tasks use Docker when it is available and skip cleanly when it is not.
 
 ---
 
 ## Benchmark Suite
 
-39 benchmarks · 43,521 samples · 10 categories.
+<!-- BEGIN GENERATED:readme-suite -->39 benchmarks · 43,521 samples · 10 categories.
 
 | Category | Benchmarks | Samples |
 |---|---:|---:|
@@ -125,12 +126,12 @@ slice and CRUXEval's input tasks use Docker when it is available and skip cleanl
 | Tool-Use | 4 | 5,011 |
 | Coding | 9 | 3,941 |
 | Composite | 4 | 1,886 |
-| Long-Context | 3 | 1,567 |
 | Vision | 2 | 1,710 |
+| Long-Context | 3 | 1,567 |
 | Instruction | 2 | 841 |
 | Safety | 2 | 600 |
 | Speed | 2 | 10 |
-| **Total** | **39** | **43,521** |
+| **Total** | **39** | **43,521** |<!-- END GENERATED:readme-suite -->
 
 Highlights include MMLU-Pro (12,032 questions), HellaSWAG (10,042), BFCL (4,696 function
 calls), Long Context Memory (1,542), CRUXEval (1,600), LiveBench (1,436), ARC-Challenge (1,172),
@@ -164,13 +165,13 @@ Full list with sample counts, scoring methods and license notes: **[docs/BENCHMA
 
 ### Automation
 
-- **CLI** - 64 commands covering the whole API, with `--json` and `--wait` for scripts.
+- **CLI** - <!-- BEGIN GENERATED:cli-count -->65<!-- END GENERATED:cli-count --> commands covering the whole API, with `--json` and `--wait` for scripts.
   ```powershell
   py cli.py run --model qwen3.5-0.8b --benchmark HumanEval --quick-test --wait
   ```
 - **MCP** - 31 tools for Claude, OpenCode, Cursor and VS Code; register with
   `py cli.py install-mcp`.
-- **REST API** - 90 handlers across 77 paths (88 in `backend/api.py` plus health and shutdown),
+- **REST API** - <!-- BEGIN GENERATED:api-handlers-total -->92<!-- END GENERATED:api-handlers-total --> handlers across <!-- BEGIN GENERATED:api-paths-total -->78<!-- END GENERATED:api-paths-total --> paths (<!-- BEGIN GENERATED:api-handlers -->90<!-- END GENERATED:api-handlers --> in `backend/api.py` plus health and shutdown),
   mirrored under `/api/v1/*`, with Swagger UI at `/docs`.
 - **Webhooks** - subscribe to run events (completion, progress, start/pause/resume/halt/cancel/queue)
   and get a background POST when they fire.
@@ -193,9 +194,11 @@ FastAPI single process @ :8000
 
 No worker processes, no message queue, no cloud dependency. The server serves the built SPA and
 the API on one port. The sandbox runs with `--cap-drop ALL --network none
---security-opt no-new-privileges` by default; the exceptions are Aider Polyglot's three
-crates.io samples (host pinned to loopback), BigCodeBench (network access, matching the official
-harness) and Aider Polyglot (Native) (bridge networking to reach LM Studio).
+--security-opt no-new-privileges` by default. BigCodeBench gets public-internet egress only
+through a filtering proxy on an internal Docker network (host/LAN/metadata denied); Aider
+Polyglot (Native) uses an internal network plus a sidecar that forwards solely to the configured
+model endpoint; Aider Polyglot's three crates.io Rust samples get the same public-only
+proxy for their dependency downloads. No benchmark container gets a route to the host or LAN.
 
 A deeper map - module boundaries, run lifecycle, invariants and sharp edges - is in
 **[docs/PROJECT_MAP.md](docs/PROJECT_MAP.md)**.

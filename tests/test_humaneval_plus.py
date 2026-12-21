@@ -135,18 +135,9 @@ class TestHumanEvalPlusGrading:
         assert result["correct"] is correct
         assert result["error_message"] == expected_error
         assert result["scoring_details"]["category"] == "HumanEval+"
-        assert result["scoring_details"]["official_protocol"] is True
         kwargs = grader.call_args.kwargs
         assert kwargs["use_docker"] is True
         assert kwargs["fast_check"] is True
-
-    def test_temperature_marks_result_non_comparable(self):
-        bench = _make_bench("```python\ndef double(x):\n    return x * 2\n```")
-        with patch("backend.benchmarks.humaneval_plus.grade", return_value=_verdict()):
-            result = _run_async(bench.evaluate_sample(_sample(), {"temperature": 0.7}, "test-model"))
-        assert result["correct"] is True
-        assert result["scoring_details"]["official_protocol"] is False
-        assert "temperature" in result["scoring_details"]["official_protocol_reason"]
 
     def test_no_answer_fails_closed_without_grading(self):
         # A reasoning model that spent its whole budget thinking must not be
@@ -162,7 +153,6 @@ class TestHumanEvalPlusGrading:
         assert result["correct"] is False
         assert result["error_message"] == NO_ANSWER_ERROR
         assert result["scoring_details"]["category"] == "HumanEval+"
-        assert result["scoring_details"]["official_protocol"] is False
         grader.assert_not_called()
 
     def test_docker_unavailable_marks_sample_skipped_not_wrong(self):
@@ -174,7 +164,6 @@ class TestHumanEvalPlusGrading:
         assert result["error_message"] == "Skipped: boom"
         assert result["scoring_details"]["skipped"] is True
         assert result["scoring_details"]["skip_reason"] == "docker_unavailable"
-        assert result["scoring_details"]["official_protocol"] is False
 
 
 class TestHumanEvalPlusSandbox:

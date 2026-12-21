@@ -7,7 +7,7 @@ import time
 
 from sqlalchemy import (
     Float as sa_Float, Integer as sa_Integer, case as sa_case,
-    cast as sa_cast, func as sa_func,
+    cast as sa_cast, func as sa_func, or_ as sa_or,
 )
 
 from backend.database import Result, Run
@@ -155,6 +155,7 @@ def _compute_run_stats_sql(db, run_id: int) -> dict:
         "total_tk": 0, "think_tk": 0, "resp_tk": 0,
         "avg_tps": 0.0, "avg_ttft": 0.0, "avg_prompt_tps": 0.0,
         "avg_tokens": 0, "median_tokens": 0.0, "accuracy": 0.0, "correct": 0, "total": 0, "skipped": 0,
+        "no_answer": 0,
     })
 
 
@@ -280,6 +281,13 @@ def _compute_batch_stats_sql(db, run_ids: list[int]) -> dict[int, dict]:
         sa_func.sum(sa_case((graded, token_expr), else_=0)).label("total_tk"),
         sa_func.sum(sa_case((graded, sa_func.coalesce(Result.thinking_tokens, 0)), else_=0)).label("think_tk"),
         sa_func.sum(sa_case((graded, sa_func.coalesce(Result.response_tokens, 0)), else_=0)).label("resp_tk"),
+        # Mirrors is_no_answer_result() (ops/state.py): cut-off-mid-thinking
+        # error text or the explicit scoring_details flag. The live stats keep
+        # this in memory; the SQL fallback must not silently report 0.
+        sa_func.sum(sa_case((graded & sa_or(
+            Result.error_message.like("%cut off mid-thinking%"),
+            Result.scoring_details.like('%"no_answer": true%'),
+            Result.scoring_details.like('%"no_answer":true%')), 1), else_=0)).label("no_answer"),
     ).filter(Result.run_id.in_(run_ids)).group_by(Result.run_id).all()
     # Median per-sample tokens. The old implementation re-ran a window sort
     # over every result row on every poll tick (3s/tab), even when nothing had
@@ -354,6 +362,7 @@ def _compute_batch_stats_sql(db, run_ids: list[int]) -> dict[int, dict]:
             "median_tokens": round(float(median_tk.get(row.run_id, 0.0)), MEDIAN_PRECISION),
             "accuracy": _accuracy_pct(correct, total),
             "correct": correct, "total": total, "skipped": int(row.skipped or 0),
+            "no_answer": int(row.no_answer or 0),
         }
     # Fill in missing run_ids (no results yet) with empty stats
     for rid in run_ids:
@@ -363,6 +372,7 @@ def _compute_batch_stats_sql(db, run_ids: list[int]) -> dict[int, dict]:
                 "total_tk": 0, "think_tk": 0, "resp_tk": 0,
                 "avg_tps": 0.0, "avg_ttft": 0.0, "avg_prompt_tps": 0.0,
                 "avg_tokens": 0, "median_tokens": 0.0, "accuracy": 0.0, "correct": 0, "total": 0, "skipped": 0,
+                "no_answer": 0,
             }
     with _batch_stats_memo_lock:
         if len(_batch_stats_memo) >= _BATCH_STATS_MEMO_MAX:

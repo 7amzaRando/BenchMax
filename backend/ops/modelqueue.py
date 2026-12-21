@@ -117,6 +117,8 @@ def _queue_definition(cfg: _QueueConfig) -> dict:
             "context_length": opts.context_length,
             "stream_timeout": opts.stream_timeout,
             "stream_retries": opts.stream_retries,
+            "notes": opts.notes,
+            "pause_on_no_answer": opts.pause_on_no_answer,
         },
     }
 
@@ -364,6 +366,7 @@ def _stage_model_runs(cfg: _QueueConfig, model_id: str, benches: list[str]) -> l
                 status="PENDING",
                 batch_id=cfg.queue_id,
                 parameters=json.dumps(mparams),
+                notes=(mparams.get("notes") or "")[:2000] or None,
             )
             db.add(run)
             db.commit()
@@ -825,7 +828,8 @@ def get_model_queue_state() -> dict:
                     if live is not None and live > progress:
                         progress = live
                 except Exception:
-                    pass
+                    logger.debug("live progress unavailable for queue run %s",
+                                 run.id, exc_info=True)
                 state["sample_progress"] = progress
                 state["total_samples"] = run.total_samples or 0
                 # SQL aggregate: loading every full Result row (megabyte

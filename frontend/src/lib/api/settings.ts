@@ -33,6 +33,34 @@ export function openStorageFolder(key: string) {
   });
 }
 
+// — Optional LLM judge (refusal benchmarks) —
+
+export interface JudgeConfig {
+  api_url: string
+  model: string
+  enabled: boolean
+  api_key_set: boolean
+  /** Constant mask ("********"), never a prefix of the stored key. */
+  api_key: string
+}
+
+export function getJudgeConfig() {
+  return fetchJson<JudgeConfig>('/judge')
+}
+
+/** Omit api_key to keep the stored key; pass "" to clear it. */
+export function setJudgeConfig(body: {
+  api_url: string
+  model: string
+  api_key?: string
+  enabled?: boolean
+}) {
+  return fetchJson<JudgeConfig>('/judge', {
+    method: 'POST',
+    body: JSON.stringify(body),
+  })
+}
+
 // — Custom benchmarks (user-authored JSON definitions) —
 
 export interface RescorePreview {

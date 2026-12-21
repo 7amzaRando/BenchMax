@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import math
 import platform
 import re
 import sys
@@ -19,6 +20,7 @@ from typing import Any, Dict, Iterable, Optional
 import psutil
 
 from backend import version as app_version
+from backend.lm_studio.kv_cache import detect_kv_cache_quant
 
 logger = logging.getLogger(__name__)
 
@@ -27,6 +29,22 @@ SCORER_REV = "2026-11-28.1"
 
 def utcnow() -> datetime:
     return datetime.now(timezone.utc)
+
+
+def json_safe(value: Any) -> Any:
+    """Recursively replace non-finite floats (nan/inf) with None.
+
+    Python's ``json.dumps`` emits bare ``NaN``/``Infinity`` by default, which
+    is not valid JSON: it breaks strict consumers and escapes the API layer's
+    render-boundary sanitizer (exports read the DB directly).
+    """
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, dict):
+        return {k: json_safe(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [json_safe(v) for v in value]
+    return value
 
 
 def environment_meta() -> Dict[str, Any]:
@@ -60,6 +78,8 @@ def model_meta(client: Any, model_name: str,
     """Best-effort identity of the actually loaded model."""
     out: Dict[str, Any] = {"model_instance_id": None,
                           "model_quantization": None,
+                          "kv_cache_k_quant": None,
+                          "kv_cache_v_quant": None,
                           "context_length_actual": None,
                           "context_length_loaded": None}
     # ``get_models_metadata`` is async — callers must pass the already-awaited
@@ -83,6 +103,11 @@ def model_meta(client: Any, model_name: str,
         config = (loaded_instances[0].get("config") or {}) if loaded_instances else {}
         out["context_length_loaded"] = (entry.get("loaded_context_length")
                                         or config.get("context_length"))
+        # LM Studio's API omits the KV-cache types; read its saved load
+        # defaults on disk instead (best effort, None when unknown).
+        kv = detect_kv_cache_quant(model_name, publisher=entry.get("publisher"))
+        out["kv_cache_k_quant"] = kv["k_cache_quant"]
+        out["kv_cache_v_quant"] = kv["v_cache_quant"]
     except Exception as exc:  # never break a run for telemetry
         logger.debug("model metadata probe failed: %s", exc)
     return out

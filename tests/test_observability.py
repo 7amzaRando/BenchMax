@@ -63,6 +63,37 @@ def test_run_and_result_meta_round_trip():
     assert row.get_meta()["itl"]["itl_p50_ms"] == 12
 
 
+def test_json_safe_replaces_non_finite_floats():
+    from backend.observability import json_safe
+    assert json_safe({"a": float("nan"), "b": [float("inf"), 1.5],
+                      "c": "x", "d": {"e": float("-inf")}}) == {
+        "a": None, "b": [None, 1.5], "c": "x", "d": {"e": None}}
+
+
+def test_result_stamps_no_answer_centrally():
+    # Every benchmark gets the same no-answer annotation, regardless of its
+    # own error wording (the reasoning-budget notice depends on it).
+    bench = _Bench.__new__(_Bench)
+    bench.client = _Client()
+    out = BaseBenchmark._result(
+        bench, "p",
+        {"raw_response": "thinking only", "answer_content": "",
+         "thinking_content": "why", "thinking_tokens": 5, "response_tokens": 0})
+    assert out["scoring_details"]["no_answer"] is True
+    ok = BaseBenchmark._result(
+        bench, "p",
+        {"raw_response": "the answer", "answer_content": "the answer"})
+    assert not (ok.get("scoring_details") or {}).get("no_answer")
+
+
+def test_result_to_record_never_writes_nan_json():
+    rec = BaseBenchmark._result_to_record(
+        1, {"task_id": "t"}, 0,
+        {"scoring_details": {"x": float("nan"), "y": 1.0}}, {})
+    assert "NaN" not in rec.scoring_details
+    assert json.loads(rec.scoring_details) == {"x": None, "y": 1.0}
+
+
 def test_error_classification():
     assert classify_error("Repetition detected — model output is looping") == "repetition"
     assert classify_error("LM Studio stream ConnectError after 3 attempts") == "transport"

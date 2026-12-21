@@ -140,8 +140,8 @@ class TestMiniDataset:
 
 
 class TestAiderNetworkGate:
-    """Only samples whose own manifest requires crates.io at grade time may
-    reach the network; everything else runs --network none."""
+    """Only samples whose own manifest requires crates.io at grade time get the
+    filtered egress proxy; everything else runs --network none."""
 
     def _sample(self, task_id, extra_files):
         return {"task_id": task_id, "extra_files": extra_files}
@@ -186,3 +186,66 @@ class TestAiderNetworkGate:
         samples = data if isinstance(data, list) else data.get("samples", [])
         network = {s.get("task_id") for s in samples if docker_executor.aider_sample_needs_network(s)}
         assert network == {"polyglot_rust_gigasecond", "polyglot_rust_grep", "polyglot_rust_simple-cipher"}
+
+    def test_network_sample_without_permission_still_skips_cleanly(self):
+        """Other callers of check_correctness_aider keep the old safe default."""
+        from backend.sandbox.safe_executor import check_correctness_aider
+
+        sample = {"task_id": "polyglot_rust_gigasecond", "extra_files": {
+            "Cargo.toml": '[dependencies]\ntime = "0.3"\n'}}
+        result = check_correctness_aider(sample, "// code")
+        assert result["skipped"] is True
+        assert result["skip_reason"] == "network_dependency"
+
+
+class TestFilteredEgressWiring:
+    """The 3 crates.io samples grade through the proxy, never a bridge."""
+
+    def _run(self, monkeypatch, tmp_path, allow_network):
+        from contextlib import contextmanager
+
+        from backend.sandbox import docker_executor as de
+
+        seen = {}
+
+        class _Side:
+            network = "benchmax_test_net"
+            name = "benchmax_test_sidecar"
+
+        @contextmanager
+        def fake_egress(prefix, *, image, sidecar_args, env=None):
+            seen["sidecar_args"] = sidecar_args
+            yield _Side()
+
+        class _Done:
+            returncode = 0
+            stdout = ""
+            stderr = ""
+
+        def fake_run(cmd, **kwargs):
+            seen["cmd"] = cmd
+            return _Done()
+
+        monkeypatch.setattr(de, "ensure_image", lambda: True)
+        monkeypatch.setattr(de, "egress_sidecar", fake_egress)
+        monkeypatch.setattr(de.subprocess, "run", fake_run)
+        (tmp_path / "_docker_result.json").write_text(json.dumps(
+            {"success": True, "stdout": "ok", "stderr": "", "error": None}))
+        meta = {}
+        de.run_aider_in_container({"extra_files": {}}, "code", str(tmp_path),
+                                  allow_network=allow_network, meta_out=meta)
+        return seen, meta
+
+    def test_network_sample_gets_internal_network_and_proxy(self, monkeypatch, tmp_path):
+        seen, meta = self._run(monkeypatch, tmp_path, allow_network=True)
+        joined = " ".join(seen["cmd"])
+        assert "--network benchmax_test_net" in joined
+        assert "HTTPS_PROXY=http://benchmax_test_sidecar:8888" in joined
+        assert seen["sidecar_args"] == ["http-proxy", "--port", "8888"]
+        assert meta["network_mode"] == "filtered-egress"
+
+    def test_other_samples_stay_network_none(self, monkeypatch, tmp_path):
+        seen, meta = self._run(monkeypatch, tmp_path, allow_network=False)
+        assert "--network none" in " ".join(seen["cmd"])
+        assert "HTTP_PROXY" not in " ".join(seen["cmd"])
+        assert meta["network_mode"] == "none"

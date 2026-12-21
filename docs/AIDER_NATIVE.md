@@ -79,7 +79,7 @@ semantics):
    Exercism exercise, graded by upstream's coder and test harness.
 3. Standard run parameters apply: **max tokens** (`max_completion_tokens`),
    temperature, context length. Quick test runs one exercise per language (6).
-   Docker is required (bridge networking, see below).
+   Docker is required (internal network + model-endpoint sidecar, see below).
 
 The standalone CLI (`scripts/aider_native.py run`) remains the way to get
 upstream's aggregate `pass_rate_1/2` for the whole 225-exercise suite in one
@@ -99,13 +99,22 @@ tuned model settings; a local run does not.
 
 ## Security
 
-This mode intentionally uses bridge networking so the harness can reach LM
-Studio, and runs the harness as root inside the container (as upstream's
-`docker.sh` does; the bind-mounted files are root-owned and upstream's file
-copy chmods them). That means the container running untrusted model code
-**can** reach the host/LAN and has root inside the container. It is upstream's
-execution model, and is opt-in here; the regular BenchMax grading path remains
-`--network none` as an unprivileged user.
+The harness container runs on a per-run `docker network create --internal`
+network. A small sidecar container (mounted from
+`backend/sandbox/net_sidecar.py`) is attached to both that internal network and
+the default bridge. It exposes exactly two doors: a TCP forwarder to the
+configured model endpoint's host:port, and a filtering HTTP proxy that allows
+public-internet addresses only (for cargo/npm/gradle dependency downloads) and
+rejects loopback, private, link-local and metadata ranges. The harness
+therefore cannot reach the host or the LAN, and the network/container are
+removed afterwards.
+
+The harness still runs as root inside the container, as upstream's
+`docker.sh` does (the bind-mounted files are root-owned and upstream's file
+copy chmods them); capabilities are dropped and privilege escalation is
+blocked even as root. This is upstream's execution model, and is opt-in here;
+the regular BenchMax grading path remains `--network none` as an unprivileged
+user.
 
 ## Troubleshooting
 

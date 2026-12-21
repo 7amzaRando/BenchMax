@@ -356,6 +356,79 @@ def test_shipped_version_sources_agree():
     assert m.group(1) == pkg, f"APP_VERSION {m.group(1)} != frontend/package.json {pkg}"
 
 
+def test_generated_doc_blocks_are_current():
+    """Registry-derived doc facts must match the code (run scripts/gen_docs.py)."""
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location(
+        "gen_docs", ROOT / "scripts" / "gen_docs.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    problems = module.check()
+    assert not problems, "\n".join(problems)
+
+
+def test_site_benchmark_catalogue_matches_registry():
+    """The marketing site's catalogue must not drift from the backend registry."""
+    from backend.config import BENCHMARK_REGISTRY
+
+    src = _read("site/src/lib/benchmarks-data.ts")
+    blocks = re.findall(r"\n  \{\n(.*?)\n  \},", src, re.S)
+    # The site keeps historical display names; only these aliases are allowed.
+    aliases = {"AIME 2026": "AIME"}
+    registry = {e.name: e for e in BENCHMARK_REGISTRY}
+    seen = set()
+    for block in blocks:
+        name = re.search(r"^\s{4}name: '([^']+)'", block, re.M).group(1)
+        canonical = aliases.get(name, name)
+        assert canonical in registry, f"site benchmark not in registry: {name}"
+        entry = registry[canonical]
+        samples = int(re.search(r"^\s{4}samples: (\d+)", block, re.M).group(1))
+        assert samples == entry.samples, f"{name}: site {samples} != registry {entry.samples}"
+        docker = re.search(r"^\s{4}docker: (true|false)", block, re.M).group(1) == "true"
+        assert docker == entry.docker, f"{name}: docker flag differs"
+        assert ("dockerPartial" in block) == bool(entry.docker_partial), name
+        seen.add(canonical)
+    assert seen == set(registry), f"site catalogue missing: {sorted(set(registry) - seen)}"
+
+
+def test_project_map_html_is_generated_from_markdown():
+    """The standalone map page must be a build artifact of PROJECT_MAP.md."""
+    html_path = ROOT / "docs" / "PROJECT_MAP.html"
+    md_path = ROOT / "docs" / "PROJECT_MAP.md"
+    if not html_path.exists():
+        pytest.skip("PROJECT_MAP.html not generated in this checkout")
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location(
+        "gen_project_map_html", ROOT / "scripts" / "gen_project_map_html.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    assert html_path.read_text(encoding="utf-8") == module.render(
+        md_path.read_text(encoding="utf-8")), (
+        "PROJECT_MAP.html is stale - run: python scripts/gen_project_map_html.py")
+
+
+def test_changelog_unreleased_bullets_stay_short():
+    """COC rule 17: one line per item, ~140 chars, for new entries.
+
+    Only the [Unreleased] section is enforced - shipped sections are history.
+    CHANGELOG.md is local-only, so this skips on a clean checkout.
+    """
+    path = ROOT / "CHANGELOG.md"
+    if not path.exists():
+        pytest.skip("CHANGELOG.md is local-only (not tracked)")
+    offenders = []
+    in_section = False
+    for n, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+        if line.startswith("## "):
+            in_section = line.startswith("## [Unreleased]")
+            continue
+        if in_section and line.startswith("- ") and len(line) > 140:
+            offenders.append(f"CHANGELOG.md:{n}: {len(line)} chars")
+    assert not offenders, "changelog bullets over 140 chars:\n" + "\n".join(offenders)
+
+
 def test_project_state_and_changelog_agree_on_latest_version():
     # Local-only files: present in the maintainer's tree, absent in CI.
     if not (ROOT / "PROJECT_STATE.md").exists() or not (ROOT / "CHANGELOG.md").exists():

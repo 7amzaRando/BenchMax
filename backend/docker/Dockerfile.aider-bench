@@ -5,7 +5,7 @@
 # to a standalone Aider Polyglot run.
 #
 # Built on top of the BenchMax sandbox image, which already provides all six
-# language toolchains (g++, JDK, Node 22, Go 1.22, Rust 1.75, Python 3.11), so
+# language toolchains (g++, JDK, Node 22, Go 1.22, Rust 1.100.1, Python 3.11), so
 # this layer only adds what upstream's harness needs on top:
 #   - cmake / boost / tbb      (the C++ exercises' CMakeLists.txt)
 #   - pytest                  (upstream's Python test command)
@@ -39,7 +39,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 # ── pytest: upstream runs the Python exercises with plain `pytest` ───────────
-RUN pip install --no-cache-dir pytest
+# Pinned to the version aider's own lockfile resolves (requirements/
+# common-constraints.txt) so builds are reproducible.
+RUN pip install --no-cache-dir pytest==9.0.2
 
 # ── JS dependencies: benchmark/npm-test.sh symlinks these into the exercise ──
 # Mirrors upstream's /npm-install (Node 22 here vs 20 upstream).
@@ -56,11 +58,14 @@ RUN mkdir -p /npm-install && cd /npm-install && npm init -y >/dev/null && \
 # The source is baked for the build-time install; at run time the same
 # checkout is mounted over /aider, and the editable install resolves to it.
 COPY .aider-bench/aider /aider
+# Extra runtime packages upstream's docker.sh installs, pinned to the versions
+# aider's own lockfile resolves (requirements/common-constraints.txt); no
+# unpinned pip upgrade either.
 RUN python -m venv /opt/aider-venv && \
-    /opt/aider-venv/bin/pip install --no-cache-dir --upgrade pip && \
     SETUPTOOLS_SCM_PRETEND_VERSION=0.0.0 \
     /opt/aider-venv/bin/pip install --no-cache-dir -e "/aider" \
-        pandas lox gitpython importlib-resources typer python-dotenv rich matplotlib imgcat
+        pandas==2.3.3 lox==1.0.0 gitpython==3.1.46 importlib-resources==6.5.2 \
+        typer==0.24.1 python-dotenv==1.2.2 rich==14.3.3 matplotlib==3.10.8 imgcat==0.6.0
 
 # Gradle home must be writable by the unprivileged runtime user.
 ENV GRADLE_USER_HOME=/opt/gradle

@@ -925,10 +925,13 @@ def build_trusted_card(run_id: int) -> dict:
         flags += " [quick-test]"
     if status and status not in ("COMPLETED",):
         flags += f" [{status}]"
+    kv_k, kv_v = stored_meta.get("kv_cache_k_quant"), stored_meta.get("kv_cache_v_quant")
+    kv_line = f"KV cache: K {kv_k or '?'} / V {kv_v or '?'}\n" if (kv_k or kv_v) else ""
     text = (
         f"BenchMax Trusted Card v{CARD_VERSION} | {date_str}\n"
         f"Model: {display_name} ({publisher}/{model_id})\n"
         f"Config: {arch} | {quant} | {size_gb} GB\n"
+        f"{kv_line}"
         f"Context: {_fmt_ctx_k(max_ctx)} max / {_fmt_ctx_k(loaded_ctx)} loaded\n"
         f"Hardware: {hw_str}\n"
         f"Benchmark: Run #{run_id} {benchmark} \u2014 {acc_str}% ({correct}/{total}, {tps_str} tps){flags}\n"

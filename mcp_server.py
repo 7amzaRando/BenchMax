@@ -5,6 +5,10 @@ Stdio mode (local apps: Claude Desktop, Cursor, VS Code, OpenCode)::
 
     .venv\\Scripts\\python mcp_server.py
 
+It only works while the BenchMax server is running: the process refuses to
+start when nothing answers at BENCHMAX_URL, and tool calls report a clear
+error if the server stops mid-session.
+
 Remote mode is served by the BenchMax app itself at ``/mcp``
 (Streamable HTTP) once the server is running — no extra process.
 
@@ -13,6 +17,7 @@ Set BENCHMAX_URL to point elsewhere; BENCHMAX_TOKEN for LAN Bearer auth.
 """
 
 import os
+import sys
 
 import httpx
 from mcp.server.fastmcp import FastMCP
@@ -28,11 +33,49 @@ def _headers() -> dict:
 
 
 def _api(method: str, path: str, body: dict | None = None, params: dict | None = None) -> dict:
-    with httpx.Client(base_url=BASE, timeout=60.0, headers=_headers()) as c:
-        r = c.request(method, path, json=body, params=params)
-        r.raise_for_status()
-        data = r.json()
-        return data if isinstance(data, dict) else {"result": data}
+    try:
+        with httpx.Client(base_url=BASE, timeout=60.0, headers=_headers()) as c:
+            r = c.request(method, path, json=body, params=params)
+            r.raise_for_status()
+            data = r.json()
+    except (httpx.ConnectError, httpx.ConnectTimeout) as e:
+        raise RuntimeError(
+            f"BenchMax server is not running at {BASE} — start it first (run.bat)."
+        ) from e
+    return data if isinstance(data, dict) else {"result": data}
+
+
+def _server_running() -> tuple[bool, str]:
+    """Probe the BenchMax REST API. Returns (running, detail).
+
+    The MCP tools are thin HTTP wrappers around the BenchMax API, so there is
+    nothing useful to serve without the app: check GET /api/health (open even
+    when LAN auth is on) before accepting an MCP session.
+    """
+    try:
+        with httpx.Client(base_url=BASE, timeout=5.0, headers=_headers()) as c:
+            r = c.get("/api/health")
+            r.raise_for_status()
+            data = r.json()
+    except Exception as e:
+        return False, f"{type(e).__name__}: {e}"
+    if not isinstance(data, dict) or data.get("app") != "BenchMax":
+        return False, f"{BASE} answered, but it is not BenchMax"
+    return True, f"BenchMax {data.get('version', '?')} at {BASE}"
+
+
+def _require_running_server() -> None:
+    """Exit instead of serving MCP tools that could only fail."""
+    running, detail = _server_running()
+    if running:
+        return
+    print(
+        f"BenchMax MCP server: no BenchMax server is running ({detail}).\n"
+        "Start BenchMax first (run.bat or uvicorn backend.main:app), "
+        "then reconnect MCP.",
+        file=sys.stderr,
+    )
+    raise SystemExit(1)
 
 
 @mcp.tool()
@@ -44,7 +87,8 @@ def list_benchmarks() -> dict:
 @mcp.tool()
 def run_benchmark(model: str, benchmark: str, quick_test: bool = True,
                   max_tokens: int = 2048, temperature: float | None = None,
-                  stream_timeout: float | None = None, stream_retries: int | None = None) -> dict:
+                  stream_timeout: float | None = None, stream_retries: int | None = None,
+                  notes: str = "", pause_on_no_answer: bool | None = None) -> dict:
     """Start a benchmark run. Returns run_id — poll get_status, don't block."""
     body: dict = {"model": model, "benchmark": benchmark,
                   "quick_test": quick_test, "max_tokens": max_tokens}
@@ -54,13 +98,18 @@ def run_benchmark(model: str, benchmark: str, quick_test: bool = True,
         body["stream_timeout"] = stream_timeout
     if stream_retries is not None:
         body["stream_retries"] = stream_retries
+    if notes:
+        body["notes"] = notes
+    if pause_on_no_answer is not None:
+        body["pause_on_no_answer"] = pause_on_no_answer
     return _api("POST", "/api/run/start", body)
 
 
 @mcp.tool()
 def run_batch(model: str, benchmarks: list[str], quick_test: bool = True,
               max_tokens: int = 2048, stream_timeout: float | None = None,
-              stream_retries: int | None = None) -> dict:
+              stream_retries: int | None = None, notes: str = "",
+              pause_on_no_answer: bool | None = None) -> dict:
     """Run several benchmarks on one model. Returns batch_id."""
     body: dict = {"model": model, "benchmarks": benchmarks,
                   "quick_test": quick_test, "max_tokens": max_tokens}
@@ -68,6 +117,10 @@ def run_batch(model: str, benchmarks: list[str], quick_test: bool = True,
         body["stream_timeout"] = stream_timeout
     if stream_retries is not None:
         body["stream_retries"] = stream_retries
+    if notes:
+        body["notes"] = notes
+    if pause_on_no_answer is not None:
+        body["pause_on_no_answer"] = pause_on_no_answer
     return _api("POST", "/api/batch/start", body)
 
 
@@ -315,4 +368,5 @@ def run_schedule_now(schedule_id: int) -> dict:
 
 
 if __name__ == "__main__":
+    _require_running_server()
     mcp.run()

@@ -174,16 +174,20 @@ class TestSpeedTestThinkWrapped:
 
 
 class TestZebraLogicThinkWrapped:
-    """(e) ZebraLogic: the grid fenced as ```json inside the answer must be
+    """(e) ZebraLogic: the solution fenced as ```json inside the answer must be
     extracted from the think-wrapped raw — braces in the reasoning must not
-    poison JSON extraction."""
+    poison parsing."""
 
-    def test_zebralogic_fenced_grid_think_wrapped_correct(self):
+    def test_zebralogic_fenced_solution_think_wrapped_correct(self):
         from backend.benchmarks.zebralogic import ZebraLogicBenchmark
         bench = ZebraLogicBenchmark(MagicMock(), MagicMock(), quick_test=True)
         sample = next(s for s in bench.load_dataset() if s.get("task_id") == "zebralogic/lgp-test-2x2-33")
-        grid = {"header": sample["solution"]["header"], "rows": sample["solution"]["rows"]}
-        answer = "```json\n" + json.dumps(grid) + "\n```"
+        header, rows = sample["solution"]["header"], sample["solution"]["rows"]
+        solution = {
+            f"House {i+1}": {header[j]: rows[i][j] for j in range(1, len(header))}
+            for i in range(len(rows))
+        }
+        answer = "```json\n" + json.dumps({"reasoning": "r", "solution": solution}) + "\n```"
         gen = _think_gen(
             answer,
             "Clue 1: Eric is left of Arnold, so Eric is in house 1 {verify}. "

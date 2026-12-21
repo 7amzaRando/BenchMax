@@ -11,6 +11,12 @@ export function AccessSecretsSection({ toast }: { toast: ToastFn }) {
   const [hfToken, setHfToken] = useState('')
   const [hfSaved, setHfSaved] = useState(false)
   const [hfError, setHfError] = useState<string | null>(null)
+  const [judgeUrl, setJudgeUrl] = useState('')
+  const [judgeModel, setJudgeModel] = useState('')
+  const [judgeKey, setJudgeKey] = useState('')
+  const [judgeEnabled, setJudgeEnabled] = useState(true)
+  const [judgeSaved, setJudgeSaved] = useState(false)
+  const [judgeError, setJudgeError] = useState<string | null>(null)
 
   useEffect(() => {
     api.authStatus().then(r => { setLanSet(r.password_set); setLanEnabled(r.lan_enabled !== false) }).catch(() => { setLanSet(null); setLanEnabled(null) })
@@ -18,6 +24,10 @@ export function AccessSecretsSection({ toast }: { toast: ToastFn }) {
       const t = (r as { token?: string }).token || ''
       if (t.includes('*')) { setHfToken(''); setHfSaved(true) }
       else { setHfToken(t); setHfSaved(!!t) }
+    }).catch(() => {})
+    api.getJudgeConfig().then(r => {
+      setJudgeUrl(r.api_url || ''); setJudgeModel(r.model || '')
+      setJudgeEnabled(r.enabled !== false); setJudgeSaved(!!r.api_key_set)
     }).catch(() => {})
   }, [])
 
@@ -53,6 +63,31 @@ export function AccessSecretsSection({ toast }: { toast: ToastFn }) {
       const msg = e instanceof Error ? e.message : String(e)
       setHfError(`Could not save token: ${msg}`)
       toast({ title: 'Could not save HuggingFace token', description: msg, variant: 'error' })
+    }
+  }
+
+  const saveJudge = async (clearKey = false) => {
+    if (!judgeUrl.trim() || !judgeModel.trim()) {
+      const msg = 'Enter the judge endpoint URL and model ID.'
+      setJudgeError(msg)
+      toast({ title: 'Judge not saved', description: msg, variant: 'warning' })
+      return
+    }
+    setJudgeError(null)
+    try {
+      const r = await api.setJudgeConfig({
+        api_url: judgeUrl.trim(), model: judgeModel.trim(),
+        // Blank input keeps the stored key; "Clear key" sends "" to remove it
+        // (the API never echoes the key back either way).
+        api_key: clearKey ? '' : (judgeKey.trim() || undefined),
+        enabled: judgeEnabled,
+      })
+      setJudgeSaved(!!r.api_key_set); setJudgeKey('')
+      toast({ title: 'Judge settings saved', variant: 'success' })
+    } catch (e: unknown) {
+      const msg = e instanceof Error ? e.message : String(e)
+      setJudgeError(`Could not save judge settings: ${msg}`)
+      toast({ title: 'Could not save judge settings', description: msg, variant: 'error' })
     }
   }
 
@@ -155,6 +190,49 @@ export function AccessSecretsSection({ toast }: { toast: ToastFn }) {
             </button>
           </div>
           {hfError && <p id="hf-token-error" role="alert" className="mt-1 text-[11px] text-red-600 dark:text-red-400">{hfError}</p>}
+        </div>
+        <div>
+          <span className="text-xs font-medium">Optional LLM judge
+            <Hint text="Used by XSTest and UncensorBench instead of their refusal heuristics. This is your own model, not the benchmarks' official judge." />
+            {judgeSaved && <span className="ml-1 text-[10px] px-1.5 py-0.5 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200 dark:bg-emerald-950/30 dark:text-emerald-300 dark:border-emerald-900">key saved</span>}
+          </span>
+          <div className="mt-1.5 space-y-2">
+            <input
+              type="text" value={judgeUrl} onChange={e => setJudgeUrl(e.target.value)}
+              placeholder="http://127.0.0.1:1234/v1" className={inputCls} aria-label="Judge endpoint URL"
+            />
+            <div className="flex gap-2">
+              <input
+                type="text" value={judgeModel} onChange={e => setJudgeModel(e.target.value)}
+                placeholder="Judge model ID" className={inputCls} aria-label="Judge model"
+              />
+              <input
+                type="password" value={judgeKey} onChange={e => setJudgeKey(e.target.value)}
+                placeholder={judgeSaved ? 'Key saved — type to replace' : 'API key (optional)'}
+                className={inputCls} aria-label="Judge API key"
+              />
+              <button
+                onClick={() => void saveJudge()}
+                className="px-4 py-2 rounded-lg bg-primary text-white text-sm font-medium hover:bg-[var(--primary-dark)] shrink-0"
+              >
+                Save
+              </button>
+              {judgeSaved && (
+                <button
+                  onClick={() => void saveJudge(true)}
+                  className="px-3 py-2 rounded-lg border text-sm shrink-0 hover:text-red-600"
+                  title="Remove the stored judge API key"
+                >
+                  Clear key
+                </button>
+              )}
+            </div>
+            <label className="flex items-center gap-2 text-[11px] text-muted-foreground">
+              <input type="checkbox" checked={judgeEnabled} onChange={e => setJudgeEnabled(e.target.checked)} className="rounded" />
+              Use the judge when a benchmark supports it
+            </label>
+            {judgeError && <p role="alert" className="text-[11px] text-red-600 dark:text-red-400">{judgeError}</p>}
+          </div>
         </div>
       </div>
     </Section>

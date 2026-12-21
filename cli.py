@@ -689,6 +689,23 @@ def cmd_hf_token(args):
         _out(d)
 
 
+def cmd_judge(args):
+    """Read or update the optional judge endpoint used by refusal benchmarks."""
+    with _client(args.server) as c:
+        if args.url or args.model or args.api_key is not None or args.disable:
+            current = _get(c, "/api/judge")
+            body = {
+                "api_url": args.url or current.get("api_url", ""),
+                "model": args.model or current.get("model", ""),
+                "enabled": not args.disable,
+            }
+            if args.api_key is not None:
+                body["api_key"] = args.api_key
+            _out(_post(c, "/api/judge", body))
+        else:
+            _out(_get(c, "/api/judge"))
+
+
 def _build_run_body(args, saved=None):
     saved = saved or _load_config()
     api_url = getattr(args, "api_url", "") or saved.get("api_url", "")
@@ -699,10 +716,14 @@ def _build_run_body(args, saved=None):
             "temperature": getattr(args, "temperature", None),
             "max_tokens": getattr(args, "max_tokens", 2048),
             "system_prompt": getattr(args, "system_prompt", "") or "",
+            "notes": getattr(args, "notes", "") or "",
             "quick_test": getattr(args, "quick_test", False),
             "disable_repetition_detection": getattr(args, "no_repetition_detection", False),
             "stream_timeout": getattr(args, "stream_timeout", None),
             "stream_retries": getattr(args, "stream_retries", None)}
+    pause = getattr(args, "pause_on_no_answer", None)
+    if pause is not None:
+        body["pause_on_no_answer"] = pause
     return body
 
 
@@ -999,7 +1020,11 @@ def cmd_resume(args):
             "api_key": args.api_key or saved.get("api_key", ""),
             "temperature": args.temperature, "max_tokens": args.max_tokens,
             "system_prompt": args.system_prompt or "",
+            "notes": getattr(args, "notes", "") or "",
             "stream_timeout": args.stream_timeout, "stream_retries": args.stream_retries}
+    pause = getattr(args, "pause_on_no_answer", None)
+    if pause is not None:
+        body["pause_on_no_answer"] = pause
     if not body["api_url"]:
         sys.exit("Error: No API URL saved. Run: py cli.py connect --url http://127.0.0.1:1234")
     with _client(args.server) as c:
@@ -1151,6 +1176,7 @@ commands (65):
   datasets                      Show dataset install status
   install-dataset / install-all Install (all) datasets
   hf-token                      Get/set HuggingFace token
+  judge [--url U --model M]      Get/set the optional LLM judge endpoint
   run --model M --benchmark B   Run a single benchmark
   batch --model M --benchmarks  Run multiple benchmarks on one model
   model-queue --models M1 M2    Run benchmarks across multiple models
@@ -1288,6 +1314,12 @@ examples:
     diall.add_argument("--hf-token", default="")
     hft = sub.add_parser("hf-token", parents=[common], help="Get/set HuggingFace token")
     hft.add_argument("--token", default="")
+    jd = sub.add_parser("judge", parents=[common],
+                        help="Get/set the optional LLM judge endpoint")
+    jd.add_argument("--url", default="", help="OpenAI-compatible base URL")
+    jd.add_argument("--model", default="", help="Judge model ID")
+    jd.add_argument("--api-key", default=None, help="Judge API key (omit to keep)")
+    jd.add_argument("--disable", action="store_true", help="Disable the judge")
 
     # run
     run_p = sub.add_parser("run", parents=[common], help="Run a single benchmark")
@@ -1298,6 +1330,8 @@ examples:
     run_p.add_argument("--temperature", type=float, default=None)
     run_p.add_argument("--max-tokens", type=int, default=2048)
     run_p.add_argument("--system-prompt", default="")
+    run_p.add_argument("--notes", default="", help="Run notes saved with the run, e.g. 'KV cache: Q8_0 · Batch size: 512'")
+    run_p.add_argument("--pause-on-no-answer", action="store_true", default=None, help="Pause the run when most answers are cut off mid-thinking")
     run_p.add_argument("--quick-test", action="store_true", default=False, help="Use 5-sample mini dataset")
     run_p.add_argument("--full", action="store_true", help="Use full dataset (default)")
     run_p.add_argument("--no-repetition-detection", action="store_true")
@@ -1314,6 +1348,8 @@ examples:
     batch_p.add_argument("--temperature", type=float, default=None)
     batch_p.add_argument("--max-tokens", type=int, default=2048)
     batch_p.add_argument("--system-prompt", default="")
+    batch_p.add_argument("--notes", default="", help="Run notes saved with every run in the batch, e.g. 'KV cache: Q8_0 · Batch size: 512'")
+    batch_p.add_argument("--pause-on-no-answer", action="store_true", default=None, help="Pause the run when most answers are cut off mid-thinking")
     batch_p.add_argument("--quick-test", action="store_true", default=False, help="Use 5-sample mini dataset")
     batch_p.add_argument("--full", action="store_true", help="Use full dataset (default)")
     batch_p.add_argument("--no-repetition-detection", action="store_true")
@@ -1330,6 +1366,8 @@ examples:
     mq_p.add_argument("--temperature", type=float, default=None)
     mq_p.add_argument("--max-tokens", type=int, default=2048)
     mq_p.add_argument("--system-prompt", default="")
+    mq_p.add_argument("--notes", default="", help="Run notes saved with every run in the queue, e.g. 'KV cache: Q8_0 · Batch size: 512'")
+    mq_p.add_argument("--pause-on-no-answer", action="store_true", default=None, help="Pause the run when most answers are cut off mid-thinking")
     mq_p.add_argument("--quick-test", action="store_true", default=False, help="Use 5-sample mini dataset")
     mq_p.add_argument("--full", action="store_true", help="Use full dataset (default)")
     mq_p.add_argument("--no-repetition-detection", action="store_true")
@@ -1359,6 +1397,8 @@ examples:
     re.add_argument("--temperature", type=float, default=None)
     re.add_argument("--max-tokens", type=int, default=None)
     re.add_argument("--system-prompt", default="")
+    re.add_argument("--notes", default="", help="Replace the run's notes (omit to keep existing notes)")
+    re.add_argument("--pause-on-no-answer", action="store_true", default=None, help="Enable auto-pause on cut-off answers (omit to keep the stored setting)")
     re.add_argument("--stream-timeout", type=float, default=None, help="Max seconds without stream data before a sample is declared stalled (30-3600)")
     re.add_argument("--stream-retries", type=int, default=None, help="Extra attempts per stalled stream (0-5)")
     ha = sub.add_parser("halt", parents=[common], help="Halt a run")
@@ -1457,7 +1497,7 @@ COMMANDS = {
     "schedule-get": cmd_schedule_get, "schedule-update": cmd_schedule_update,
     "schedule-delete": cmd_schedule_delete, "schedule-run": cmd_schedule_run,
     "datasets": cmd_datasets, "install-dataset": cmd_install_dataset,
-    "install-all": cmd_install_all, "hf-token": cmd_hf_token,
+    "install-all": cmd_install_all, "hf-token": cmd_hf_token, "judge": cmd_judge,
     "run": cmd_run, "batch": cmd_batch, "model-queue": cmd_model_queue,
     "model-queue-active": cmd_model_queue_active,
     "model-queue-halt": cmd_model_queue_halt, "model-queue-skip": cmd_model_queue_skip,

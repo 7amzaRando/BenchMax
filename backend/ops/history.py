@@ -541,7 +541,7 @@ def load_leaderboard() -> pd.DataFrame:
     """
     with get_db() as db:
         runs = db.query(Run).filter(
-            Run.status.in_(["COMPLETED", "FAILED"])
+            Run.status == "COMPLETED"
         ).order_by(Run.id.desc()).limit(500).all()
         run_ids = [r.id for r in runs]
         batch_stats = _compute_batch_stats_sql(db, run_ids) if run_ids else {}
@@ -586,9 +586,10 @@ def load_leaderboard() -> pd.DataFrame:
             avg_prompt_tps = stats["avg_prompt_tps"]
             total_tk = stats["total_tk"]
             params = r.get_parameters()
-            quick_test = params.get("quick_test")
-            if quick_test is None:
-                quick_test = (r.total_samples or 0) <= 10
+            # Never infer from sample count: a full speed test has 5 samples and
+            # a RULER quick test has 11. Runs predating the stored flag are
+            # treated as full runs, not hidden as quick tests.
+            quick_test = bool(params.get("quick_test", False))
             ctx_len_val = params.get("context_length")
             if ctx_len_val is None and r.benchmark_name == "NIAHS":
                 ctx_len_val = 65536

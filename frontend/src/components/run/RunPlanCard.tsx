@@ -2,6 +2,7 @@ import { Card, CardContent, CardHeader, CardTitle, CardDescription } from '@/com
 import { ModelPicker } from './ModelPicker'
 import { BenchmarkPicker } from './BenchmarkPicker'
 import { AdvancedSettings } from './AdvancedSettings'
+import { RunNotesField } from './RunNotesField'
 import { RunActions } from './RunActions'
 import { RunDialogs } from './RunDialogs'
 import type { RunComposerController } from './useRunComposer'
@@ -38,6 +39,8 @@ export function RunPlanCard({ composer, queue, runMsg }: { composer: RunComposer
             Load models before running <span className="text-[10px] opacity-70">(unload after)</span>
           </label>
         </div>
+
+        <RunNotesField value={composer.runNotes} onChange={composer.setRunNotes} />
 
         <AdvancedSettings composer={composer} />
 

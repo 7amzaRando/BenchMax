@@ -9,7 +9,8 @@ and retries with the raw test output. A score from the two harnesses is not
 comparable.
 
 This script runs upstream's `aider/benchmark/benchmark.py` unmodified inside a
-container (bridge networking, so the harness can reach LM Studio), then parses
+container on an internal Docker network (a sidecar forwards only to the model
+endpoint, so the harness cannot reach the host or LAN), then parses
 the `.aider.results.json` files it writes and reports `pass_rate_1/2` exactly
 the way upstream summarizes them.
 
@@ -27,6 +28,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import shlex
 import subprocess
 import sys
@@ -128,22 +130,31 @@ def container_base_url(url: str) -> str:
     return url
 
 
-def docker_run_command(cfg: RunConfig) -> List[str]:
-    """Full `docker run` argv for the native harness."""
-    return [
+def docker_run_command(cfg: RunConfig, network: str,
+                       base_url: str,
+                       egress_env: Optional[Dict[str, str]] = None) -> List[str]:
+    """Full `docker run` argv for the native harness.
+
+    ``network`` is the internal network created by the egress sidecar,
+    ``base_url`` already points at that sidecar, and ``egress_env`` routes
+    dependency downloads (cargo/npm/gradle) through its public-only proxy -
+    the harness never gets a route to the host or LAN.
+    """
+    env = {"OPENAI_API_KEY": "dummy", "AIDER_DOCKER": "1",
+           "AIDER_BENCHMARK_DIR": "/benchmarks", **(egress_env or {})}
+    cmd = [
         "docker", "run", "--rm",
-        "--add-host", "host.docker.internal:host-gateway",
+        "--network", network,
         "--memory", cfg.memory, "--memory-swap", cfg.memory,
         "-v", f"{cfg.polyglot_dir.resolve()}:/polyglot-benchmark:ro",
         "-v", f"{cfg.runs_dir.resolve()}:/benchmarks",
         "-v", f"{cfg.aider_dir.resolve()}:/aider",
-        "-e", f"OPENAI_API_BASE={container_base_url(cfg.base_url)}",
-        "-e", "OPENAI_API_KEY=dummy",
-        "-e", "AIDER_DOCKER=1",
-        "-e", "AIDER_BENCHMARK_DIR=/benchmarks",
-        IMAGE,
-        "bash", "-c", inner_benchmark_command(cfg),
+        "-e", f"OPENAI_API_BASE={base_url}",
     ]
+    for key, value in env.items():
+        cmd += ["-e", f"{key}={value}"]
+    cmd += [IMAGE, "bash", "-c", inner_benchmark_command(cfg)]
+    return cmd
 
 
 # ── result parsing (pure) ─────────────────────────────────────────
@@ -336,7 +347,31 @@ def cmd_run(args) -> int:
         no_aider=args.no_aider, no_unit_tests=args.no_unit_tests,
         memory=args.memory,
     )
-    rc = _run(docker_run_command(cfg))
+    # The harness runs on an internal Docker network; a sidecar forwards only
+    # to the model endpoint, so model-authored code cannot reach the host/LAN.
+    sys.path.insert(0, str(ROOT))
+    from backend.sandbox.aider_native_runner import (  # noqa: E402
+        model_endpoint, sidecar_base_url)
+    from backend.sandbox.docker_executor import (  # noqa: E402
+        egress_sidecar, proxy_env)
+    target_host, target_port = model_endpoint(cfg.base_url)
+    proxy_port = 8889 if target_port == 8888 else 8888
+    with egress_sidecar(
+            f"aider_cli_{os.getpid()}", image=IMAGE,
+            sidecar_args=["http-proxy", "--port", str(proxy_port),
+                          "--forward-listen", str(target_port),
+                          "--target-host", target_host,
+                          "--target-port", str(target_port)]) as side:
+        proxy = f"http://{side.name}:{proxy_port}"
+        egress_env = proxy_env(proxy, {
+            "GRADLE_OPTS": (
+                f"-Dhttp.proxyHost={side.name} -Dhttp.proxyPort={proxy_port} "
+                f"-Dhttps.proxyHost={side.name} -Dhttps.proxyPort={proxy_port}"),
+        })
+        rc = _run(docker_run_command(
+            cfg, network=side.network,
+            base_url=sidecar_base_url(cfg.base_url, side.name),
+            egress_env=egress_env))
     new_dirs = [d for d in RUNS_DIR.iterdir() if d.is_dir() and d.name not in before]
     run_dir = max(new_dirs, key=lambda d: d.name) if new_dirs else None
     if run_dir:

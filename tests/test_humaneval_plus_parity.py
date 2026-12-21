@@ -11,16 +11,13 @@ An optional cross-check against the actual upstream EvalPlus grader is
 available: set EVALPLUS_OFFICIAL_PATH to an EvalPlus source checkout on Linux
 (the official reliability guard requires SIGALRM/setitimer).
 """
-import asyncio
 import os
 import sys
 from pathlib import Path
-from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
 from backend.benchmarks import humaneval_plus_grader as grader
-from backend.benchmarks.humaneval_plus import HumanEvalPlusBenchmark
 
 
 def _by_id(rows):
@@ -205,36 +202,6 @@ class TestDockerProductionPath:
         assert result["passed"] is True
 
 
-class TestOfficialProtocolFlag:
-    def test_greedy_only(self):
-        bench = HumanEvalPlusBenchmark(MagicMock(), MagicMock())
-        assert bench._official_protocol({"temperature": 0.0}) is True
-        assert bench._official_protocol({"temperature": 0.7}) is False
-        assert bench._official_protocol({}, skipped=True) is False
-        assert bench._official_protocol({"temperature": "not-a-number"}) is False
-
-    def test_evaluate_sample_reports_protocol_flag(self):
-        bench = HumanEvalPlusBenchmark(MagicMock(), MagicMock())
-        bench._generate = AsyncMock(return_value={
-            "raw_response": "def double(x):\n    return x * 2\n",
-            "answer_content": "def double(x):\n    return x * 2\n",
-            "thinking_content": "",
-        })
-        verdict = {
-            "correct": True, "base_status": "pass", "plus_status": "pass",
-            "base_failed": 0, "plus_failed": 0, "base_inputs": 4, "plus_inputs": 83,
-            "atol": 0, "min_time_limit": 4.0, "gt_time_limit_factor": 4.0,
-            "suite_timeout": 62.0, "dataset_hash": "abc", "backend": "vendored-docker",
-            "sanitized_code": "def double(x):\n    return x * 2", "error": None,
-        }
-        with patch("backend.benchmarks.humaneval_plus.grade", return_value=verdict):
-            result = asyncio.run(bench.evaluate_sample(
-                {"prompt": "def double(x):\n", "task_id": "HumanEval/0"},
-                {"temperature": 0.7}, "model",
-            ))
-        assert result["correct"] is True
-        assert result["scoring_details"]["official_protocol"] is False
-        assert "temperature != 0" in result["scoring_details"]["official_protocol_reason"]
 
 
 class TestUpstreamCrossCheck:

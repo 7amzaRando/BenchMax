@@ -206,6 +206,9 @@ def _blank_live_stats() -> Dict[str, Any]:
         # token count of aborted samples; tokens saved is derived against the
         # run's token budget at read time (see ops/stats._anti_loop_for_poll).
         "rejected": 0, "aborted_tokens": 0,
+        # Reasoning-budget signal: samples with no final answer (cut off
+        # mid-thinking). Drives the mid-run warning / optional auto-pause.
+        "no_answer": 0,
     }
 
 
@@ -220,6 +223,14 @@ def _anti_loop_triggered(result_data: Dict[str, Any]) -> bool:
         if isinstance(anti, dict) and anti.get("triggered"):
             return True
     return str(result_data.get("error_message") or "").startswith("Repetition detected")
+
+
+def is_no_answer_result(result_data: Dict[str, Any]) -> bool:
+    """True when the sample produced no final answer (budget spent thinking)."""
+    sd = result_data.get("scoring_details")
+    if isinstance(sd, dict) and sd.get("no_answer"):
+        return True
+    return "cut off mid-thinking" in str(result_data.get("error_message") or "")
 
 
 def update_live_stats(run_id: int, result_data: Dict[str, Any]) -> None:
@@ -254,6 +265,8 @@ def update_live_stats(run_id: int, result_data: Dict[str, Any]) -> None:
             if prompt_tokens > 0:
                 s["prompt_tps_sum"] += prompt_tokens / ttft
                 s["prompt_tps_n"] += 1
+        if is_no_answer_result(result_data):
+            s["no_answer"] = int(s.get("no_answer", 0)) + 1
         s["think_tk"] += think
         s["resp_tk"] += resp
         s["total_tk"] += think + resp
@@ -325,6 +338,7 @@ def live_stats_to_display(s: Dict[str, Any]) -> Dict[str, Any]:
         "accuracy": accuracy_pct(correct, total),
         "correct": correct,
         "total": total,
+        "no_answer": int(s.get("no_answer", 0)),
         "total_tk": int(s["total_tk"]),
         "think_tk": int(s["think_tk"]),
         "resp_tk": int(s["resp_tk"]),

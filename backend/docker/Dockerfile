@@ -9,7 +9,7 @@
 #   - Node 22 installed from the official tarball, SHA256-verified
 #   - Go 1.22.5 installed from go.dev, SHA256-verified
 #   - JUnit/AssertJ JARs and the Catch2 single header, SHA256-verified
-#   - Rust installed via rustup-init (toolchain pinned to 1.75.0)
+#   - Rust installed via rustup-init (toolchain pinned to 1.100.1)
 #   - Python dependencies pinned to the exact versions present in the proven image
 #     (pip freeze of benchmax-sandbox, 2026-11-19) — no resolver drift, no surprise
 #     upgrades on rebuild.
@@ -51,14 +51,14 @@ RUN wget -q https://go.dev/dl/go1.22.5.linux-amd64.tar.gz -O /tmp/go.tar.gz \
     && rm /tmp/go.tar.gz
 ENV PATH="/usr/local/go/bin:${PATH}"
 
-# ─── Rust 1.75 (Aider Polyglot Rust) ───────────────────────────────────
+# ─── Rust 1.100.1 (Aider Polyglot Rust) ───────────────────────────────────
 ENV CARGO_HOME=/opt/cargo
 ENV RUSTUP_HOME=/opt/rustup
-# rustup-init 1.27.1 (static.rust-lang.org), SHA256-verified; toolchain pinned to 1.75.0.
+# rustup-init 1.27.1 (static.rust-lang.org), SHA256-verified; toolchain pinned to 1.100.1.
 RUN wget -q https://static.rust-lang.org/rustup/archive/1.27.1/x86_64-unknown-linux-gnu/rustup-init -O /tmp/rustup-init \
     && echo "6aeece6993e902708983b209d04c0d1dbb14ebb405ddb87def578d41f920f56d  /tmp/rustup-init" | sha256sum -c - \
     && chmod +x /tmp/rustup-init \
-    && /tmp/rustup-init -y --default-toolchain 1.75.0 --no-modify-path --profile minimal \
+    && /tmp/rustup-init -y --default-toolchain 1.100.1 --no-modify-path --profile minimal \
     && rm /tmp/rustup-init \
     && chmod -R a+rx /opt/cargo /opt/rustup
 ENV PATH="/opt/cargo/bin:${PATH}"

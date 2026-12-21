@@ -105,37 +105,45 @@ def _zebra_eval(response, solution=None):
     return asyncio.run(bench.evaluate_sample(sample, {"temperature": 0.0}, "test-model"))
 
 
-def _grid_json(solution=None):
+def _solution_json(solution=None):
     s = solution or _SOLUTION
-    return json.dumps({"header": s["header"], "rows": [list(r) for r in s["rows"]]})
+    return json.dumps({
+        "reasoning": "r",
+        "solution": {
+            f"House {i+1}": {s["header"][j]: s["rows"][i][j] for j in range(1, len(s["header"]))}
+            for i in range(len(s["rows"]))
+        },
+    })
 
 
 class TestZebraLogicExtraction:
-    def test_unbalanced_brace_before_valid_grid(self):
-        response = 'Let me think { hard\n' + _grid_json()
-        assert _zebra_eval(response)["correct"] is True
-
-    def test_garbage_fence_then_valid_bare_grid(self):
-        response = '```json\n{"broken": "yes", unterminated\n```\n' + _grid_json()
-        assert _zebra_eval(response)["correct"] is True
-
-    def test_extra_rows_fail_structurally(self):
-        grid = _grid_json()
-        obj = json.loads(grid)
-        obj["rows"].append(["3", "Carol", "green"])
-        result = _zebra_eval(json.dumps(obj))
-        assert result["correct"] is False
-        assert "extra row" in (result["error_message"] or "").lower()
-
-    def test_malformed_row_type_scores_incorrect_not_exception(self):
-        response = json.dumps({
-            "header": _SOLUTION["header"],
-            "rows": [["1", "Bob", "red"], 42],
-        })
+    def test_unbalanced_brace_before_valid_solution(self):
+        # The official parser counts braces in prose, so it fails here; the
+        # string-aware fallback still recovers the solution as a diagnostic.
+        response = 'Let me think { hard\n' + _solution_json()
         result = _zebra_eval(response)
         assert result["correct"] is False
-        assert "not a list" in (result["error_message"] or "").lower()
-        assert result["scoring_details"]["cell_accuracy"] == 0.0
+        assert result["scoring_details"]["fallback_parser"] == "fallback_solution"
+        assert result["scoring_details"]["fallback_cell_accuracy"] == 1.0
+
+    def test_garbage_fence_then_valid_bare_solution(self):
+        response = '```json\n{"broken": "yes", unterminated\n```\n' + _solution_json()
+        result = _zebra_eval(response)
+        # The official parser sees one unbalanced outer object; fallback recovers it.
+        assert result["correct"] is False
+        assert result["scoring_details"]["fallback_cell_accuracy"] == 1.0
+
+    def test_extra_houses_ignored(self):
+        obj = json.loads(_solution_json())
+        obj["solution"]["House 3"] = {"Name": "Carol", "Color": "green"}
+        assert _zebra_eval(json.dumps(obj))["correct"] is True
+
+    def test_malformed_house_value_scores_incorrect_not_exception(self):
+        obj = json.loads(_solution_json())
+        obj["solution"]["House 1"] = 42
+        result = _zebra_eval(json.dumps(obj))
+        assert result["correct"] is False
+        assert result["scoring_details"]["cell_accuracy"] == 0.5
 
 
 # ── IfBench import side effects ───────────────────────────────────────
@@ -436,6 +444,30 @@ class TestSkippedRowAccounting:
         assert stats["correct"] == 2
         assert stats["accuracy"] == 100.0
         assert stats["skipped"] == 1
+
+    def test_sql_stats_count_no_answer(self):
+        # The SQL fallback feeds the reasoning-budget notice: it must count the
+        # same rows as the live path (explicit flag or cut-off error text).
+        from backend.database import get_db, Result, Run
+        from backend.ops.stats import _compute_batch_stats_sql
+        with get_db() as db:
+            run = Run(model_name="m", benchmark_name="XSTest", status="COMPLETED",
+                      parameters="{}", total_samples=3, current_index=3)
+            db.add(run)
+            db.commit()
+            db.refresh(run)
+            db.add_all([
+                Result(run_id=run.id, task_id="x/1", prompt="p", correct=False,
+                       scoring_details='{"no_answer": true}'),
+                Result(run_id=run.id, task_id="x/2", prompt="p", correct=False,
+                       error_message="No answer — model output was cut off mid-thinking"),
+                Result(run_id=run.id, task_id="x/3", prompt="p", correct=True,
+                       scoring_details='{"no_answer": false}'),
+            ])
+            db.commit()
+            stats = _compute_batch_stats_sql(db, [run.id])[run.id]
+        assert stats["no_answer"] == 2
+        assert stats["total"] == 3
 
     def test_python_stats_path_excludes_skipped(self):
         from backend.ops.stats import _compute_result_stats

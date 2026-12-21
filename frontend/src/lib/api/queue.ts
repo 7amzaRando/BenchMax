@@ -13,6 +13,8 @@ export function startModelQueue(params: {
   temperature?: number;
   max_tokens?: number;
   system_prompt?: string;
+  notes?: string;
+  pause_on_no_answer?: boolean;
   quick_test?: boolean;
   disable_repetition_detection?: boolean;
   context_length?: number;

@@ -9,6 +9,8 @@ vi.mock('@/lib/api', () => ({
   authSetup: vi.fn(() => Promise.resolve({ status: 'ok' })),
   getHfToken: vi.fn(() => Promise.resolve({ token: '', set: false })),
   setHfToken: vi.fn(() => Promise.resolve({ status: 'saved' })),
+  getJudgeConfig: vi.fn(() => Promise.resolve({ api_url: '', model: '', enabled: true, api_key_set: false, api_key: '' })),
+  setJudgeConfig: vi.fn(() => Promise.resolve({ api_url: '', model: '', enabled: true, api_key_set: false, api_key: '' })),
   downloadAuthorized: vi.fn(() => Promise.resolve()),
   getMcpInfo: vi.fn(() => Promise.resolve({
     mounted: true, endpoint: '/mcp', tools: ['list_benchmarks', 'run_benchmark'],

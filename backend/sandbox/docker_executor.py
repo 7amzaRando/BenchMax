@@ -17,9 +17,11 @@ Requires Docker Desktop (Windows/Mac) or Docker Engine (Linux).
 Build: docker build -t benchmax-sandbox -f backend/docker/Dockerfile .
 """
 
+import contextlib
 import json
 import logging
 import os
+import re
 import stat
 import subprocess
 import threading
@@ -361,6 +363,90 @@ def ensure_image() -> bool:
     return result["success"]
 
 
+# Standalone sidecar program mounted read-only into the egress containers.
+_SIDECAR_SCRIPT = Path(__file__).with_name("net_sidecar.py")
+
+
+def _docker(*args: str, timeout: float = 60.0) -> subprocess.CompletedProcess:
+    return subprocess.run(["docker", *args], capture_output=True, text=True,
+                          timeout=timeout, encoding="utf-8", errors="replace")
+
+
+class EgressSidecar:
+    """Handle for one running sidecar: network name, container name, env."""
+
+    def __init__(self, network: str, name: str, env: Dict[str, str]):
+        self.network = network
+        self.name = name
+        self.env = env
+
+
+@contextlib.contextmanager
+def egress_sidecar(prefix: str, *, image: str, sidecar_args: List[str],
+                   env: Dict[str, str] | None = None):
+    """Internal Docker network plus one egress sidecar, cleaned up after.
+
+    The sidecar is attached to the default bridge (real egress) and to a new
+    ``--internal`` network. The benchmark container runs only on the internal
+    network, so its sole route out is the sidecar - an HTTP proxy that rejects
+    non-public addresses, or a TCP forwarder to one fixed model endpoint.
+    """
+    safe = re.sub(r"[^a-zA-Z0-9_.-]", "_", prefix)[:40]
+    network = f"benchmax_{safe}_net"
+    sidecar = f"benchmax_{safe}_sidecar"
+    network_created = sidecar_created = False
+    try:
+        r = _docker("network", "create", "--internal", network)
+        if r.returncode != 0 and "already exists" in (r.stderr or "").lower():
+            # Leftover from a crashed prior run (the same fixed name is
+            # reused): drop it and recreate rather than failing every sample.
+            _docker("network", "rm", network)
+            r = _docker("network", "create", "--internal", network)
+        if r.returncode != 0:
+            raise RuntimeError(f"docker network create failed: {(r.stderr or '').strip()[:300]}")
+        network_created = True
+        r = _docker(
+            "run", "-d", "--rm", "--name", sidecar,
+            # Only the sidecar gets a route to the host; the benchmark
+            # container never does.
+            "--add-host", "host.docker.internal:host-gateway",
+            "-v", f"{_SIDECAR_SCRIPT}:/sidecar.py:ro",
+            image, "python", "/sidecar.py", *sidecar_args,
+        )
+        if r.returncode != 0:
+            raise RuntimeError(f"egress sidecar failed to start: {(r.stderr or '').strip()[:300]}")
+        sidecar_created = True
+        r = _docker("network", "connect", network, sidecar)
+        if r.returncode != 0:
+            raise RuntimeError(f"docker network connect failed: {(r.stderr or '').strip()[:300]}")
+        _wait_sidecar_ready(sidecar)
+        yield EgressSidecar(network, sidecar, dict(env or {}))
+    finally:
+        if sidecar_created:
+            try:
+                _docker("rm", "-f", sidecar)
+            except Exception:
+                logger.debug("egress sidecar removal failed", exc_info=True)
+        if network_created:
+            try:
+                _docker("network", "rm", network)
+            except Exception:
+                logger.debug("egress network removal failed", exc_info=True)
+
+
+def _wait_sidecar_ready(name: str, timeout: float = 20.0) -> None:
+    """Wait until the sidecar prints READY (it binds before serving)."""
+    deadline = time.monotonic() + timeout
+    last = ""
+    while time.monotonic() < deadline:
+        r = _docker("logs", name)
+        last = (r.stdout or "") + (r.stderr or "")
+        if "READY" in last:
+            return
+        time.sleep(0.25)
+    raise RuntimeError(f"egress sidecar {name} did not become ready: {last[-300:]}")
+
+
 def _build_docker_cmd(
     tmpdir: str,
     block_network: bool = True,
@@ -369,6 +455,7 @@ def _build_docker_cmd(
     pids_limit: str = "256",
     extra_hosts: List[str] | None = None,
     extra_env: Dict[str, str] | None = None,
+    network: str | None = None,
 ) -> List[str]:
     """Build a docker run command with standard security hardening."""
     # The sandbox runs as appuser (uid 1000), but the host temp dir comes from
@@ -384,7 +471,7 @@ def _build_docker_cmd(
         "docker", "run", "--rm",
         "-v", f"{tmpdir}:/workspace",
         "-w", "/workspace",
-        "--network", "none" if block_network else "bridge",
+        "--network", network or ("none" if block_network else "bridge"),
         "--memory", memory,
         "--memory-swap", memory,
         "--cpus", "2",
@@ -450,12 +537,12 @@ def run_in_container(
     # lets libraries that lazily write to ~ (e.g. nltk data) succeed on the
     # read-only root filesystem.
     extra_env = {"HOME": "/tmp"} if config.get("func") == "bigcodebench" else None
-    cmd = _build_docker_cmd(tmpdir, block_network, memory, name, extra_env=extra_env)
 
     t0 = time.monotonic()
     meta: Dict[str, Any] = meta_out if meta_out is not None else {}
     meta.update({"image": IMAGE_NAME, "func": config.get("func"),
                  "network_blocked": bool(block_network),
+                 "network_mode": "none" if block_network else "bridge",
                  "exit_code": None, "elapsed_s": None, "stderr_tail": ""})
 
     def _with_meta(value: List[Any], *, elapsed: float | None = None,
@@ -465,11 +552,41 @@ def run_in_container(
         return value
 
     try:
-        result = subprocess.run(
-            cmd, capture_output=True, text=True,
-            timeout=timeout + 10,
-            encoding="utf-8", errors="replace",
-        )
+        # Network policy: `--network none` by default. When a benchmark needs
+        # real egress, the container still gets no route to the host/LAN - it
+        # runs on an internal network whose only exit is a filtering proxy
+        # (public addresses only).
+        if block_network:
+            egress_ctx = contextlib.nullcontext(None)
+        else:
+            egress_ctx = egress_sidecar(
+                f"egress_{name}", image=IMAGE_NAME,
+                sidecar_args=["http-proxy", "--port", "8888"])
+        with egress_ctx as sidecar:
+            if sidecar is not None:
+                proxy = f"http://{sidecar.name}:8888"
+                extra_env = {
+                    **(extra_env or {}),
+                    "HTTP_PROXY": proxy, "HTTPS_PROXY": proxy,
+                    "ALL_PROXY": proxy, "NO_PROXY": "",
+                    "http_proxy": proxy, "https_proxy": proxy,
+                    "all_proxy": proxy, "no_proxy": "",
+                }
+                meta["network_mode"] = "filtered-egress"
+            cmd = _build_docker_cmd(
+                tmpdir, block_network, memory, name, extra_env=extra_env,
+                network=sidecar.network if sidecar else None)
+            try:
+                result = subprocess.run(
+                    cmd, capture_output=True, text=True,
+                    timeout=timeout + 10,
+                    encoding="utf-8", errors="replace",
+                )
+            except subprocess.TimeoutExpired:
+                # Kill before the egress context tears the network down: an
+                # attached container would make `docker network rm` fail.
+                _kill_container(name)
+                raise
         elapsed = time.monotonic() - t0
 
         if os.path.exists(output_path):
@@ -547,9 +664,9 @@ def aider_sample_needs_network(sample: Dict[str, Any]) -> bool:
 
     Only Rust samples with external crates (gigasecond→time, grep→anyhow,
     simple-cipher→rand) are affected; every Go module is stdlib-only and
-    JS/Java deps are preinstalled in the sandbox image. This predicate is now
-    used to SKIP those samples, never to grant the container network access:
-    all grading runs with --network none.
+    JS/Java deps are preinstalled in the sandbox image. The predicate now
+    selects the samples that get the filtered egress proxy (public addresses
+    only - never the host or LAN); everything else runs --network none.
     """
     extra_files = sample.get("extra_files") if isinstance(sample, dict) else None
     if not isinstance(extra_files, dict):
@@ -561,23 +678,39 @@ def aider_sample_needs_network(sample: Dict[str, Any]) -> bool:
     )
 
 
+def proxy_env(proxy_url: str, extra: Dict[str, str] | None = None) -> Dict[str, str]:
+    """Environment that routes HTTP(S) clients through the filtering proxy.
+
+    Covers requests/urllib (both cases), cargo, npm and git. Gradle ignores
+    proxy env vars, so callers that run Gradle add the -D properties themselves.
+    """
+    env = {
+        "HTTP_PROXY": proxy_url, "HTTPS_PROXY": proxy_url,
+        "ALL_PROXY": proxy_url, "NO_PROXY": "",
+        "http_proxy": proxy_url, "https_proxy": proxy_url,
+        "all_proxy": proxy_url, "no_proxy": "",
+        "CARGO_HTTP_PROXY": proxy_url,
+        "npm_config_proxy": proxy_url, "npm_config_https_proxy": proxy_url,
+    }
+    env.update(extra or {})
+    return env
+
+
 def run_aider_in_container(
     sample: Dict[str, Any],
     edited_code: str,
     tmpdir: str,
     timeout: float = 300.0,
     meta_out: Dict[str, Any] | None = None,
+    allow_network: bool = False,
 ) -> Dict[str, Any]:
     """Run Aider Polyglot test inside a Docker container.
 
-    Grading ALWAYS runs with `--network none`. Previously 3 Rust samples whose
-    Cargo.toml pulls crates from crates.io were given bridge networking (with
-    host.docker.internal pinned to loopback); that still let untrusted,
-    model-authored code reach the host/LAN through the bridge and any proxy
-    routes. Those samples are now skipped upstream by the benchmark with a
-    `network_dependency` reason instead of being granted egress. See
-    `aider_sample_needs_network()` — it now identifies samples to skip, not
-    samples to exempt from the sandbox boundary.
+    Grading runs with `--network none` unless the sample's own manifest needs
+    crates.io (``allow_network``, decided by ``aider_sample_needs_network``).
+    Even then the container gets no route to the host or LAN: it runs on an
+    internal Docker network whose only exit is a filtering proxy that allows
+    public addresses only (loopback/private/metadata are rejected).
     """
     config = {
         "func": "aider",
@@ -596,20 +729,16 @@ def run_aider_in_container(
         json.dump(config, f)
 
     name = _container_name_for_tmpdir(tmpdir)
-    # No egress, no exceptions: every graded sample uses --network none, even
-    # the 3 with external crate manifests (the benchmark skips those cleanly).
     # 2 GB, not the 512 MB default: the C++ Catch2 single-header compile (and
     # some Rust/Java builds) needs well over 512 MB and was OOM-killed, which
     # failed correct solutions. Verified: a correct C++ sample is killed at
     # 512m and passes at 2g.
-    cmd = _build_docker_cmd(
-        tmpdir, block_network=True, memory="2g", container_name=name,
-    )
-
     t0 = time.monotonic()
     meta: Dict[str, Any] = meta_out if meta_out is not None else {}
     meta.update({"image": IMAGE_NAME, "func": "aider", "exit_code": None,
-                 "elapsed_s": None, "stderr_tail": ""})
+                 "elapsed_s": None, "stderr_tail": "",
+                 "network_blocked": not allow_network,
+                 "network_mode": "filtered-egress" if allow_network else "none"})
 
     def _with_meta(value: Dict[str, Any], *, elapsed: float | None = None,
                    stderr: str = "", exit_code: int | None = None) -> Dict[str, Any]:
@@ -618,11 +747,33 @@ def run_aider_in_container(
         return value
 
     try:
-        result = subprocess.run(
-            cmd, capture_output=True, text=True,
-            timeout=timeout + 30,
-            encoding="utf-8", errors="replace",
-        )
+        if allow_network:
+            egress_ctx = egress_sidecar(
+                f"aider_egress_{name}", image=IMAGE_NAME,
+                sidecar_args=["http-proxy", "--port", "8888"])
+        else:
+            egress_ctx = contextlib.nullcontext(None)
+        with egress_ctx as sidecar:
+            extra_env = None
+            if sidecar is not None:
+                extra_env = proxy_env(f"http://{sidecar.name}:8888")
+                # The image's CARGO_HOME/HOME are read-only for the unprivileged
+                # sandbox user; cargo must write its registry cache somewhere.
+                extra_env.update({"CARGO_HOME": "/tmp/cargo", "HOME": "/tmp"})
+            cmd = _build_docker_cmd(
+                tmpdir, block_network=not allow_network, memory="2g",
+                container_name=name, extra_env=extra_env,
+                network=sidecar.network if sidecar else None,
+            )
+            try:
+                result = subprocess.run(
+                    cmd, capture_output=True, text=True,
+                    timeout=timeout + 30,
+                    encoding="utf-8", errors="replace",
+                )
+            except subprocess.TimeoutExpired:
+                _kill_container(name)
+                raise
         elapsed = time.monotonic() - t0
 
         if os.path.exists(output_path):
