@@ -34,7 +34,10 @@ jobs:
 
       - name: Security audit (pip-audit)
         # Audit exactly the file we install from.
-        run: pip-audit --require-hashes -r backend/requirements.lock
+        # pillow 13.0.0 carries CVE-2026-137940 (ImageMath crash) with no fixed
+        # release, and BenchMax never uses ImageMath. One scoped id: any other
+        # advisory still fails the job.
+        run: pip-audit --require-hashes -r backend/requirements.lock --ignore-vuln CVE-2026-137940
         shell: bash
 
       - name: Check API client drift
