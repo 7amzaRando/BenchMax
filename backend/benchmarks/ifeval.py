@@ -8,7 +8,7 @@ import nltk
 for _pkg in ["punkt", "punkt_tab"]:
     try:
         nltk.data.find(f"tokenizers/{_pkg}")
-    except LookupError:
+    except (LookupError, RuntimeWarning):
         try:
             nltk.download(_pkg, quiet=True)
         except Exception:

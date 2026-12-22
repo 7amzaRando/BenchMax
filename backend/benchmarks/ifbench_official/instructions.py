@@ -28,7 +28,11 @@ from typing import Dict, Optional, Sequence, Union
 # should keep these guards (or fold them into the fetch script).
 _nltk_data_dir = Path(__file__).parent / ".nltk_data"
 try:
-    _nltk_data_dir.mkdir(exist_ok=True)
+    # mode=0o700: nltk >= 3.10 refuses data roots that are group/world
+    # writable (RuntimeWarning, fatal under filterwarnings=error on Linux).
+    _nltk_data_dir.mkdir(mode=0o700, exist_ok=True)
+    if os.name == "posix":
+        _nltk_data_dir.chmod(_nltk_data_dir.stat().st_mode & ~0o022)
 except OSError:
     pass  # read-only install — fall back to NLTK's default data path
 if _nltk_data_dir.exists():

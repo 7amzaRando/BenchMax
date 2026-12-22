@@ -110,7 +110,9 @@ def download_mmmu_pro():
                     img_path = staging / f"{item_id}_image_{idx}.png"
                     if not img_path.exists():  # do not clobber already-downloaded images
                         img_path.write_bytes(png)
-                    image_paths.append(rel_name.replace("/", "\\"))
+                    # Store POSIX-style relative paths on every OS: Path() accepts
+                    # forward slashes on Windows too, backslashes break Linux.
+                    image_paths.append(rel_name)
 
                 samples.append({
                     "task_id": f"mmmu_pro_{len(samples)}",

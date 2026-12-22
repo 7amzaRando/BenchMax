@@ -22,13 +22,13 @@ logger = logging.getLogger(__name__)
 for _pkg in ["punkt", "punkt_tab", "stopwords", "averaged_perceptron_tagger_eng"]:
     try:
         nltk.data.find(f"tokenizers/{_pkg}")
-    except LookupError:
+    except (LookupError, RuntimeWarning):
         try:
             nltk.data.find(f"corpora/{_pkg}")
-        except LookupError:
+        except (LookupError, RuntimeWarning):
             try:
                 nltk.data.find(f"taggers/{_pkg}")
-            except LookupError:
+            except (LookupError, RuntimeWarning):
                 try:
                     nltk.download(_pkg, quiet=True)
                 except Exception:
