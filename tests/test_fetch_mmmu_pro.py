@@ -64,7 +64,8 @@ def test_publishes_staged_images_after_json(mmmu):
     assert count == 1
     full = json.loads((data_dir / "mmmu_pro_full.json").read_text(encoding="utf-8"))
     assert full[0]["task_id"] == "mmmu_pro_0"
-    assert full[0]["image_paths"] == [str(Path("mmmu_pro_images") / "test_1_image_1.png")]
+    # Stored paths are POSIX-style on every OS (Path() reads them fine on Windows).
+    assert full[0]["image_paths"] == ["mmmu_pro_images/test_1_image_1.png"]
     assert json.loads((data_dir / "mmmu_pro_mini.json").read_text(encoding="utf-8")) == full[:1]
     assert (image_dir / "test_1_image_1.png").read_bytes() == b"old"
     assert not list(data_dir.glob(".mmmu_pro_images_*"))  # staging cleaned up
