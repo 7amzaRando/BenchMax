@@ -281,9 +281,14 @@ class MultiTurnBenchmark(BaseBenchmark):
     ) -> List[Dict[str, str]]:
         """Truncate oldest turns when conversation exceeds context window.
 
-        Strategy: Always preserve the system message (first if role=system).
-        Drop oldest user/assistant/tool message pairs until estimated tokens
-        fit within budget. Estimates tokens as len(text) / 4 (rough heuristic).
+        Strategy: always preserve the system message (first if role=system)
+        and the FIRST user message - the task statement. Dropping it first
+        left single-question agent histories (GAIA) with only tool chatter and
+        no user message at all, which guaranteed a failed sample. Middle
+        messages are dropped oldest-first, tool results are never kept
+        without their preceding assistant call, and if the pinned task alone
+        exceeds the budget its text is trimmed with an explicit marker.
+        Estimates tokens as len(text) / 4 (rough heuristic).
 
         Args:
             conversation: Full conversation history (mutated in place).
@@ -292,51 +297,65 @@ class MultiTurnBenchmark(BaseBenchmark):
         Returns:
             Truncated conversation (same list, modified in place).
         """
-        # Estimate total tokens
-        total_chars = sum(len(m.get("content", "")) for m in conversation)
-        estimated_tokens = total_chars // 4
+        def _chars(msgs) -> int:
+            return sum(len(m.get("content") or "") for m in msgs)
 
-        if estimated_tokens <= max_tokens:
+        if _chars(conversation) // 4 <= max_tokens:
             return conversation
 
         logger.warning(
             "Context overflow: ~%d estimated tokens exceeds %d limit, truncating oldest turns",
-            estimated_tokens, max_tokens,
+            _chars(conversation) // 4, max_tokens,
         )
 
-        # Preserve system message if present
         system_msg = None
         if conversation and conversation[0].get("role") == "system":
             system_msg = conversation[0]
+        messages = list(conversation[1:] if system_msg else conversation)
 
-        # Work with non-system messages
-        messages = conversation[1:] if system_msg else conversation
+        # Pin the task statement rather than letting the drop loop eat it.
+        pin_idx = next((i for i, m in enumerate(messages) if m.get("role") == "user"), None)
+        pinned = messages.pop(pin_idx) if pin_idx is not None else None
 
-        # Keep dropping oldest user+response pairs until under budget
-        # Each "turn" is a user message + assistant response + optional tool results
-        while messages:
-            current_chars = sum(len(m.get("content", "")) for m in messages)
-            if (current_chars // 4) <= max_tokens:
-                break
+        def _assembled():
+            return (([system_msg] if system_msg else [])
+                    + ([pinned] if pinned else []) + messages)
 
-            # Find and drop the oldest user message and everything up to the next user message
+        # Keep dropping the oldest group (up to the next user message) until
+        # the whole assembled history fits.
+        while messages and _chars(_assembled()) // 4 > max_tokens:
             drop_end = 0
             for idx, msg in enumerate(messages):
                 if idx > 0 and msg.get("role") == "user":
                     drop_end = idx
                     break
             if drop_end == 0:
-                # No more user messages to pair with, drop first message
                 drop_end = 1
-
             messages = messages[drop_end:]
+            # An orphaned tool result (its assistant call was dropped) is
+            # invalid for strict chat templates and carries no meaning.
+            while messages and messages[0].get("role") == "tool":
+                messages = messages[1:]
 
-        # Rebuild conversation
+        # Pinned task alone still over budget: trim its text instead of
+        # deleting the question outright.
+        if _chars(_assembled()) // 4 > max_tokens and pinned is not None:
+            marker = "\n[... truncated to fit context ...]"
+            others = _chars(_assembled()) - len(pinned.get("content") or "")
+            allowed = max(0, max_tokens * 4 - others - len(marker))
+            content = pinned.get("content") or ""
+            if len(content) > allowed:
+                pinned = dict(pinned)
+                pinned["content"] = content[:allowed].rstrip() + marker
+                logger.warning(
+                    "Task prompt trimmed to fit context budget (%d chars kept)", allowed)
+
         conversation.clear()
         if system_msg:
             conversation.append(system_msg)
+        if pinned:
+            conversation.append(pinned)
         conversation.extend(messages)
-
         return conversation
 
     @staticmethod
