@@ -215,6 +215,7 @@ class LMStudioClient(RepetitionDetectorMixin):
 
         # Model management state: instance_id captured from last load_model() call
         self._loaded_instance_id: Optional[str] = None
+        self._loaded_instance_model: Optional[str] = None
 
         logger.debug(f"[DEBUG] LMStudioClient.__init__: received={base_url} -> stored as '{self.base_url}'")
 
@@ -331,7 +332,9 @@ class LMStudioClient(RepetitionDetectorMixin):
         base = self.base_url.rsplit('/v1', 1)[0] if '/v1' in self.base_url else self.base_url
         url = f"{base}/api/v0/models"
         try:
-            resp = await self._get_client().get(url)
+            # Bounded like every sibling metadata call: this is awaited before
+            # each run, so a hung endpoint must not wedge the run/queue thread.
+            resp = await self._get_client().get(url, timeout=10)
             if resp.status_code == 200:
                 data = resp.json()
                 entries = data.get("data", [])
@@ -493,6 +496,7 @@ class LMStudioClient(RepetitionDetectorMixin):
         """
         got_content = False
         tool_text = ""
+        tool_remainder = ""
         # Native tool calls arrive as fragments keyed by index; fold them into
         # per-slot accumulators (id/type/name/arguments-string) here.
         tc_pieces = delta.get("tool_calls")
@@ -520,29 +524,46 @@ class LMStudioClient(RepetitionDetectorMixin):
                 fn_text = (fn.get("name") or "") + (fn.get("arguments") or "")
                 if fn_text:
                     tool_text += fn_text
-                    self._ingest_rep_text(fn_text, "tool")
+                    if self._rep_defer_pending:
+                        tool_remainder += fn_text
+                    else:
+                        tool_remainder += self._ingest_rep_text(fn_text, "tool")
         rc = delta.get("reasoning_content")
         content = delta.get("content")
         # Deferred abort: only text arriving AFTER the detection event feeds
         # the completion check (same as the Loop Lab replay, which reads the
-        # tail starting at event_index + 1).
+        # tail starting at event_index + 1). When detection fires *inside*
+        # this delta, the unconsumed remainder is fed instead of dropping it:
+        # otherwise the guard's decision would depend on SSE chunk size.
         was_pending = self._rep_defer_pending
+        reasoning_remainder = ""
+        answer_remainder = ""
         if rc:
             thinking_parts.append(rc)
-            self._ingest_rep_text(rc, "reasoning")
+            if self._rep_defer_pending:
+                reasoning_remainder = rc
+            else:
+                reasoning_remainder = self._ingest_rep_text(rc, "reasoning")
         elif rc is not None:
             thinking_parts.append(rc)
         if content:
             full_text_parts.append(content)
-            self._ingest_rep_text(content, "content")
+            if self._rep_defer_pending:
+                answer_remainder = content
+            else:
+                answer_remainder = self._ingest_rep_text(content, "content")
         elif content is not None:
             full_text_parts.append(content)
         if rc is not None and rc != "":
             got_content = True
         if content is not None and content != "":
             got_content = True
-        if was_pending and self._rep_defer_pending:
-            self._defer_step(rc or "", (content or "") + tool_text)
+        if self._rep_defer_pending:
+            if was_pending:
+                self._defer_step(rc or "", (content or "") + tool_text)
+            elif reasoning_remainder or answer_remainder or tool_remainder:
+                self._defer_step(reasoning_remainder,
+                                 answer_remainder + tool_remainder)
         return got_content, self._repetition_detected
 
     async def _stream_chat(
@@ -562,8 +583,8 @@ class LMStudioClient(RepetitionDetectorMixin):
         read_timeout, max_retries = clamp_stream_opts(read_timeout, max_retries)
         stream_timeout = httpx.Timeout(None, connect=30.0, read=read_timeout, write=60.0, pool=30.0)
         last_exc: Optional[Exception] = None
-        finish_reason = ""
         for attempt in range(max_retries + 1):
+            finish_reason = ""  # per attempt: a retry must not inherit a stale value
             full_text_parts: list[str] = []
             thinking_parts: list[str] = []
             completion_tokens_est = 0
@@ -571,7 +592,9 @@ class LMStudioClient(RepetitionDetectorMixin):
             # (OpenAI-compatible: usage.completion_tokens_details.reasoning_tokens).
             reasoning_tokens: Optional[int] = None
             ttft = 0.0
-            start_time = time.time()
+            # Monotonic: an NTP step during a long generation must not produce
+            # negative durations or corrupt TPS/TTFT.
+            start_time = time.monotonic()
             first_chunk_received = False
             # Expanded observability signals for this attempt.
             itl_samples: List[float] = []
@@ -619,12 +642,23 @@ class LMStudioClient(RepetitionDetectorMixin):
                                 continue
                             if not line.strip():
                                 continue
-                            if not line.startswith("data: "):
+                            # SSE makes the space after the colon optional.
+                            # Multi-line data events are not supported: LM Studio
+                            # (like the OpenAI stream contract) sends one JSON
+                            # payload per data line.
+                            if not line.startswith("data:"):
                                 continue
-                            data_str = line[6:]
+                            data_str = line[5:]
+                            if data_str.startswith(" "):
+                                data_str = data_str[1:]
                             if data_str.strip() == "[DONE]":
                                 done = True
-                                continue
+                                # Close deterministically while the loop is
+                                # alive. Waiting for the server to close can
+                                # block for the whole read timeout and then
+                                # retry a generation that already completed.
+                                await response.aclose()
+                                break
                             halt_ev = getattr(self, "_halt_event", None)
                             if halt_ev is not None and halt_ev.is_set() is True:
                                 # Abort the current generation; the benchmark
@@ -650,9 +684,9 @@ class LMStudioClient(RepetitionDetectorMixin):
                                 if fr:
                                     finish_reason = fr
                                     stop_reason_raw = str(fr)
-                                delta = choices[0].get("delta", {})
+                                delta = choices[0].get("delta") or {}
                                 if isinstance(delta, dict) and delta.get("tool_calls"):
-                                    tool_now = time.time()
+                                    tool_now = time.monotonic()
                                     if first_tool_ts is None:
                                         first_tool_ts = tool_now
                                     last_tool_ts = tool_now
@@ -660,7 +694,7 @@ class LMStudioClient(RepetitionDetectorMixin):
                                     delta, thinking_parts, full_text_parts
                                 )
                                 if got_content:
-                                    now = time.time()
+                                    now = time.monotonic()
                                     if last_content_ts is not None:
                                         itl_samples.append(now - last_content_ts)
                                     last_content_ts = now
@@ -690,11 +724,13 @@ class LMStudioClient(RepetitionDetectorMixin):
                     # completed answer appeared, so the loop confirmation stands.
                     self._rep_defer_pending = False
                     self._repetition_detected = True
+                    self._rep_hit_in_sample = True
+                    self._rep_trigger_sample = self._rep_trigger
                     finish_reason = "repetition"
             except RuntimeError:
                 # HTTP error statuses carry their own message — not transient, no retry.
                 raise
-            except (httpx.TimeoutException, httpx.ConnectError, httpx.RemoteProtocolError) as e:
+            except (httpx.TimeoutException, httpx.NetworkError, httpx.RemoteProtocolError) as e:
                 # Transient: stalled stream or dropped connection. str(e) is
                 # often empty (e.g. bare ReadTimeout), so build a message that
                 # names the cause instead of logging a blank line.
@@ -723,7 +759,7 @@ class LMStudioClient(RepetitionDetectorMixin):
                 logger.error(f"Inference calling error: {e}", exc_info=True)
                 raise
 
-            total_time = time.time() - start_time
+            total_time = time.monotonic() - start_time
             return {
                 "full_text": "".join(full_text_parts),
                 "thinking_content": "".join(thinking_parts),
@@ -832,7 +868,10 @@ class LMStudioClient(RepetitionDetectorMixin):
                     "falling back to length-proportional split", stats.reasoning_tokens)
             thinking_ratio = len(thinking_content) / (len(thinking_content) + len(answer_content) + 1)
             thinking_tokens = max(1, int(completion_tokens_est * thinking_ratio))
-            answer_tokens = max(1, completion_tokens_est - thinking_tokens)
+            # Never invent an answer token when there is no answer text:
+            # thinking + answer must stay equal to the completion total.
+            answer_floor = 1 if answer_content else 0
+            answer_tokens = max(answer_floor, completion_tokens_est - thinking_tokens)
         else:
             thinking_tokens = 0
             answer_tokens = completion_tokens_est
@@ -891,6 +930,9 @@ class LMStudioClient(RepetitionDetectorMixin):
         Stores the returned instance_id on self for later unload."""
         url = await self._native_api_url("/api/v1/models/load")
         payload = {"model": model_id}
+        # A previous model's id must never be attributed to this load.
+        self._loaded_instance_id = None
+        self._loaded_instance_model = None
         try:
             resp = await self._get_client().post(url, json=payload, timeout=httpx.Timeout(300.0))
             body = resp.json() if resp.text else {}
@@ -905,6 +947,7 @@ class LMStudioClient(RepetitionDetectorMixin):
                 )
                 if iid:
                     self._loaded_instance_id = str(iid)
+                    self._loaded_instance_model = model_id
                     result["instance_id"] = str(iid)
                     logger.info(f"Captured instance_id '{iid}' from load response")
                 else:
@@ -955,8 +998,10 @@ class LMStudioClient(RepetitionDetectorMixin):
         """Unloads a model. Uses stored instance_id, then queries /api/v1/models,
         then tries model_id as instance_id, then sends empty payload as last resort."""
         url = await self._native_api_url("/api/v1/models/unload")
-        instance_id = self._loaded_instance_id
-        source = "from_load_response"
+        # Only trust the captured id when it belongs to the model being unloaded.
+        instance_id = (self._loaded_instance_id
+                       if self._loaded_instance_model in (None, model_id) else None)
+        source = "from_load_response" if instance_id else "none"
 
         if not instance_id and model_id:
             instance_id = await self._fetch_instance_id_from_models(model_id)
@@ -987,6 +1032,11 @@ class LMStudioClient(RepetitionDetectorMixin):
         except Exception as e:
             logger.error(f"unload_model failed: {e}")
             return {"error": str(e)}
+        finally:
+            # Consumed either way: a later unload must re-resolve instead of
+            # reusing an id that may now belong to another loaded model.
+            self._loaded_instance_id = None
+            self._loaded_instance_model = None
 
     async def get_model_state(self, model_id: str) -> Optional[str]:
         """Returns the state of a model ('loaded' or 'not-loaded') or None if not found."""

@@ -950,7 +950,8 @@ class BaseBenchmark(ABC):
                           params: Dict[str, Any] | None = None) -> None:
         """Record a repetition-skipped sample and advance the index."""
         run_logger.warning("Repetition detected at index %d, skipping sample.", i)
-        trigger = getattr(self.client, '_rep_trigger', None) or {}
+        trigger = (getattr(self.client, '_rep_trigger_sample', None)
+                   or getattr(self.client, '_rep_trigger', None) or {})
         attempt, retry_ids_json = _retry_lineage(
             params, sample.get("task_id", f"sample_{i}"))
         rep_details = {"repetition": {
@@ -1231,6 +1232,14 @@ class BaseBenchmark(ABC):
 
                 sample = dataset[i]
 
+                # New sample: clear the per-sample repetition aggregate. The
+                # client resets its detector per generation call, so a loop in
+                # an earlier call of a multi-call sample would otherwise be
+                # lost (and the next non-generating sample would inherit it).
+                begin_rep = getattr(self.client, "_begin_rep_sample", None)
+                if callable(begin_rep):
+                    begin_rep()
+
                 # One sample can be retried after a Docker daemon restart:
                 # this loop re-runs the same sample when the wait succeeds,
                 # instead of recording a skip/failure for it.
@@ -1258,7 +1267,9 @@ class BaseBenchmark(ABC):
                             self.db.commit()
                             return
 
-                        rep_detected = not getattr(self.client, '_rep_disabled', False) and getattr(self.client, '_repetition_detected', False)
+                        rep_detected = not getattr(self.client, '_rep_disabled', False) and getattr(
+                            self.client, '_rep_hit_in_sample',
+                            getattr(self.client, '_repetition_detected', False))
                         if rep_detected:
                             self._store_repetition(run_id, run, sample, i, result_data,
                                                    run_logger, params)

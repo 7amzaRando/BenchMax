@@ -335,6 +335,47 @@ class TestDeferredAbort:
         assert c._rep_defer_seen == 0
         assert c._rep_defer_answer == []
 
+    def test_guard_input_independent_of_chunk_size(self):
+        """A loop detected mid-delta must feed the same tail to the guard as
+        the same text delivered in 20-char slices (Loop Lab replay shape)."""
+        c1 = LMStudioClient(base_url="http://127.0.0.1:1234/v1")
+        c2 = LMStudioClient(base_url="http://127.0.0.1:1234/v1")
+        for c in (c1, c2):
+            c._rep_check_chars = 1
+            c._rep_grace_content = 0
+        frag = ("LOOP-FRAGMENT-" * 14)[:200]
+        text = ("prefix " + frag + " middle ") * 4 + frag + " after the loop " * 40
+
+        c1._accumulate_delta_text({"content": text}, [], [])
+        for i in range(0, len(text), 20):
+            c2._accumulate_delta_text({"content": text[i:i + 20]}, [], [])
+
+        assert c1._rep_defer_pending == c2._rep_defer_pending
+        assert c1._repetition_detected == c2._repetition_detected
+        assert "".join(c1._rep_defer_answer) == "".join(c2._rep_defer_answer)
+
+
+class TestRepetitionSampleAggregate:
+    def test_aggregate_survives_generation_reset(self):
+        """A loop in an earlier generation call of the same sample must not be
+        lost by the next call's reset, and must not leak into the next sample."""
+        c = LMStudioClient(base_url="http://127.0.0.1:1234/v1")
+        c._rep_check_chars = 1
+        c._rep_grace_content = 0
+        c._rep_defer_enabled = False
+        frag = ("LOOP-FRAGMENT-" * 14)[:200]
+        c._ingest_rep_text(("prefix " + frag + " middle ") * 4 + frag, "content")
+        assert c._repetition_detected is True
+        assert c._rep_hit_in_sample is True
+
+        c._reset_rep_state()      # next generation call, same sample
+        assert c._repetition_detected is False
+        assert c._rep_hit_in_sample is True
+
+        c._begin_rep_sample()     # next sample
+        assert c._rep_hit_in_sample is False
+        assert c._rep_trigger_sample is None
+
 
 class TestReasoningParsing:
     def test_reasoning_content_field_split(self):
