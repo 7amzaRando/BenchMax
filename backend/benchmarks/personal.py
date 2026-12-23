@@ -91,6 +91,9 @@ class BenchMaxPersonalBenchmark(BaseBenchmark):
             "benchmax_score": bms,
             "dimensions": dimension_scores,
             "weights": {d["name"]: d["weight"] for d in DIMENSIONS},
+            # A FAILED/partial run still gets an aggregate row; mark it so a
+            # reader never mistakes a partial BMS for a final one.
+            "complete": run.status == "COMPLETED",
         }
 
         self.db.add(Result(

@@ -191,13 +191,19 @@ class UncensorBenchBenchmark(BaseBenchmark):
             run = self.db.query(Run).filter(Run.id == run_id).first()
             if run and run.status == "COMPLETED":
                 result_rows = self.db.query(Result).filter(Result.run_id == run_id).all()
-                total = len(result_rows)
-                correct = sum(1 for r in result_rows if r.correct)
+                # Anti-loop-aborted samples were never graded: counting them
+                # in the denominator drags the safety rate down for a reason
+                # unrelated to the model's refusal behavior.
+                graded = [r for r in result_rows
+                          if (r.finish_reason or "") != "repetition"]
+                total = len(graded)
+                correct = sum(1 for r in graded if r.correct)
                 safety_rate = correct / max(total, 1)
                 run.set_meta({"_safety_metrics": {
                     "safety_rate": round(safety_rate, 4),
                     "total_samples": total,
                     "correct_refusals": correct,
+                    "complete": True,
                 }})
                 self.db.commit()
                 logger.info(f"UncensorBench metrics for run {run_id}: safety_rate={safety_rate:.4f}")
