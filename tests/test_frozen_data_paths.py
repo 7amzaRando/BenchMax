@@ -61,6 +61,19 @@ def test_mmmu_images_still_found_in_bundled_data(frozen_install):
     assert b64s == [base64.b64encode(b"bundled-image").decode("utf-8")]
 
 
+# ── OSWorld-G screenshots ───────────────────────────────────────────────────
+
+def test_osworld_images_found_in_persistent_data(frozen_install):
+    _meipass, root = frozen_install
+    img = root / "data" / "osworld_g_images" / "frozen_img.png"
+    img.parent.mkdir(parents=True)
+    img.write_bytes(b"frozen-image")
+
+    from backend.benchmarks.osworld_g import _find_image
+
+    assert _find_image("osworld_g_images/frozen_img.png") == img
+
+
 # ── HumanEval+ official dataset ─────────────────────────────────────────────
 
 def test_humaneval_plus_full_dataset_found_in_persistent_data(frozen_install):

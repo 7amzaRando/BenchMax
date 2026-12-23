@@ -83,6 +83,22 @@ if os.path.exists(_mmmu_mini):
         if os.path.exists(_src):
             datas.append((_src, "data/" + _rel.rsplit("/", 1)[0]))
 
+# OSWorld-G mini screenshots are gitignored too (full set ~127 MB, installed on
+# demand). Bundle only the files the mini dataset references when they exist
+# locally, mirroring MMMU-Pro; a fresh checkout has none and each sample fails
+# visibly with scoring_details.images_missing instead of failing the build.
+_osworld_mini = os.path.join(root_dir, "data", "osworld_g_mini.json")
+if os.path.exists(_osworld_mini):
+    with open(_osworld_mini, "r", encoding="utf-8") as _f:
+        _osworld_images = {
+            str(sample.get("image_path") or "").replace("\\", "/")
+            for sample in json.load(_f)
+        } - {""}
+    for _rel in sorted(_osworld_images):
+        _src = os.path.join(root_dir, "data", _rel)
+        if os.path.exists(_src):
+            datas.append((_src, "data/" + _rel.rsplit("/", 1)[0]))
+
 a = Analysis(
     ['benchmax_server.py'],
     pathex=[root_dir],
