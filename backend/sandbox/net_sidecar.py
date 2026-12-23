@@ -226,7 +226,7 @@ def serve_forward(listen_port: int, target_host: str, target_port: int) -> None:
         server.serve_forever()
 
 
-def main(argv=None) -> int:
+def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="mode", required=True)
     proxy = sub.add_parser("http-proxy")
@@ -239,7 +239,11 @@ def main(argv=None) -> int:
     forward.add_argument("--listen", type=int, required=True)
     forward.add_argument("--target-host", required=True)
     forward.add_argument("--target-port", type=int, required=True)
-    args = parser.parse_args(argv)
+    return parser
+
+
+def main(argv=None) -> int:
+    args = _build_parser().parse_args(argv)
     try:
         if args.mode == "http-proxy":
             forward = None

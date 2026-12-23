@@ -138,6 +138,20 @@ class TestHttpProxy:
             echo.server_close()
 
 
+class TestHttpProxyForwardArgs:
+    def test_forward_args_wire_the_tcp_forwarder(self, monkeypatch):
+        seen = {}
+        monkeypatch.setattr(
+            ns, "serve_proxy",
+            lambda port, forward=None: seen.update(port=port, forward=forward))
+        rc = ns.main(["http-proxy", "--port", "8888", "--forward-listen", "1234",
+                      "--forward-target-host", "host.docker.internal",
+                      "--forward-target-port", "1234"])
+        assert rc == 0
+        assert seen == {"port": 8888,
+                        "forward": (1234, "host.docker.internal", 1234)}
+
+
 class TestTcpForward:
     def test_forwards_only_to_the_configured_target(self):
         echo = _echo_server()

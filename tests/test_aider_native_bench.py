@@ -198,12 +198,17 @@ class TestRunExercise:
         assert "OPENAI_API_BASE=http://benchmax_test_sidecar:1234/v1" in joined
         assert "--user 0:0" in joined
         # One sidecar: public-only proxy for dependency downloads plus a
-        # forwarder for the configured model endpoint.
-        assert seen["sidecar_args"] == [
-            "http-proxy", "--port", "8888",
-            "--forward-listen", "1234",
-            "--target-host", "host.docker.internal", "--target-port", "1234"]
-        assert f"HTTP_PROXY=http://benchmax_test_sidecar:8888" in joined
+        # forwarder for the configured model endpoint. Parse the args with the
+        # sidecar's own parser so a flag rename cannot silently regress (the
+        # sidecar then dies at startup and every sample fails 20s later).
+        from backend.sandbox import net_sidecar
+        parsed = net_sidecar._build_parser().parse_args(seen["sidecar_args"])
+        assert parsed.mode == "http-proxy"
+        assert parsed.port == 8888
+        assert parsed.forward_listen == 1234
+        assert parsed.forward_target_host == "host.docker.internal"
+        assert parsed.forward_target_port == 1234
+        assert "HTTP_PROXY=http://benchmax_test_sidecar:8888" in joined
         assert "CARGO_HTTP_PROXY=http://benchmax_test_sidecar:8888" in joined
         assert "-Dhttps.proxyPort=8888" in joined
 

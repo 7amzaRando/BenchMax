@@ -18,6 +18,7 @@ Build: docker build -t benchmax-sandbox -f backend/docker/Dockerfile .
 """
 
 import contextlib
+import hashlib
 import json
 import logging
 import os
@@ -381,6 +382,23 @@ class EgressSidecar:
         self.env = env
 
 
+def _egress_name(prefix: str, limit: int = 40) -> str:
+    """Docker-safe short name that stays unique when truncated.
+
+    The tail of a prefix usually carries the per-run token, so cutting at a
+    fixed length silently collapsed every run onto one container/network
+    name (consecutive runs then fought over the same sidecar). Keep the head
+    readable and append a hash of the full prefix instead.
+    """
+    safe = re.sub(r"[^a-zA-Z0-9_.-]", "_", prefix)
+    if len(safe) <= limit:
+        return safe
+    # Hash the raw prefix: sanitizing can map distinct prefixes onto the same
+    # safe string, and the name must stay unique across runs.
+    digest = hashlib.sha1(prefix.encode("utf-8")).hexdigest()[:8]
+    return f"{safe[:limit - 9]}_{digest}"
+
+
 @contextlib.contextmanager
 def egress_sidecar(prefix: str, *, image: str, sidecar_args: List[str],
                    env: Dict[str, str] | None = None):
@@ -391,7 +409,7 @@ def egress_sidecar(prefix: str, *, image: str, sidecar_args: List[str],
     network, so its sole route out is the sidecar - an HTTP proxy that rejects
     non-public addresses, or a TCP forwarder to one fixed model endpoint.
     """
-    safe = re.sub(r"[^a-zA-Z0-9_.-]", "_", prefix)[:40]
+    safe = _egress_name(prefix)
     network = f"benchmax_{safe}_net"
     sidecar = f"benchmax_{safe}_sidecar"
     network_created = sidecar_created = False

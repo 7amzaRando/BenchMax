@@ -360,8 +360,8 @@ def cmd_run(args) -> int:
             f"aider_cli_{os.getpid()}", image=IMAGE,
             sidecar_args=["http-proxy", "--port", str(proxy_port),
                           "--forward-listen", str(target_port),
-                          "--target-host", target_host,
-                          "--target-port", str(target_port)]) as side:
+                          "--forward-target-host", target_host,
+                          "--forward-target-port", str(target_port)]) as side:
         proxy = f"http://{side.name}:{proxy_port}"
         egress_env = proxy_env(proxy, {
             "GRADLE_OPTS": (

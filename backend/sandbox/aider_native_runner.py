@@ -277,8 +277,8 @@ def run_exercise(sample: Dict[str, Any], params: Dict[str, Any],
                 f"aider_{name}", image=AIDER_NATIVE_IMAGE,
                 sidecar_args=["http-proxy", "--port", str(proxy_port),
                               "--forward-listen", str(target_port),
-                              "--target-host", target_host,
-                              "--target-port", str(target_port)]) as side:
+                              "--forward-target-host", target_host,
+                              "--forward-target-port", str(target_port)]) as side:
             proxy = f"http://{side.name}:{proxy_port}"
             # Gradle ignores proxy env vars; pass them as JVM properties.
             egress_env = proxy_env(proxy, {
