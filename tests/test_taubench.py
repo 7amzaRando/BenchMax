@@ -273,6 +273,19 @@ class TestConversationLoop:
         assert details["tool_calls_made"] == 0
         assert result["correct"] is False
 
+    def test_stalled_ignores_repeated_user_reply_after_new_question(self):
+        """A repeated short user reply to two different agent questions is
+        progress, not a deadlock (the old per-role check flagged it)."""
+        from backend.benchmarks.taubench_airline import _stalled
+        conv = [{"role": "assistant", "content": "Hi, how can I help?"},
+                {"role": "user", "content": "Yes, please."},
+                {"role": "assistant", "content": "Would you like me to book it?"},
+                {"role": "user", "content": "Yes, please."}]
+        assert not _stalled(conv)
+        conv += [{"role": "assistant", "content": "Would you like me to book it?"},
+                 {"role": "user", "content": "Yes, please."}]
+        assert _stalled(conv)
+
     def test_stall_with_tool_calls_still_graded_on_db(self):
         """The no-engagement guard is narrow: agents that at least call
         tools are graded on end-state DB, not auto-failed."""

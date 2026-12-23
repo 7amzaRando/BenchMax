@@ -518,19 +518,23 @@ class BaseBenchmark(ABC):
         mini_name: str | None = None,
         fetch_hint: str = "",
     ) -> str:
-        """Resolve dataset path with full→mini fallback. Returns the resolved path.
-        Raises FileNotFoundError with a helpful message if neither exists."""
+        """Resolve the dataset path for this run mode. Returns the resolved path.
+
+        No silent full→mini fallback: a full run that quietly executed five
+        mini samples would finish COMPLETED under the full benchmark name and
+        pollute the leaderboard. Quick Test asks for the mini file explicitly;
+        a missing full dataset is a clear FileNotFoundError instead.
+        """
         if mini_name is None:
             mini_name = full_name.replace("_full.", "_mini.")
-        resolved = resolve_data_file(__file__, full_name if not self.quick_test else mini_name)
+        wanted = mini_name if self.quick_test else full_name
+        resolved = resolve_data_file(__file__, wanted)
         if not resolved:
-            resolved = resolve_data_file(__file__, mini_name)
-            if resolved:
-                logger.warning(f"Full dataset {full_name} not found, falling back to mini")
-        if not resolved:
-            msg = f"Dataset {full_name} not found."
+            msg = f"Dataset {wanted} not found."
             if fetch_hint:
                 msg += f" {fetch_hint}"
+            if not self.quick_test:
+                msg += " Install the full dataset or enable Quick Test to use the mini dataset."
             raise FileNotFoundError(msg)
         return resolved
 

@@ -628,15 +628,22 @@ def _normalize_for_stall(text: str) -> str:
 
 
 def _stalled(conversation: List[Dict[str, str]]) -> bool:
-    """True when the last two substantive messages from the same side are
-    identical — a deadlock in which neither party can make progress."""
-    for role in ("assistant", "user"):
-        msgs = [m.get("content", "") for m in conversation
-                if m.get("role") == role and (m.get("content") or "").strip()]
-        if len(msgs) >= 2 and _normalize_for_stall(msgs[-1]) == \
-                _normalize_for_stall(msgs[-2]):
-            return True
-    return False
+    """True when the recent exchange repeats as a block (no progress).
+
+    Compares the last two substantive messages with the two before them, so
+    an alternating deadlock (agent asks X, user replies Y, agent asks X, user
+    replies Y) is caught while a legitimate repeated short user reply ("Yes,
+    please." to two different agent questions) is not. The old per-role check
+    compared each side's last two messages in isolation and ignored
+    everything the other side said in between.
+    """
+    msgs = [(m.get("role"), _normalize_for_stall(m.get("content") or ""))
+            for m in conversation
+            if m.get("role") in ("assistant", "user")
+            and (m.get("content") or "").strip()]
+    if len(msgs) < 4:
+        return False
+    return msgs[-2:] == msgs[-4:-2]
 
 
 

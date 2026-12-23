@@ -232,3 +232,26 @@ class TestAttachmentSkip:
         assert sd["skipped"] is True
         assert sd["skip_reason"] == "attachment_required"
         assert sd["attachment"] == "x.png"
+
+class TestToolCallParser:
+    def _bench(self):
+        from unittest.mock import MagicMock
+        from backend.benchmarks.gaia import GAIABenchmark
+        return GAIABenchmark(MagicMock(), MagicMock())
+
+    def test_bare_object_with_nested_arguments(self):
+        calls = self._bench()._parse_tool_calls(
+            '{"name": "search", "arguments": {"query": "x", "opts": {"k": [1, 2]}}}')
+        assert calls == [
+            {"name": "search", "arguments": {"query": "x", "opts": {"k": [1, 2]}}}]
+
+    def test_fence_closing_without_newline(self):
+        calls = self._bench()._parse_tool_calls(
+            '```tool\n{"name": "calculator", "arguments": {"expression": "2+2"}}```')
+        assert calls == [
+            {"name": "calculator", "arguments": {"expression": "2+2"}}]
+
+    def test_fence_array_of_calls(self):
+        calls = self._bench()._parse_tool_calls(
+            '```tool\n[{"name": "a", "arguments": {}}, {"name": "b", "arguments": {}}]\n```')
+        assert [c["name"] for c in calls] == ["a", "b"]

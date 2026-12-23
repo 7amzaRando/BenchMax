@@ -185,6 +185,12 @@ class TestBFCL:
         res = _run_async(bench.evaluate_sample(sample, {"temperature": 0.0}, "t"))
         assert res["correct"] is True
 
+    def test_empty_turn_is_silent_not_brackets(self):
+        from backend.benchmarks.bfcl import BFCLBenchmark
+        assert BFCLBenchmark._turn_user_text([]) == ""
+        assert BFCLBenchmark._turn_user_text([{"content": "go"}]) == "go"
+        assert BFCLBenchmark._turn_user_text("hello") == "hello"
+
     def test_multi_turn_accounting(self):
         from backend.benchmarks.bfcl import BFCLBenchmark
         client = MagicMock()

@@ -493,6 +493,31 @@ def _extract_final_answer_official(assistant_text: str) -> str:
     return matches[-1].group(1).strip()
 
 
+def _iter_tool_json(text: str):
+    """Yield tool-call dicts ({"name": ...}) from JSON embedded in text.
+
+    Uses a real JSON decoder so nested braces inside arguments parse: the old
+    ``\\{[^{}]*"name"...[^{}]*\\}`` regex cut the object off at the first
+    argument brace and silently dropped the call. Accepts a single object, an
+    array of objects, or several objects in prose.
+    """
+    decoder = json.JSONDecoder()
+    idx = 0
+    while True:
+        start = text.find("{", idx)
+        if start == -1:
+            return
+        try:
+            obj, end = decoder.raw_decode(text, start)
+        except json.JSONDecodeError:
+            idx = start + 1
+            continue
+        idx = end
+        for item in (obj if isinstance(obj, list) else [obj]):
+            if isinstance(item, dict) and "name" in item:
+                yield item
+
+
 # Tool definitions exposed to the model
 GAIA_TOOLS = [
     {
@@ -751,7 +776,7 @@ class GAIABenchmark(MultiTurnBenchmark):
                     "Server rejected native tools (%s); falling back to prompt-fence "
                     "protocol for the rest of this run", e)
                 self._native_tools_ok = False
-                gen = await self._generate_chat(messages, params, model_name)
+                gen = await self._generate_chat(messages, params, model_name, images=images)
             else:
                 raise
 
@@ -819,31 +844,22 @@ class GAIABenchmark(MultiTurnBenchmark):
         """
         tool_calls = []
 
-        # Strategy 1: Find ```tool ... ``` blocks
-        pattern = r"```tool\s*\n(.*?)\n\s*```"
-        for match in re.finditer(pattern, response, re.DOTALL):
-            try:
-                call = json.loads(match.group(1).strip())
-                if "name" in call:
-                    tool_calls.append({
-                        "name": call["name"],
-                        "arguments": call.get("arguments", {}),
-                    })
-            except (json.JSONDecodeError, KeyError):
-                continue
+        # Strategy 1: ```tool ... ``` blocks. The closing fence may hug the
+        # JSON (no newline before it), and the body may hold nested braces.
+        for match in re.finditer(r"```tool\s*\n?(.*?)```", response, re.DOTALL):
+            for call in _iter_tool_json(match.group(1)):
+                tool_calls.append({
+                    "name": call["name"],
+                    "arguments": call.get("arguments", {}),
+                })
 
-        # Strategy 2: Find bare JSON objects with name/arguments (if no fenced blocks found)
+        # Strategy 2: bare JSON objects with name/arguments (if no fenced blocks found)
         if not tool_calls:
-            for match in re.finditer(r"\{[^{}]*\"name\"\s*:\s*\"(\w+)\"[^{}]*\}", response):
-                try:
-                    obj = json.loads(match.group(0))
-                    if "name" in obj:
-                        tool_calls.append({
-                            "name": obj["name"],
-                            "arguments": obj.get("arguments", {}),
-                        })
-                except (json.JSONDecodeError, KeyError):
-                    continue
+            for call in _iter_tool_json(response):
+                tool_calls.append({
+                    "name": call["name"],
+                    "arguments": call.get("arguments", {}),
+                })
 
         return tool_calls
 
