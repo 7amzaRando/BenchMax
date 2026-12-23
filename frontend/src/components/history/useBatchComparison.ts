@@ -13,7 +13,12 @@ export function useBatchComparison(setLoadError: SetLoadError) {
   const [compareIds, setCompareIds] = useState('')
   const [comparison, setComparison] = useState<api.ComparisonResult | null>(null)
   const mountedRef = useRef(true)
-  useEffect(() => { return () => { mountedRef.current = false } }, [])
+  useEffect(() => {
+    // StrictMode remount: set it back on the second setup, or every guarded
+    // async result is dropped in dev.
+    mountedRef.current = true
+    return () => { mountedRef.current = false }
+  }, [])
 
   async function loadBatch(id?: string) {
     const bid = (id || batchId).trim()

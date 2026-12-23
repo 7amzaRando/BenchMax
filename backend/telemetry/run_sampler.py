@@ -157,6 +157,18 @@ def _run_sampler(run_id: int, stop_ev: threading.Event) -> None:
     from backend.database import RunTelemetry, get_db
     from backend.telemetry.monitor import get_system_metrics
 
+    # A retried pass reopens the same run id with a new sampler thread: seed
+    # the offset from the existing series so the second pass continues it
+    # instead of interleaving 0..M with the first pass's 0..N.
+    offset_base = 0.0
+    try:
+        from sqlalchemy import func as _sa_func
+        with get_db() as db:
+            last = db.query(_sa_func.max(RunTelemetry.t_offset)).filter(
+                RunTelemetry.run_id == run_id).scalar()
+        offset_base = float(last or 0.0)
+    except Exception:
+        logger.debug("Run telemetry offset seed failed for run %s", run_id, exc_info=True)
     t0 = time.monotonic()
     # Store plain row dicts, not ORM objects: a failed commit detaches the
     # instances from their session, so rebuilding them on retry avoids any
@@ -203,7 +215,7 @@ def _run_sampler(run_id: int, stop_ev: threading.Event) -> None:
             m = get_system_metrics()
             buffer.append({
                 "run_id": run_id,
-                "t_offset": round(time.monotonic() - t0, 2),
+                "t_offset": round(offset_base + (time.monotonic() - t0), 2),
                 "cpu_percent": float(m.get("cpu_percent", 0.0) or 0.0),
                 "ram_used_mb": round(float(m.get("ram_used_gb", 0.0) or 0.0) * 1024, 1),
                 "ram_percent": float(m.get("ram_percent", 0.0) or 0.0),

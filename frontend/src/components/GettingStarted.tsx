@@ -23,7 +23,8 @@ export default memo(function GettingStarted() {
   const dispatch = useAppDispatch()
   const dialogRef = useRef<HTMLDivElement>(null)
   const [show, setShow] = useState(
-    () => localStorage.getItem(DISMISS_KEY) !== '1',
+    // Storage can be blocked (privacy mode): never crash the app at startup.
+    () => { try { return localStorage.getItem(DISMISS_KEY) !== '1' } catch { return true } },
   )
 
   // Tab stays inside the welcome dialog; backdrop dismissal and focus restore

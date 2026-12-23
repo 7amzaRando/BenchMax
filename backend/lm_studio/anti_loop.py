@@ -53,6 +53,12 @@ class RepetitionDetectorMixin:
         self._rep_min_buf = 200      # Minimum total buffer length before we start checking
         self._rep_sim_threshold = 0.95 # SequenceMatcher ratio for adjacent blocks
         self._repetition_detected = False
+        # Per-sample aggregate: _reset_rep_state() runs per generation call, so
+        # a multi-call sample (BFCL multi-turn, GAIA turns) would lose an
+        # earlier call's loop and the next non-generating sample would inherit
+        # it. These two survive until _begin_rep_sample().
+        self._rep_hit_in_sample = False
+        self._rep_trigger_sample: Optional[Dict[str, Any]] = None
         self._rep_trigger: Optional[Dict[str, Any]] = None  # {strategy, phase, consecutive} once confirmed
         self._rep_disabled = False   # Set by operations.py when user disables detection
         self._rep_consecutive = {"reasoning": 0, "content": 0, "tool": 0}  # Consecutive flags per phase (cooldown)
@@ -337,6 +343,12 @@ class RepetitionDetectorMixin:
             return True
         return False
 
+    def _begin_rep_sample(self) -> None:
+        """Clear the per-sample repetition aggregate (the run loop calls this
+        once before each sample; generation-call resets keep it)."""
+        self._rep_hit_in_sample = False
+        self._rep_trigger_sample = None
+
     def _reset_rep_state(self) -> None:
         """Clear repetition-detection state for a new generation call."""
         self._rep_buffers = {"reasoning": "", "content": "", "tool": ""}
@@ -384,9 +396,15 @@ class RepetitionDetectorMixin:
               or self._rep_defer_total >= self._rep_defer_total_cap):
             self._rep_defer_pending = False
             self._repetition_detected = True
+            self._rep_hit_in_sample = True
+            self._rep_trigger_sample = self._rep_trigger
 
-    def _ingest_rep_text(self, text: str, phase: str) -> None:
+    def _ingest_rep_text(self, text: str, phase: str) -> str:
         """Feed streamed text through repetition detection in fixed slices.
+
+        Returns the unconsumed remainder when a deferred abort became pending
+        mid-text (so the caller can feed exactly that tail to the defer guard);
+        an empty string otherwise.
 
         Detection must not depend on the provider's SSE chunk size: one
         5,000-char delta and 5,000 one-char deltas have to produce the same
@@ -401,7 +419,7 @@ class RepetitionDetectorMixin:
         legitimately re-state the question there).
         """
         if self._rep_disabled or self._rep_defer_muted or self._rep_defer_pending or not text:
-            return
+            return ""
         step = self._rep_check_chars
         pending = text
         while pending:
@@ -433,8 +451,13 @@ class RepetitionDetectorMixin:
                 )
                 if self._rep_defer_enabled:
                     # Wait for the post-detection tail before aborting: a model
-                    # that completes its answer was not looping.
+                    # that completes its answer was not looping. Hand the
+                    # unconsumed remainder back so the guard sees the same tail
+                    # a 20-char-sliced replay would.
                     self._rep_defer_pending = True
-                    return
+                    return pending
                 self._repetition_detected = True
-                return
+                self._rep_hit_in_sample = True
+                self._rep_trigger_sample = self._rep_trigger
+                return ""
+        return ""

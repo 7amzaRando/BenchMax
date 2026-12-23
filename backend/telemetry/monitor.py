@@ -53,6 +53,10 @@ _CPU_REUSE_WINDOW = 5.0  # seconds — one UI poll interval plus slack
 # Static GPU identity cache (name + VRAM total) for _get_wmi_gpu_static.
 # None = not resolved yet; dict (possibly empty) = resolved, return a copy.
 _wmi_static_cache: dict | None = None
+_wmi_static_cache_at: float = 0.0
+# An empty WMI probe result (timeout, cold WMI service) is retried after this
+# window instead of disabling GPU telemetry for the rest of the process.
+_WMI_EMPTY_RETRY_S = 60.0
 
 
 def _get_gpu_counters_typeperf() -> dict:
@@ -98,15 +102,18 @@ def _get_gpu_counters_typeperf() -> dict:
             if len(lines) >= 2:
                 data_line = lines[1]
                 parts = data_line.split('","')
+                # Multiple adapters report one instance each (hybrid iGPU +
+                # dGPU). Take the largest usage: the adapter holding the model
+                # is the one doing the work, not whichever instance came first.
+                best = 0.0
                 for p in parts:
                     clean = p.strip('"')
                     try:
-                        v = float(clean)
-                        if v > 0:
-                            result["vram_used_mb"] = round(v / (1024 * 1024), 0)
-                            break
+                        best = max(best, float(clean))
                     except ValueError:
                         pass
+                if best > 0:
+                    result["vram_used_mb"] = round(best / (1024 * 1024), 0)
     except Exception as e:
         logger.debug(f"typeperf VRAM failed: {e}")
 
@@ -122,6 +129,7 @@ def _get_vram_total_from_registry(gpu_name: str) -> int | None:
     """
     if not WINREG_AVAILABLE:
         return None
+    best: int | None = None
     try:
         base_path = r"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}"
         with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, base_path) as base_key:
@@ -136,14 +144,17 @@ def _get_vram_total_from_registry(gpu_name: str) -> int | None:
                             if gpu_name.upper() in driver_desc.upper() or driver_desc.upper() in gpu_name.upper():
                                 vram = winreg.QueryValueEx(sub_key, "HardwareInformation.qwMemorySize")[0]
                                 if isinstance(vram, int) and vram > 0:
-                                    return vram
+                                    # Loose name matching can hit both a hybrid
+                                    # iGPU and dGPU; the largest is the discrete
+                                    # adapter that actually holds the model.
+                                    best = max(best or 0, vram)
                     except (FileNotFoundError, OSError):
                         continue
                 except OSError:
                     break
     except Exception:
         logger.debug("GPU detection failed", exc_info=True)
-    return None
+    return best
 
 
 def _get_wmi_gpu_static() -> dict:
@@ -162,9 +173,13 @@ def _get_wmi_gpu_static() -> dict:
     24H2+ by default) would spawn a failing subprocess and log a DEBUG line
     on every telemetry tick.
     """
-    global _wmi_static_cache
+    global _wmi_static_cache, _wmi_static_cache_at
     if _wmi_static_cache is not None:
-        return dict(_wmi_static_cache)
+        # A failed probe (wmic timeout, WMI service cold) must not disable GPU
+        # telemetry for the process lifetime: retry an empty result after a
+        # short window. A successful identity is cached forever.
+        if _wmi_static_cache or (time.monotonic() - _wmi_static_cache_at) < _WMI_EMPTY_RETRY_S:
+            return dict(_wmi_static_cache)
     result = {}
     if shutil.which("wmic"):
         try:
@@ -217,6 +232,7 @@ def _get_wmi_gpu_static() -> dict:
             logger.debug(f"Registry GPU name fallback failed: {e}")
 
     _wmi_static_cache = dict(result)
+    _wmi_static_cache_at = time.monotonic()
     return result
 
 
@@ -386,20 +402,29 @@ def get_system_metrics() -> dict:
 
     # Gather OUTSIDE the lock: the GPU probe can spawn subprocesses with a
     # multi-second timeout, and every poller would otherwise queue behind it.
+    fresh = None
     try:
         fresh = _gather_system_metrics_fresh(cpu_percent=cpu_percent)
     finally:
         if owner:
+            # Publish the cache and release waiters in the SAME critical
+            # section: setting the event first let a waiter win the lock,
+            # still see the expired cache and start a second expensive gather.
             with _telemetry_cache_lock:
+                if fresh is not None:
+                    cached = _telemetry_cache.get("last_result")
+                    cached_at = _telemetry_cache.get("cached_at", 0)
+                    # Another caller may have refreshed while we gathered;
+                    # never overwrite a newer snapshot with this one.
+                    if not (cached and (time.time() - cached_at) < _telemetry_cache_ttl):
+                        _telemetry_cache = {"last_result": fresh,
+                                            "cached_at": time.time()}
                 _gather_in_flight.set()
     with _telemetry_cache_lock:
-        # Another caller may have refreshed while we gathered; never overwrite
-        # a newer snapshot with this one.
         cached = _telemetry_cache.get("last_result")
         cached_at = _telemetry_cache.get("cached_at", 0)
         if cached and (time.time() - cached_at) < _telemetry_cache_ttl:
             return _merge_fresh_cpu(dict(cached), cpu_percent)
-        _telemetry_cache = {"last_result": fresh, "cached_at": time.time()}
         return fresh
 
 

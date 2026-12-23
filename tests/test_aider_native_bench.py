@@ -119,13 +119,13 @@ class TestResultReading:
 class TestDockerPreflight:
     def test_unavailable_docker_raises(self, monkeypatch):
         from backend.sandbox import docker_executor
-        monkeypatch.setattr(docker_executor, "is_docker_available", lambda: False)
+        monkeypatch.setattr(docker_executor, "is_docker_available_cached", lambda: False)
         with pytest.raises(SandboxUnavailableError, match="Docker daemon"):
             R.run_exercise({"language": "python", "exercise": "x"}, {}, "m")
 
     def test_missing_image_raises_with_build_hint(self, monkeypatch):
         from backend.sandbox import docker_executor
-        monkeypatch.setattr(docker_executor, "is_docker_available", lambda: True)
+        monkeypatch.setattr(docker_executor, "is_docker_available_cached", lambda: True)
         monkeypatch.setattr(R, "image_available", lambda: False)
         with pytest.raises(SandboxUnavailableError, match="aider_native.py build"):
             R.run_exercise({"language": "python", "exercise": "x"}, {}, "m")
@@ -143,7 +143,7 @@ class TestRunExercise:
         (ex / "x.py").write_text("stub")
         monkeypatch.setattr(R, "POLYGLOT_DIR", poly)
         monkeypatch.setattr(R, "AIDER_DIR", tmp_path / "aider")
-        monkeypatch.setattr(docker_executor, "is_docker_available", lambda: True)
+        monkeypatch.setattr(docker_executor, "is_docker_available_cached", lambda: True)
         monkeypatch.setattr(R, "image_available", lambda: True)
 
         seen = {}

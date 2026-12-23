@@ -19,10 +19,29 @@ from backend.ops.state import (
     clear_active_batch,
     set_active_batch,
 )
-from backend.ops.lifecycle_common import _RunRequest, facade
+from backend.ops.lifecycle_common import _RunRequest, _fire_stage, facade
 from backend.ops.run_options import RunOptions
 
 logger = logging.getLogger(__name__)
+
+
+def _park_siblings(db, entry: dict) -> bool:
+    """Move a dropped queue entry's never-started batch siblings to PAUSED.
+
+    An entry may own the rest of its batch (remaining_ids); discarding the
+    entry without parking them leaves invisible PENDING zombies with no
+    thread and no queue intent. Returns True when a row changed.
+    """
+    ids = [int(i) for i in (entry.get("remaining_ids") or [])
+           if isinstance(i, int)]
+    if not ids:
+        return False
+    changed = False
+    for sib in db.query(Run).filter(Run.id.in_(ids)).all():
+        if sib.status == "PENDING":
+            sib.status = "PAUSED"
+            changed = True
+    return changed
 
 
 def _enqueue_request(request: _RunRequest, run_id: int) -> int:
@@ -116,6 +135,10 @@ def _drain_resume_queue() -> list[int]:
                             "Queued resume for run %s dropped — status is %s.",
                             candidate.get("run_id"), run.status if run else "missing",
                         )
+                        # Dropping the entry abandons its batch intent; park
+                        # the siblings instead of leaving them PENDING forever.
+                        if _park_siblings(db, candidate):
+                            db.commit()
             if entry is None:
                 break
             run_id = entry["run_id"]
@@ -130,6 +153,9 @@ def _drain_resume_queue() -> list[int]:
                     run = db.query(Run).filter(Run.id == run_id).first()
                     if run and run.status == "PENDING":
                         run.status = "PAUSED"
+                        # The entry owned the rest of its batch: park the
+                        # siblings too, or they stay invisible PENDING zombies.
+                        _park_siblings(db, entry)
                         db.commit()
                 logger.warning(
                     "Queued run %s restored without an API key for %s — leaving it PAUSED.",
@@ -300,6 +326,9 @@ def cancel_queued_resume(run_id: int) -> str:
             # resume/delete them from the UI.
             prev = entry.get("previous_status", "PAUSED")
             restore = prev if prev in ("PAUSED", "HALTED", "FAILED", "COMPLETED") else "PAUSED"
+            _fire_stage(run_id, "cancelled",
+                        benchmark_name=entry.get("benchmark_name"),
+                        batch_id=entry.get("marker_batch_id"))
             if run.status == "PENDING":
                 run.status = restore
                 # In-place retry entries carry a full snapshot of the run's

@@ -496,3 +496,28 @@ SANDBOX_USE_DOCKER = True        # Docker-only sandbox (clear RuntimeError if Do
 # BENCHMAX_TELEMETRY_INTERVAL seconds into the run_telemetry table.
 # Set BENCHMAX_TELEMETRY_ENABLED=false to disable without a code change.
 RUN_TELEMETRY_ENABLED = os.environ.get("BENCHMAX_TELEMETRY_ENABLED", "true").strip().lower() not in ("0", "false", "no", "off")
+
+# Long-context run parameter bounds (context_length). The UI slider covers
+# 1K-250K; the API accepts up to 1M tokens for larger-context models. The
+# upper bound protects the server: runtime-generated benchmarks build a
+# haystack of ~4 chars per token (plus copies per needle insertion), so an
+# unbounded value can allocate gigabytes in one request.
+MIN_CONTEXT_LENGTH = 1
+MAX_CONTEXT_LENGTH = 1_000_000
+DEFAULT_CONTEXT_LENGTH = 65536
+
+
+def clamp_context_length(value) -> int:
+    """Bound a context_length run parameter for memory safety.
+
+    Used defensively by runtime-generated benchmarks (NIAHS/RULER) on values
+    that may come from stored run parameters written before validation existed.
+    Falls back to the default for missing/invalid/non-positive values.
+    """
+    try:
+        n = int(value)
+    except (TypeError, ValueError):
+        return DEFAULT_CONTEXT_LENGTH
+    if n <= 0:
+        return DEFAULT_CONTEXT_LENGTH
+    return min(n, MAX_CONTEXT_LENGTH)

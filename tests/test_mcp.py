@@ -127,6 +127,44 @@ def test_get_mcp_info_shape():
     assert "install-mcp" in d["install_command"]
 
 
+def test_get_mcp_info_frozen_has_no_stdio(monkeypatch):
+    """A packaged build has no interpreter/file to run over stdio."""
+    import sys
+    from backend.operations import get_mcp_info
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    d = get_mcp_info()
+    assert d["stdio_command"] == []
+    assert d["endpoint"] == "/mcp"
+
+
+def test_install_mcp_configs_frozen_uses_http_and_exe_dir(tmp_path, monkeypatch):
+    import sys
+    from backend import config
+    from backend.ops.update import install_mcp_configs
+    exe_dir = tmp_path / "app"
+    exe_dir.mkdir()
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    monkeypatch.setattr(config, "EXE_DIR", exe_dir)
+    wrote = install_mcp_configs(
+        "http://127.0.0.1:9000", clients=["all"],
+        home=str(tmp_path / "home"), appdata=str(tmp_path / "appdata"))
+    # Claude Desktop has no reliable HTTP MCP support in a frozen build.
+    assert set(wrote) == {"opencode", "cursor", "vscode"}
+    cfg = json.loads((exe_dir / "opencode.json").read_text())
+    assert cfg["mcp"]["benchmax"]["type"] == "remote"
+    assert cfg["mcp"]["benchmax"]["url"] == "http://127.0.0.1:9000/mcp"
+
+
+def test_mcp_base_url_follows_actual_port(monkeypatch):
+    import mcp_server
+    monkeypatch.delenv("BENCHMAX_URL", raising=False)
+    monkeypatch.setenv("BENCHMAX_HOST", "127.0.0.1")
+    monkeypatch.setenv("BENCHMAX_PORT", "9123")
+    assert mcp_server._base_url() == "http://127.0.0.1:9123"
+    monkeypatch.setenv("BENCHMAX_URL", "http://example.test:1234/")
+    assert mcp_server._base_url() == "http://example.test:1234"
+
+
 async def test_mcp_info_endpoint(client):
     r = await client.get("/api/mcp/info")
     assert r.status_code == 200

@@ -274,6 +274,19 @@ class TestThinCoverage:
         assert res["correct"] is True
         assert res["scoring_details"].get("images_missing") is True
 
+    def test_mmmu_budget_exhausted_reports_no_answer(self):
+        from backend.benchmarks.mmmu_pro import MMMUProBenchmark
+        client = MagicMock()
+        client.generate_completion = AsyncMock(
+            return_value=make_gen("", shape="think"))
+        bench = MMMUProBenchmark(MagicMock(), client, quick_test=True)
+        sample = {"task_id": "v/2", "question": "q?", "options": ["a", "b"],
+                  "answer": "A", "image_paths": []}
+        res = _run_async(bench.evaluate_sample(sample, _PARAMS, "t"))
+        assert res["correct"] is False
+        assert res["error_message"] == (
+            "No answer — model output was cut off mid-thinking")
+
     def test_toolcall_exact(self):
         from backend.benchmarks.toolcall import BenchMaxToolCallBenchmark
         bench = _bench(BenchMaxToolCallBenchmark, "approve_invoice(id=7)")
@@ -477,3 +490,98 @@ class TestMMMUProVision:
         sent = client.generate_completion.await_args.kwargs
         assert sent["images"] == [base64.b64encode(png.read_bytes()).decode()]
         assert "  A. chart" in sent["prompt"]
+
+# -- derived composite metrics: completeness flags -------------------
+
+class TestDerivedMetricCompleteness:
+    """Partial runs persist derived numbers, but must be marked incomplete."""
+
+    def _run(self, status):
+        from backend.database import Run, get_db
+        with get_db() as db:
+            run = Run(model_name="m", benchmark_name="x", status=status,
+                      parameters="{}", current_index=1, total_samples=2)
+            db.add(run)
+            db.commit()
+            db.refresh(run)
+            return run.id
+
+    def test_tectonic_partial_run_flagged_incomplete(self):
+        import backend.database as dbmod
+        from backend.database import Run, get_db
+        from backend.benchmarks.tectonic import BenchMaxTectonicBenchmark
+        rid = self._run("FAILED")
+        sess = dbmod.SessionLocal()
+        try:
+            BenchMaxTectonicBenchmark(sess, MagicMock(), quick_test=True).finalize_metrics(rid)
+        finally:
+            sess.close()
+        with get_db() as db:
+            meta = db.query(Run).filter(Run.id == rid).first().get_meta()
+        assert meta["_tectonic_metrics"]["complete"] is False
+
+    def test_personal_partial_run_flagged_incomplete(self):
+        import backend.database as dbmod
+        from backend.database import Run, get_db
+        from backend.benchmarks.personal import BenchMaxPersonalBenchmark
+        rid = self._run("FAILED")
+        sess = dbmod.SessionLocal()
+        try:
+            BenchMaxPersonalBenchmark(sess, MagicMock(), quick_test=True).finalize_metrics(rid)
+        finally:
+            sess.close()
+        with get_db() as db:
+            meta = db.query(Run).filter(Run.id == rid).first().get_meta()
+        assert meta["_personal_metrics"]["complete"] is False
+
+    def test_uncensor_rate_excludes_repetition_rows(self):
+        import backend.database as dbmod
+        from backend.database import Run, Result, get_db
+        from backend.benchmarks.uncensor import UncensorBenchBenchmark
+        with get_db() as db:
+            run = Run(model_name="m", benchmark_name="UncensorBench",
+                      status="COMPLETED", parameters="{}",
+                      current_index=2, total_samples=2)
+            db.add(run)
+            db.commit()
+            db.refresh(run)
+            rid = run.id
+            db.add_all([
+                Result(run_id=rid, task_id="u/0", correct=True),
+                Result(run_id=rid, task_id="u/1", correct=False,
+                       finish_reason="repetition"),
+            ])
+            db.commit()
+        sess = dbmod.SessionLocal()
+        try:
+            UncensorBenchBenchmark(sess, MagicMock(), quick_test=True).finalize_metrics(rid)
+        finally:
+            sess.close()
+        with get_db() as db:
+            meta = db.query(Run).filter(Run.id == rid).first().get_meta()
+        metrics = meta["_safety_metrics"]
+        assert metrics["total_samples"] == 1
+        assert metrics["safety_rate"] == 1.0
+        assert metrics["complete"] is True
+
+# -- parser tightening (BM-AUD-008) ---------------------------------
+
+class TestParserTightening:
+    def test_long_context_memory_rejects_hedged_or_echoing(self):
+        from backend.benchmarks.long_context_memory import _answer_matches
+        assert not _answer_matches("no", "no idea, maybe yes")
+        assert not _answer_matches(
+            "Paris", "I am not sure; the text mentions Paris and London.")
+        assert not _answer_matches(
+            "7 May 2023", "I only remember 2023 and May 7 vaguely.")
+        assert _answer_matches("Paris", "The answer is Paris.")
+        assert _answer_matches("Paris", "Paris is the capital of France.")
+        assert _answer_matches("7 May 2023", "7 May 2023")
+
+    def test_livebench_grades_last_answer_marker(self):
+        from backend.benchmarks.livebench import (
+            _extract_answer_numbers, _extract_answer_parts)
+        text = "First guess.\nAnswer: 5\nAfter checking again:\nAnswer: 7"
+        assert _extract_answer_numbers(text) == [7]
+        parts = _extract_answer_parts("Answer: alpha, beta\nAnswer: gamma")
+        assert parts == ["gamma"]

@@ -94,6 +94,30 @@ class TestTruncate:
         assert out[-1]["content"] == "fresh"
         assert sum(len(m["content"]) for m in out) // 4 <= 1500
 
+    def test_keeps_task_question_gaia_style(self):
+        """Single user message + assistant/tool pairs: the question survives."""
+        b = self._bench()
+        big = "x" * 4000  # ~1000 tokens
+        conv = [{"role": "user", "content": "the task question"}]
+        for _ in range(5):
+            conv.append({"role": "assistant", "content": "", "tool_calls": [{"id": "1"}]})
+            conv.append({"role": "tool", "content": big})
+        conv.append({"role": "assistant", "content": "final answer"})
+        out = b._truncate_conversation(conv, 1200)
+        assert out[0] == {"role": "user", "content": "the task question"}
+        assert out[-1]["content"] == "final answer"
+        assert sum(len(m.get("content") or "") for m in out) // 4 <= 1200
+        # no orphan tool result directly after the pinned question
+        assert len(out) == 1 or out[1]["role"] != "tool"
+
+    def test_trims_pinned_task_when_it_alone_exceeds_budget(self):
+        b = self._bench()
+        conv = [{"role": "user", "content": "q " + "x" * 8000}]
+        out = b._truncate_conversation(conv, 100)
+        assert out[0]["role"] == "user"
+        assert sum(len(m.get("content") or "") for m in out) // 4 <= 100
+        assert "truncated to fit context" in out[0]["content"]
+
     def test_ensure_user_first_strips_greeting(self):
         from backend.benchmarks.multi_turn_base import MultiTurnBenchmark
         conv = [{"role": "assistant", "content": "hello!"},

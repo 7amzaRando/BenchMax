@@ -58,7 +58,19 @@ def start_pair_backfill() -> Optional[threading.Thread]:
         return _thread
 
 
+# Sentinel key in ops.state._active_threads while the backfill worker runs.
+# It makes the "nothing is running" gate block user runs, exactly like a real
+# benchmark thread: TPS/TTFT numbers must not be measured while a full
+# HumanEval+ pass competes for CPU/Docker.
+_BACKFILL_THREAD_ID = -1
+
+
 def _worker() -> None:
+    from backend.ops import state as _state
+
+    current = threading.current_thread()
+    with _state._active_threads_lock:
+        _state._active_threads[_BACKFILL_THREAD_ID] = current
     try:
         jobs = find_backfill_jobs()
         if not jobs:
@@ -73,12 +85,26 @@ def _worker() -> None:
                     len(jobs))
         done = 0
         for source_id, companion_id in jobs:
+            with _state._active_threads_lock:
+                busy = any(rid != _BACKFILL_THREAD_ID for rid in _state._active_threads)
+            if busy:
+                # A restored queue entry may have started first; stop rather
+                # than distort its measurements. Next start resumes the rest.
+                logger.info(
+                    "HumanEval+ backfill: a benchmark run is active — stopping; "
+                    "%d/%d run(s) scored, the rest resumes on a later start.",
+                    done, len(jobs))
+                return
             if _backfill_one(source_id, companion_id):
                 done += 1
         logger.info("HumanEval+ backfill finished: %d/%d run(s) scored.", done,
                     len(jobs))
     except Exception:  # never let a maintenance job break the app
         logger.error("HumanEval+ backfill worker failed.", exc_info=True)
+    finally:
+        with _state._active_threads_lock:
+            if _state._active_threads.get(_BACKFILL_THREAD_ID) is current:
+                _state._active_threads.pop(_BACKFILL_THREAD_ID, None)
 
 
 def find_backfill_jobs(db=None) -> list[tuple[int, Optional[int]]]:

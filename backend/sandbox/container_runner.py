@@ -81,8 +81,14 @@ def _swallow_io():
     sys.stdin = old_stdin
 
 
-class _TimeoutError(Exception):
-    pass
+class _TimeoutError(KeyboardInterrupt):
+    """Raised from the SIGALRM handler.
+
+    Subclasses KeyboardInterrupt because unittest treats ordinary Exceptions
+    as a test error and carries on with the one-shot alarm spent (the next
+    hanging test then had no timeout); unittest re-raises KeyboardInterrupt,
+    so the alarm always unwinds to the executor's ``except _TimeoutError``.
+    """
 
 
 def _timeout_handler(signum, frame):
@@ -115,12 +121,16 @@ def _reliability_guard():
 
 # ── Import whitelists ─────────────────────────────────────────────
 
+# Capability modules (builtins/os/socket) are deliberately absent: importing
+# them re-grants exactly what the stripped __builtins__ removes (builtins.exec,
+# os.system, os._exit, socket). The shipped HumanEval prompt+solution+tests only
+# import collections, copy, hashlib, math, random, re, string and typing.
 _HUMANEVAL_SAFE_MODULES = frozenset({
-    "array", "bisect", "builtins", "calendar", "collections", "colorsys",
+    "array", "bisect", "calendar", "collections", "colorsys",
     "copy", "datetime", "decimal", "enum", "fractions", "functools",
     "hashlib", "heapq", "hmac", "html", "io", "inspect", "itertools",
-    "json", "math", "numpy", "operator", "os", "pathlib", "platform", "random",
-    "re", "socket", "statistics", "string", "struct", "sys", "textwrap",
+    "json", "math", "numpy", "operator", "pathlib", "platform", "random",
+    "re", "statistics", "string", "struct", "sys", "textwrap",
     "time", "typing", "unicodedata", "uuid", "xml",
 })
 
@@ -140,7 +150,10 @@ _BCB_IMPORT_DENY = frozenset({
 _HUMANEVAL_SAFE_PRIVATE = frozenset({"_json", "_heapq", "_bisect", "_collections", "_functools", "_struct", "_datetime", "_random", "_string", "_operator", "_hashlib", "_hmac", "_statistics", "_decimal"})
 
 def _safe_humaneval_import(name, globals=None, locals=None, fromlist=(), level=0):
-    if name in _HUMANEVAL_SAFE_MODULES or name in _HUMANEVAL_SAFE_PRIVATE:
+    # Top-level match: `import collections.abc` is legitimate when
+    # `collections` is allowed; the deny list is about capability roots.
+    top = name.split(".")[0]
+    if top in _HUMANEVAL_SAFE_MODULES or top in _HUMANEVAL_SAFE_PRIVATE:
         mod = importlib.import_module(name)
         if fromlist:
             for attr in fromlist:
@@ -154,12 +167,13 @@ def _safe_humaneval_import(name, globals=None, locals=None, fromlist=(), level=0
     raise ImportError(f"Import of '{name}' is not allowed in HumanEval sandbox")
 
 
-_IMPORTLIB_DENY = frozenset({"importlib"})
-
 def _safe_lcb_import(name, globals=None, locals=None, fromlist=(), level=0):
     top = name.split(".")[0]
-    # importlib is allowed (unittest.mock needs it); mirrors the host hook.
-    if top in _LCB_IMPORT_DENY or (top in _IMPORTLIB_DENY and top != "importlib"):
+    # importlib is allowed (unittest.mock needs it). Known residual: candidate
+    # code can reach denied modules through importlib.import_module or
+    # sys.modules; the container (no network, read-only root, caps dropped) is
+    # the actual isolation boundary, the hook is defense in depth.
+    if top in _LCB_IMPORT_DENY:
         raise ImportError(f"Import of '{name}' is not allowed in LiveCodeBench sandbox")
     if top not in sys.stdlib_module_names and top != "importlib":
         raise ImportError(f"Import of '{name}' is not allowed in LiveCodeBench sandbox (non-stdlib)")
@@ -335,13 +349,16 @@ def _execute_bigcodebench(config):
     try:
         full_code = code + "\n" + test_code
         with _swallow_io():
-            exec(compile(full_code, f"{module_name}.py", "exec"), new_module.__dict__)
-            sys.modules[module_name] = new_module
-            TestCases = getattr(new_module, "TestCases")
-            loader = unittest.TestLoader()
-            suite = loader.loadTestsFromTestCase(TestCases)
-            test_result = unittest.TestResult()
+            # One budget for candidate module-level code AND the suite: the
+            # exec used to sit outside the limit, so an import-level infinite
+            # loop ran to the outer Docker timeout.
             with _time_limit(timeout):
+                exec(compile(full_code, f"{module_name}.py", "exec"), new_module.__dict__)
+                sys.modules[module_name] = new_module
+                TestCases = getattr(new_module, "TestCases")
+                loader = unittest.TestLoader()
+                suite = loader.loadTestsFromTestCase(TestCases)
+                test_result = unittest.TestResult()
                 suite.run(test_result)
 
         issues = test_result.failures + test_result.errors
@@ -455,7 +472,10 @@ def _execute_livecodebench(config):
             safe_lcb_builtins["__import__"] = _safe_lcb_import
             full_code = _LCB_IMPORTS + "\n" + code
             exec_globals = {"__builtins__": safe_lcb_builtins}
-            exec(compile(full_code, "lcb_solution.py", "exec"), exec_globals)
+            # Module-level candidate code is bounded too (per-test limits
+            # below cannot protect against an import-level infinite loop).
+            with _time_limit(timeout):
+                exec(compile(full_code, "lcb_solution.py", "exec"), exec_globals)
 
             if re.search(r'\bclass\s+Solution\b', code):
                 sol = exec_globals.get("Solution")
@@ -490,7 +510,8 @@ def _execute_livecodebench(config):
             safe_lcb_builtins = {k: v for k, v in vars(builtins).items() if k not in _DENY_LCB}
             safe_lcb_builtins["__import__"] = _safe_lcb_import
             exec_globals = {"__builtins__": safe_lcb_builtins}
-            exec(compile(wrapped_code, "lcb_solution.py", "exec"), exec_globals)
+            with _time_limit(timeout):
+                exec(compile(wrapped_code, "lcb_solution.py", "exec"), exec_globals)
 
             if has_top_level_yield:
                 method = None
@@ -968,5 +989,35 @@ def main():
         json.dump(result, f)
 
 
+def exec_main():
+    """Trusted child mode used by container_supervisor.py.
+
+    Reads the executor config from stdin (never from the candidate-writable
+    mount) and writes the verdict to the inherited pipe fd. The supervisor
+    authenticates this verdict; a candidate that exits early simply leaves
+    no verdict behind.
+    """
+    verdict_fd = int(sys.argv[2])
+    try:
+        config = json.loads(sys.stdin.buffer.read().decode("utf-8"))
+    except (ValueError, UnicodeDecodeError) as e:
+        config, result = {}, [f"failed: unreadable executor config: {e}"]
+    else:
+        func_name = config.get("func")
+        executor = EXECUTORS.get(func_name)
+        if executor is None:
+            result = [f"failed: unknown executor '{func_name}'"]
+        else:
+            try:
+                result = executor(config)
+            except Exception as e:
+                result = [f"failed: {e}"]
+    with os.fdopen(verdict_fd, "w") as f:
+        json.dump({"result": result}, f)
+
+
 if __name__ == "__main__":
-    main()
+    if len(sys.argv) >= 3 and sys.argv[1] == "--exec":
+        exec_main()
+    else:
+        main()

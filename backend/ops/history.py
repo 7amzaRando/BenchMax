@@ -21,6 +21,7 @@ from sqlalchemy.orm import joinedload, load_only as sa_load_only
 
 from backend.config import AGGREGATE_TASK_IDS
 from backend.database import Run, Result, get_db
+from backend.observability import SCORER_REV
 from backend.ops.json_fields import parse_json_dict
 
 from backend.ops.state import (  # noqa: E402
@@ -235,6 +236,9 @@ def load_history(offset: int = 0, limit: int = 0,
 
             params_dict = r.get_parameters()
             run_meta = r.get_meta()
+            # Effective scoring revision: a rescore supersedes the original.
+            scoring_rev = (run_meta.get("last_rescore_scorer_rev")
+                           or run_meta.get("scorer_rev") or "")
             ctx_len_val = params_dict.get("context_length")
             # Fallback for old NIAHS runs created before context_length was stored
             if ctx_len_val is None and r.benchmark_name == "NIAHS":
@@ -297,6 +301,8 @@ def load_history(offset: int = 0, limit: int = 0,
                 "Error Class": r.error_class or "",
                 "Dataset SHA256": run_meta.get("dataset_sha256") or "",
                 "App Version": run_meta.get("app_version") or "",
+                "Scoring Rev": scoring_rev,
+                "Scoring Stale": bool(scoring_rev and scoring_rev != SCORER_REV),
                 "API URL": params_dict.get("api_url", ""),
                 "Duration": duration_str,
                 "Batch": r.batch_id or "",
@@ -649,18 +655,18 @@ def delete_leaderboard_entry(run_id_str: str) -> tuple[pd.DataFrame, str]:
     Returns:
         Tuple of (updated_leaderboard_df, status_message).
     """
+    try:
+        run_id = int(run_id_str)
+    except (TypeError, ValueError):
+        return load_leaderboard(), "Run not found."
     with get_db() as db:
-        try:
-            run_id = int(run_id_str)
-            run = db.query(Run).filter(Run.id == run_id).first()
-            if not run:
-                return load_leaderboard(), "Run not found."
-            db.delete(run)
-            db.commit()
-            return load_leaderboard(), f"Run {run_id} deleted."
-        except Exception as e:
-            logger.error(f"delete_leaderboard_entry failed: {e}", exc_info=True)
-            return pd.DataFrame(), str(e)
+        exists = db.query(Run.id).filter(Run.id == run_id).first() is not None
+    if not exists:
+        return load_leaderboard(), "Run not found."
+    # Same path as the canonical bulk delete: halt+quiesce the thread, drop
+    # queued intent and clean in-memory state. A raw row delete raced a
+    # running writer into FK errors and leaked halt events.
+    return delete_runs(str(run_id))
 
 
 def delete_runs(run_ids_csv: str) -> tuple[pd.DataFrame, str]:
@@ -712,7 +718,12 @@ def delete_runs(run_ids_csv: str) -> tuple[pd.DataFrame, str]:
                     _pause_events.pop(rid, None)
             with _active_threads_lock:
                 for rid in ids:
-                    _active_threads.pop(rid, None)
+                    thread = _active_threads.get(rid)
+                    # A thread that survived the quiesce wait must keep its
+                    # registry entry: it still owns a run slot and the
+                    # "nothing is running" gate. Its own finally removes it.
+                    if thread is None or not getattr(thread, "is_alive", lambda: False)():
+                        _active_threads.pop(rid, None)
             for rid in ids:
                 clear_live_progress(rid)
                 clear_live_stats(rid)

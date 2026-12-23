@@ -22,6 +22,7 @@ import hmac
 import logging
 import os
 import secrets
+import threading
 import time
 from pathlib import Path
 from urllib.parse import urlparse
@@ -39,6 +40,9 @@ _MAX_PASSWORD_LEN = 256
 
 # token -> expires_at (in-memory only; server restart logs everyone out)
 _active_tokens: dict[str, float] = {}
+# Mutated from FastAPI threadpool threads (issue/verify/revoke/login), so every
+# access goes through this lock: concurrent prune+lookup used to raise.
+_active_tokens_lock = threading.Lock()
 
 # --- Admin token (privileged local actions: POST /api/shutdown) ---
 # Random per process; a LAN-bound server persists it to records/.admin_token
@@ -237,7 +241,8 @@ def set_lan_enabled(enabled: bool) -> None:
     if not enabled:
         # A security switch: cut everyone off, and make flipping back on
         # require a fresh login instead of resurrecting old sessions.
-        _active_tokens.clear()
+        with _active_tokens_lock:
+            _active_tokens.clear()
 
 
 def _harden_file(path: Path) -> None:
@@ -266,7 +271,8 @@ def set_password(password: str) -> None:
     )
     _harden_file(PASSWORD_FILE)
     # Changing the password invalidates all existing LAN sessions.
-    _active_tokens.clear()
+    with _active_tokens_lock:
+        _active_tokens.clear()
 
 
 def verify_password(password: str) -> bool:
@@ -294,7 +300,8 @@ def issue_token() -> tuple[str, float]:
     """Create a Bearer token valid for _TOKEN_TTL_SEC. Returns (token, expires_at)."""
     token = secrets.token_hex(32)
     expires_at = time.time() + _TOKEN_TTL_SEC
-    _active_tokens[token] = expires_at
+    with _active_tokens_lock:
+        _active_tokens[token] = expires_at
     return token, expires_at
 
 
@@ -303,11 +310,12 @@ def verify_token(token: str | None) -> bool:
     if not token:
         return False
     now = time.time()
-    # Opportunistic prune so the dict can't grow unboundedly.
-    expired = [t for t, exp in _active_tokens.items() if exp < now]
-    for t in expired:
-        del _active_tokens[t]
-    exp = _active_tokens.get(token)
+    with _active_tokens_lock:
+        # Opportunistic prune so the dict can't grow unboundedly.
+        expired = [t for t, exp in _active_tokens.items() if exp < now]
+        for t in expired:
+            _active_tokens.pop(t, None)
+        exp = _active_tokens.get(token)
     return exp is not None and exp >= now
 
 
@@ -315,7 +323,8 @@ def revoke_token(token: str | None) -> bool:
     """Drop one issued Bearer token (logout). True when it existed."""
     if not token:
         return False
-    return _active_tokens.pop(token, None) is not None
+    with _active_tokens_lock:
+        return _active_tokens.pop(token, None) is not None
 
 
 def bearer_from_header(request) -> str | None:

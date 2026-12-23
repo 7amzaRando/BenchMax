@@ -206,3 +206,13 @@ class TestFinalizeMetrics:
         assert metrics["parse_errors"] == 1
         assert metrics["by_source"] == {"adelaide": 0.75}
         assert metrics["complete"] is True
+
+class TestOutOfExpertSetMessage:
+    def test_names_the_failure(self):
+        from backend.benchmarks.mast_sct import MastSctBenchmark
+        bench = MastSctBenchmark(MagicMock(), _client("Rating: -2"))
+        sample = {"task_id": "sct/t", "scenario": "S", "hypothesis": "H",
+                  "new_information": "N", "expert_distribution": DIST}
+        res = _run(bench.evaluate_sample(sample, {"temperature": 0.0}, "m"))
+        assert res["correct"] is False
+        assert "not in expert set" in (res["error_message"] or "")

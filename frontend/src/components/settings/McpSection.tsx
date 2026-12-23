@@ -7,6 +7,18 @@ import { Section, inputCls, type ToastFn } from './primitives'
 function mcpSnippet(mcp: api.McpInfo, client: string, origin: string): string {
   const [py, srv] = mcp.stdio_command
   const env = { BENCHMAX_URL: origin }
+  if (!py || !srv) {
+    // Packaged build: there is no runnable stdio command, only the mounted
+    // HTTP endpoint.
+    const url = origin + mcp.endpoint
+    if (client === 'opencode') {
+      return JSON.stringify({ mcp: { benchmax: { type: 'remote', url, enabled: true } } }, null, 2)
+    }
+    if (client === 'vscode') {
+      return JSON.stringify({ servers: { benchmax: { type: 'http', url } } }, null, 2)
+    }
+    return JSON.stringify({ mcpServers: { benchmax: { url } } }, null, 2)
+  }
   if (client === 'opencode') {
     return JSON.stringify({ mcp: { benchmax: { type: 'local', command: [py, srv], environment: env, enabled: true } } }, null, 2)
   }
@@ -69,13 +81,15 @@ export function McpSection({ toast }: { toast: ToastFn }) {
                   <CopyButton value={`${window.location.origin}${mcp.endpoint}`} />
                 </div>
               </div>
-              <div>
-                <span className="text-xs font-medium">Local command (stdio)<Hint text="What the app launches on the server machine." /></span>
-                <div className="mt-1.5 flex items-center gap-1">
-                  <input readOnly value={mcp.stdio_command.join(' ')} className={`${inputCls} font-mono`} aria-label="MCP stdio command" />
-                  <CopyButton value={mcp.stdio_command.join(' ')} />
+              {mcp.stdio_command.length > 0 && (
+                <div>
+                  <span className="text-xs font-medium">Local command (stdio)<Hint text="What the app launches on the server machine." /></span>
+                  <div className="mt-1.5 flex items-center gap-1">
+                    <input readOnly value={mcp.stdio_command.join(' ')} className={`${inputCls} font-mono`} aria-label="MCP stdio command" />
+                    <CopyButton value={mcp.stdio_command.join(' ')} />
+                  </div>
                 </div>
-              </div>
+              )}
             </div>
             <div>
               <span className="text-xs font-medium">App config<Hint text="Pick your app, copy into its MCP settings file." /></span>

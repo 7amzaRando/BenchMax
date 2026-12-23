@@ -4,7 +4,7 @@ import logging
 from pathlib import Path
 from typing import Dict, Any, List
 from backend.benchmarks.base import BaseBenchmark
-from backend.benchmarks.scoring import score_mcq, answer_text
+from backend.benchmarks.scoring import score_mcq, answer_text, NO_ANSWER_ERROR
 from backend.paths import dataset_load_dirs
 
 logger = logging.getLogger(__name__)
@@ -58,7 +58,7 @@ class MMMUProBenchmark(BaseBenchmark):
 
         gen = await self._generate(prompt, params, model_name, images=images if images else None)
 
-        answer_content, _no_answer = answer_text(gen)
+        answer_content, no_answer = answer_text(gen)
         if not letters:
             return self._result(
                 prompt, gen,
@@ -70,6 +70,10 @@ class MMMUProBenchmark(BaseBenchmark):
         universe = f"A-{letters[-1]}"
         correct, err = score_mcq(answer_content, sample.get("answer", ""),
                                  universe, single_answer=True)
+        if not correct and no_answer:
+            # Budget exhausted mid-thinking reads as NO_ANSWER, not as a
+            # generic "Empty response" (same contract as mcq.py).
+            err = NO_ANSWER_ERROR
 
         cat = sample.get("subject", "unknown")
         details = {"category": cat}

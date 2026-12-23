@@ -37,9 +37,12 @@ logger = logging.getLogger("benchmax.net_sidecar")
 
 
 def is_public_address(addr) -> bool:
-    """Same policy as the app's SSRF guard (backend/ops/providers.py)."""
-    return not (addr.is_private or addr.is_loopback or addr.is_link_local
-                or addr.is_reserved or addr.is_multicast or addr.is_unspecified)
+    """Same policy as the app's SSRF guard (backend/ops/providers.py).
+
+    is_global (not just not-is_private): CGNAT 100.64/10 covers Tailscale and
+    cloud metadata endpoints, and NAT64 64:ff9b::/96 must stay reachable.
+    """
+    return bool(addr.is_global and not addr.is_multicast)
 
 
 def resolve_public(host: str, port: int) -> Optional[Tuple[int, tuple]]:
@@ -84,17 +87,28 @@ def connect_public(host: str, port: int) -> Optional[socket.socket]:
 
 
 def pump(a: socket.socket, b: socket.socket) -> None:
-    """Relay bytes both ways until either side closes."""
+    """Relay bytes both ways until both sides finish.
+
+    No idle timeout: a model that thinks for minutes before its first token
+    is a healthy long-lived connection, not a dead one (the old 300s select
+    timeout cut it). EOF on one side half-closes the peer's write direction
+    so data still flowing the other way drains instead of being dropped.
+    """
+    open_sides = {a, b}
     try:
-        while True:
-            readable, _, _ = select.select([a, b], [], [], 300)
-            if not readable:
-                return
+        while open_sides:
+            readable, _, _ = select.select(list(open_sides), [], [])
             for src in readable:
                 data = src.recv(65536)
+                dst = b if src is a else a
                 if not data:
-                    return
-                (b if src is a else a).sendall(data)
+                    open_sides.discard(src)
+                    try:
+                        dst.shutdown(socket.SHUT_WR)
+                    except OSError:
+                        pass
+                    continue
+                dst.sendall(data)
     except OSError:
         pass
     finally:

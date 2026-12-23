@@ -72,7 +72,7 @@ def test_resolve_prefers_explicit_then_default(provider_file, monkeypatch):
 async def test_set_and_get_default_provider(provider_file, monkeypatch):
     import backend.ops.datasets as ds
 
-    async def fake_health(url, timeout=10.0):
+    async def fake_health(url, timeout=10.0, api_key=""):
         return {"url": url, "reachable": True, "latency_ms": 3,
                 "models_loaded": 1, "models": ["m"]}
 
@@ -99,7 +99,10 @@ async def test_models_unreachable_is_soft(client):
 async def test_provider_endpoints(client, provider_file, monkeypatch):
     import backend.ops.datasets as ds
 
-    async def fake_health(url, timeout=10.0):
+    seen = {}
+
+    async def fake_health(url, timeout=10.0, api_key=""):
+        seen["api_key"] = api_key
         return {"url": url, "reachable": True, "latency_ms": 1,
                 "models_loaded": 0, "models": []}
 
@@ -109,8 +112,11 @@ async def test_provider_endpoints(client, provider_file, monkeypatch):
     assert r.status_code == 200 and r.json() == {"url": "", "set": False}
     r = await client.post("/api/provider", json={"url": "ftp://x"})
     assert r.status_code == 400
-    r = await client.post("/api/provider", json={"url": "127.0.0.1:5/v1"})
+    r = await client.post("/api/provider",
+                          json={"url": "127.0.0.1:5/v1", "api_key": "sk-probe"})
     assert r.status_code == 200 and r.json()["url"] == "http://127.0.0.1:5/v1"
+    # The probe-only key reaches the health check (it used to be dropped).
+    assert seen["api_key"] == "sk-probe"
     r = await client.get("/api/provider")
     assert r.json() == {"url": "http://127.0.0.1:5/v1", "set": True}
 

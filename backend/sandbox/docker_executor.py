@@ -17,12 +17,15 @@ Requires Docker Desktop (Windows/Mac) or Docker Engine (Linux).
 Build: docker build -t benchmax-sandbox -f backend/docker/Dockerfile .
 """
 
+import base64
 import contextlib
 import hashlib
+import hmac
 import json
 import logging
 import os
 import re
+import secrets
 import stat
 import subprocess
 import threading
@@ -35,6 +38,7 @@ logger = logging.getLogger(__name__)
 IMAGE_NAME = "benchmax-sandbox"
 DOCKERFILE_DIR = str(Path(__file__).parents[2] / "backend" / "docker")
 CONTAINER_RUNNER = "/opt/benchmax/container_runner.py"
+CONTAINER_SUPERVISOR = "/opt/benchmax/container_supervisor.py"
 
 # Container-shared tmpdirs are writable by the sandboxed process. A malicious
 # model can try to replace the result file with a symlink to a host file, a
@@ -78,6 +82,70 @@ def read_container_result(path: str) -> Any:
         return json.loads(raw)
     except (ValueError, TypeError) as e:
         raise ValueError(f"Container result is not valid JSON: {e}") from e
+
+
+_ENVELOPE_VERSION = 2
+
+
+def _reject_json_constant(value: str):
+    raise ValueError(f"non-finite number {value!r} is not allowed")
+
+
+def _payload_indicates_pass(result) -> bool:
+    """True when a container verdict claims success (for exit-code gating)."""
+    if isinstance(result, dict):
+        return (result.get("success") is True
+                or str(result.get("result") or "").lower() == "passed")
+    first = result[0] if isinstance(result, list) and result else None
+    if isinstance(first, str):
+        return first.strip().lower() in ("passed", "success")
+    if isinstance(first, dict):
+        return (first.get("success") is True
+                or str(first.get("result") or "").lower() == "passed")
+    return False
+
+
+def new_result_nonce() -> str:
+    """Per-sample secret for the supervisor's result MAC (stdin only)."""
+    return secrets.token_hex(32)
+
+
+def trusted_result(path: str, nonce: str, func: str | None = None,
+                   exit_code: int | None = None):
+    """Authenticate and validate the supervisor's result envelope.
+
+    The candidate shares the writable mount, so the file alone is not
+    trustworthy: only an HMAC over the body with the per-sample nonce (which
+    never touches the filesystem, argv or environment) proves the trusted
+    supervisor wrote it. Raises ValueError on anything else.
+    """
+    raw = read_container_result(path)  # regular file + size cap + JSON checks
+    if not isinstance(raw, dict) or set(raw) != {"v", "body", "mac"}:
+        raise ValueError("not a signed result envelope")
+    if raw.get("v") != _ENVELOPE_VERSION:
+        raise ValueError(f"unsupported envelope version {raw.get('v')!r}")
+    try:
+        body = base64.b64decode(str(raw["body"]), validate=True)
+        expected = hmac.new(nonce.encode(), body, hashlib.sha256).hexdigest()
+    except (ValueError, TypeError) as e:
+        raise ValueError(f"undecodable envelope: {e}") from e
+    if not hmac.compare_digest(expected, str(raw["mac"])):
+        raise ValueError("result signature mismatch")
+    try:
+        payload = json.loads(body.decode("utf-8"),
+                             parse_constant=_reject_json_constant)
+    except (ValueError, UnicodeDecodeError) as e:
+        raise ValueError(f"signed body is not valid JSON: {e}") from e
+    if not isinstance(payload, dict) or payload.get("v") != _ENVELOPE_VERSION:
+        raise ValueError("unsupported signed payload")
+    if func is not None and payload.get("func") != func:
+        raise ValueError(f"result is for {payload.get('func')!r}, expected {func!r}")
+    result = payload.get("result")
+    if not isinstance(result, (list, dict)):
+        raise ValueError("signed result has an unexpected shape")
+    if exit_code not in (None, 0) and _payload_indicates_pass(result):
+        raise ValueError(f"pass payload with non-zero container exit code {exit_code}")
+    return result
 
 
 def _docker_available(timeout: float = 20) -> bool:
@@ -298,6 +366,25 @@ def _engine_wedge_suffix(timeout: float = 30.0) -> str:
     )
 
 
+class DockerEngineLost(RuntimeError):
+    """The daemon/engine vanished mid-command (infrastructure, not a grade)."""
+
+
+# stderr shapes Docker CLI emits when the daemon dies between probe and run.
+_ENGINE_LOST_MARKERS = (
+    "cannot connect to the docker daemon",
+    "error during connect",
+    "is the docker daemon running",
+    "docker daemon is not running",
+    "open //./pipe/docker",
+)
+
+
+def _looks_like_engine_loss(stderr: str) -> bool:
+    low = (stderr or "").lower()
+    return any(marker in low for marker in _ENGINE_LOST_MARKERS)
+
+
 def _image_exists() -> bool:
     """Check if the benchmax-sandbox image exists locally.
 
@@ -486,7 +573,7 @@ def _build_docker_cmd(
         except OSError:
             pass
     cmd = [
-        "docker", "run", "--rm",
+        "docker", "run", "--rm", "-i",  # -i: the nonce arrives on stdin
         "-v", f"{tmpdir}:/workspace",
         "-w", "/workspace",
         "--network", network or ("none" if block_network else "bridge"),
@@ -507,7 +594,9 @@ def _build_docker_cmd(
         cmd.extend(["--name", container_name])
     cmd.extend([
         IMAGE_NAME,
-        "python", CONTAINER_RUNNER,
+        # Trusted supervisor, not the executor: it writes the authenticated
+        # result after the executor finishes in a child process.
+        "python", CONTAINER_SUPERVISOR,
         "/workspace/_docker_config.json", "/workspace/_docker_result.json",
     ])
     return cmd
@@ -549,6 +638,7 @@ def run_in_container(
     with open(config_path, "w") as f:
         json.dump(config, f)
 
+    nonce = new_result_nonce()
     name = _container_name_for_tmpdir(tmpdir)
     memory = "1g" if not block_network else "512m"
     # BigCodeBench mirrors the official writable test environment; HOME=/tmp
@@ -599,6 +689,7 @@ def run_in_container(
                     cmd, capture_output=True, text=True,
                     timeout=timeout + 10,
                     encoding="utf-8", errors="replace",
+                    input=nonce,  # per-sample secret for the result MAC
                 )
             except subprocess.TimeoutExpired:
                 # Kill before the egress context tears the network down: an
@@ -609,7 +700,8 @@ def run_in_container(
 
         if os.path.exists(output_path):
             try:
-                result_list = read_container_result(output_path)
+                result_list = trusted_result(
+                    output_path, nonce, config.get("func"), result.returncode)
             except ValueError as e:
                 return _with_meta([f"failed: invalid container result: {e}"],
                                   elapsed=elapsed, stderr=result.stderr or "",
@@ -625,6 +717,12 @@ def run_in_container(
                               exit_code=result.returncode)
 
         if result.returncode != 0:
+            if _looks_like_engine_loss(stderr):
+                # Infrastructure loss, not a wrong answer: safe_executor maps
+                # this to SandboxUnavailableError (skip), never correct=False.
+                raise DockerEngineLost(
+                    f"Docker daemon unavailable mid-command "
+                    f"(exit {result.returncode}): {stderr[:300]}")
             return _with_meta(
                 [f"failed: Docker exited with code {result.returncode}: {stderr[:300]}"],
                 elapsed=elapsed, stderr=stderr, exit_code=result.returncode)
@@ -637,6 +735,8 @@ def run_in_container(
         logger.warning("Docker container timed out after %.1fs", elapsed)
         _kill_container(name)
         return _with_meta(["timed out" + _engine_wedge_suffix()], elapsed=elapsed)
+    except DockerEngineLost:
+        raise
     except Exception as e:
         logger.warning("Docker execution failed: %s", e)
         return _with_meta([f"failed: {e}"])
@@ -746,6 +846,7 @@ def run_aider_in_container(
     with open(config_path, "w") as f:
         json.dump(config, f)
 
+    nonce = new_result_nonce()
     name = _container_name_for_tmpdir(tmpdir)
     # 2 GB, not the 512 MB default: the C++ Catch2 single-header compile (and
     # some Rust/Java builds) needs well over 512 MB and was OOM-killed, which
@@ -788,6 +889,7 @@ def run_aider_in_container(
                     cmd, capture_output=True, text=True,
                     timeout=timeout + 30,
                     encoding="utf-8", errors="replace",
+                    input=nonce,  # per-sample secret for the result MAC
                 )
             except subprocess.TimeoutExpired:
                 _kill_container(name)
@@ -796,7 +898,8 @@ def run_aider_in_container(
 
         if os.path.exists(output_path):
             try:
-                result_data = read_container_result(output_path)
+                result_data = trusted_result(
+                    output_path, nonce, config.get("func"), result.returncode)
             except ValueError as e:
                 return _with_meta({"success": False, "stdout": "", "stderr": "",
                                    "error": f"Invalid container result: {e}"},

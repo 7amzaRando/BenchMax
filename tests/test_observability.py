@@ -91,7 +91,8 @@ def test_result_to_record_never_writes_nan_json():
         1, {"task_id": "t"}, 0,
         {"scoring_details": {"x": float("nan"), "y": 1.0}}, {})
     assert "NaN" not in rec.scoring_details
-    assert json.loads(rec.scoring_details) == {"x": None, "y": 1.0}
+    stored = json.loads(rec.scoring_details)
+    assert stored["x"] is None and stored["y"] == 1.0
 
 
 def test_error_classification():

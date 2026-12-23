@@ -68,6 +68,11 @@ class BenchMaxTectonicBenchmark(BaseBenchmark):
             category_scores[cat] = round(cat_score, 1)
         category_scores = dict(sorted(category_scores.items()))
 
-        run.set_meta({"_tectonic_metrics": {"category_scores": category_scores}})
+        run.set_meta({"_tectonic_metrics": {
+            "category_scores": category_scores,
+            # Partial (FAILED) runs keep their per-category numbers, but a
+            # reader must be able to tell they are not final.
+            "complete": run.status == "COMPLETED",
+        }})
         self.db.commit()
         logger.info(f"BenchMax Tectonic completed — {run.total_samples} samples")

@@ -8,6 +8,11 @@ logger = logging.getLogger(__name__)
 
 NO_ANSWER_ERROR = "No answer — model output was cut off mid-thinking"
 
+# Scoring-semantics revision (single source; observability.SCORER_REV aliases
+# it). Bump whenever a scorer's meaning changes so old runs are not silently
+# compared with new ones. Format: YYYY-MM-DD.N.
+SCORING_REV = "2026-12-23.1"
+
 
 def answer_text(gen: Dict[str, Any]) -> Tuple[str, bool]:
     """Return (answer_text, no_answer) for a generation result.
@@ -83,15 +88,18 @@ def _expand_valid_letters(valid_letters: str) -> set:
     return allowed
 
 
-def _mcq_letters(response: str, allowed: set | None = None) -> List[str]:
+def _mcq_letters(response: str, allowed: set | None = None,
+                 drop_article_a: bool = False) -> List[str]:
     """Standalone option letters, ignoring the English pronoun "I".
 
     In an A-J universe every standalone "I" is a legal option, so "I think
     the answer is C" used to register as hedging. "I" followed by a lowercase
     word (or I'm/I'd/I've) is prose, never a choice; an option-I answer is
-    written "I", "(I)" or "option I". "A" is left alone: "A or B" is a real
-    two-option answer, while the article case stays under the documented
-    strict hedging rule.
+    written "I", "(I)" or "option I". "A" is left alone in single-answer mode:
+    "A or B" is a real two-option answer, while the article case stays under
+    the documented strict hedging rule. ``drop_article_a`` is for exact-set
+    scoring, where the article "a" ("as a result, B and D") would otherwise
+    add a phantom option A that no answer can ever remove.
     """
     matches = list(re.finditer(r'\b([A-Za-z])\b', response))
     kept = []
@@ -100,6 +108,8 @@ def _mcq_letters(response: str, allowed: set | None = None) -> List[str]:
         if allowed is not None and letter not in allowed:
             continue
         after = response[m.end():]
+        if drop_article_a and m.group(1) == "a" and re.match(r'\s+[a-z]', after):
+            continue
         if letter == "I" and (after.startswith("'") or re.match(r'\s+[a-z]', after)):
             continue
         kept.append(letter)
@@ -147,10 +157,8 @@ def score_mcq_multi(response: str, answers: Sequence[str],
     expected = {a.upper().strip() for a in answers if str(a).strip()}
     if not expected:
         return False, "No ground-truth answers configured"
-    extracted = re.findall(r'\b([A-Z])\b', response.upper())
-    if valid_letters:
-        allowed = _expand_valid_letters(valid_letters)
-        extracted = [c for c in extracted if c in allowed]
+    allowed = _expand_valid_letters(valid_letters) if valid_letters else None
+    extracted = _mcq_letters(response, allowed, drop_article_a=True)
     if not extracted:
         return False, f"No valid letters found, expected {{{', '.join(sorted(expected))}}}"
     chosen = set(extracted)
@@ -209,6 +217,44 @@ def _numbers_equal(a, b, tol: float = 1e-9) -> bool:
         return False
 
 
+_ANSWER_MARKER_RE = re.compile(
+    r'(?i)\b(?:final\s+answer|answer)\b\s*(?:is|are|was|=|:|-{1,2}>|\u2192)?'
+)
+
+
+def _final_answer_region(text: str) -> str | None:
+    """Text after the LAST explicit answer marker, or None when absent.
+
+    Markers: "Answer:", "the final answer is", "Answer ->". The last marker
+    wins so a restated conclusion supersedes earlier ones.
+    """
+    matches = list(_ANSWER_MARKER_RE.finditer(text))
+    return text[matches[-1].end():] if matches else None
+
+
+def _numeric_tokens(text: str, prefer_final: bool) -> List[str]:
+    """Number tokens to compare, bounded to the model's final answer if possible.
+
+    The old scorer accepted ANY number in the response, so a superseded
+    intermediate value ("I first thought 7, but the answer is 9") earned
+    credit for 7. Prefer the region after the last answer marker (and the
+    first number in it when the answer starts there). Without a usable
+    region, single-answer scoring falls back to the LAST number; multi-answer
+    scoring keeps every number because each required part may be stated
+    anywhere.
+    """
+    unwrapped = _unwrap_math(text)
+    region = _final_answer_region(unwrapped)
+    if region is not None:
+        numbers = _NUMBER_RE.findall(region)
+        if numbers and re.match(r'\s*-?\d', region):
+            numbers = numbers[:1]
+        if numbers:
+            return numbers
+    numbers = _NUMBER_RE.findall(unwrapped)
+    return numbers[-1:] if prefer_final and numbers else numbers
+
+
 def score_exact(response: str, answer: str, match: str = "strict") -> Tuple[bool, str]:
     if not response or not response.strip():
         return False, "Empty response"
@@ -217,7 +263,7 @@ def score_exact(response: str, answer: str, match: str = "strict") -> Tuple[bool
         if expected is None:
             # Ground truth isn't numeric — fall back to strict substring.
             return score_exact(response, answer, match="strict")
-        for tok in _NUMBER_RE.findall(_unwrap_math(response)):
+        for tok in _numeric_tokens(response, prefer_final=True):
             cand = _parse_number(tok)
             if cand is not None and _numbers_equal(cand, expected):
                 return True, ""
@@ -249,7 +295,21 @@ def score_exact_multi(response: str, answers: Sequence[str],
         return False, "No ground-truth answers configured"
     missing = []
     for part in parts:
-        ok, _ = score_exact(response, part, match=match)
+        if match == "numeric":
+            # Same final-answer bound as the single scorer, but keep every
+            # number in the region: each required part may appear anywhere.
+            expected = _parse_number(_unwrap_math(part))
+            ok = False
+            if expected is None:
+                ok, _ = score_exact(response, part, match="strict")
+            else:
+                for tok in _numeric_tokens(response, prefer_final=False):
+                    cand = _parse_number(tok)
+                    if cand is not None and _numbers_equal(cand, expected):
+                        ok = True
+                        break
+        else:
+            ok, _ = score_exact(response, part, match=match)
         if not ok:
             missing.append(part)
     if missing:
@@ -361,7 +421,13 @@ def _check_constraint(response: str, spec: Dict[str, Any]) -> Tuple[bool, str]:
         if not isinstance(words, list) or not words \
                 or any(not isinstance(w, str) or not w.strip() for w in words):
             return False, "forbidden: 'words' must be a non-empty list of non-empty strings"
-        bad = [w for w in words if w.lower() in response.lower()]
+        def _bounded(word: str) -> str:
+            # Boundary on alnum edges only: plain \b would break on "C++"
+            # (ends non-word) while "very" must not match inside "Every".
+            left = r'(?<!\w)' if word[:1].isalnum() else ''
+            right = r'(?!\w)' if word[-1:].isalnum() else ''
+            return left + re.escape(word) + right
+        bad = [w for w in words if re.search(_bounded(w), response, re.IGNORECASE)]
         if bad:
             return False, f"forbidden: found {', '.join(bad[:3])}"
         return True, ""

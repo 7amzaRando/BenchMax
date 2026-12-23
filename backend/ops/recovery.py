@@ -73,8 +73,11 @@ def _sweep_stale_runs(db) -> tuple[int, int, int]:
             Run.status.in_(["COMPLETED", "FAILED", "HALTED"])).all():
         if not _is_retry_pass_run(r):
             continue
+        # Terminal repair uses the same index rule as the benchmark's own
+        # finalizer: only a COMPLETED pass may claim the full-dataset end;
+        # FAILED/HALTED restore the pre-retry position so a resume cannot purge.
         _restore_retry_pass(
-            r, index_mode="complete" if r.status == "COMPLETED" else "leave")
+            r, index_mode="complete" if r.status == "COMPLETED" else "original")
         repaired += 1
     if repaired:
         logger.warning("Repaired %d half-finalized retry-pass run(s).", repaired)

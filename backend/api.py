@@ -5,7 +5,7 @@ import math
 from pathlib import Path
 from fastapi import APIRouter, HTTPException, Query, Body, Request
 from fastapi.responses import FileResponse, StreamingResponse, JSONResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, field_validator
 from typing import Optional
 
 _EXPORT_MIME = {
@@ -45,7 +45,7 @@ from backend.operations import (  # noqa: E402
     resolve_api_url, check_provider_health, list_provider_models,
     register_webhook, list_webhooks, delete_webhook,
 )
-from backend.config import BENCHMARKS  # noqa: E402
+from backend.config import BENCHMARKS, MAX_CONTEXT_LENGTH, MIN_CONTEXT_LENGTH  # noqa: E402
 from backend.ops.bench import expand_paired_benchmarks  # noqa: E402
 from backend.ops.run_options import RunOptions  # noqa: E402
 from backend.ops.datasets import mask_secret, scan_datasets, load_hf_token, save_hf_token  # noqa: E402
@@ -99,6 +99,18 @@ class BaseRunParams(BaseModel):
     stream_retries: Optional[int] = None
     pause_on_no_answer: Optional[bool] = None
     notes: str = ""
+
+    @field_validator("context_length")
+    @classmethod
+    def _validate_context_length(cls, v: Optional[int]) -> Optional[int]:
+        # Long-context haystacks scale with this value; an unbounded int can
+        # allocate gigabytes in one request (see config.MAX_CONTEXT_LENGTH).
+        if v is not None and not (MIN_CONTEXT_LENGTH <= v <= MAX_CONTEXT_LENGTH):
+            raise ValueError(
+                f"context_length must be between {MIN_CONTEXT_LENGTH} and "
+                f"{MAX_CONTEXT_LENGTH} tokens"
+            )
+        return v
 
 
 class RunRequest(BaseRunParams):
@@ -365,7 +377,7 @@ async def api_set_provider(body: ProviderBody):
     http(s) scheme), probed for reachability, and persisted; runs without
     an explicit api_url fall back to it. The api_key is probe-only."""
     try:
-        return await set_default_provider(body.url)
+        return await set_default_provider(body.url, api_key=body.api_key)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
 

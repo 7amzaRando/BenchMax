@@ -24,7 +24,22 @@ from mcp.server.fastmcp import FastMCP
 
 mcp = FastMCP("benchmax")
 
-BASE = os.environ.get("BENCHMAX_URL", "http://127.0.0.1:8000").rstrip("/")
+def _base_url() -> str:
+    """API base for this process: explicit override, else the server's bind.
+
+    run.bat and benchmax_server.py export BENCHMAX_HOST/PORT; a hardcoded
+    8000 made mounted /mcp tools call the wrong server on any other port.
+    """
+    explicit = (os.environ.get("BENCHMAX_URL") or "").strip()
+    if explicit:
+        return explicit.rstrip("/")
+    host = (os.environ.get("BENCHMAX_HOST") or "127.0.0.1").strip()
+    if host in ("0.0.0.0", "::", ""):
+        host = "127.0.0.1"
+    return f"http://{host}:{os.environ.get('BENCHMAX_PORT') or '8000'}"
+
+
+BASE = _base_url().rstrip("/")
 TOKEN = os.environ.get("BENCHMAX_TOKEN", "")
 
 
@@ -327,13 +342,15 @@ def maintenance_overview() -> dict:
 
 
 @mcp.tool()
-def run_maintenance(action: str, dry_run: bool = True, confirm: bool = False,
-                    keep: int = 50) -> dict:
+def run_maintenance(action: str, dry_run: bool = False, confirm: bool = False,
+                    keep: int | None = None) -> dict:
     """Preview or run one maintenance action: vacuum, prune_exports,
-    prune_backups, hf_prune. Destructive actions need confirm=True; previews
-    are the default."""
-    return _api("POST", f"/api/maintenance/{action}",
-                body={"dry_run": dry_run, "confirm": confirm, "keep": keep})
+    prune_backups, hf_prune. Destructive actions need confirm=True;
+    dry_run=True always previews. keep=None uses the action's default."""
+    body = {"dry_run": dry_run, "confirm": confirm}
+    if keep is not None:
+        body["keep"] = keep
+    return _api("POST", f"/api/maintenance/{action}", body=body)
 
 
 # — Scheduled runs —

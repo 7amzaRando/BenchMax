@@ -7,6 +7,13 @@ import { PAGE_SIZE } from './RunsList'
 
 const DELETE_GRACE_MS = 8000
 
+// Columns whose values are numbers (or numeric strings) and sort numerically.
+const NUMERIC_SORT_COLUMNS = new Set([
+  'Run ID', 'Avg TPS', 'Avg TTFT', 'Avg Prompt TPS', 'Avg Tokens',
+  'Median Tokens', 'Total Tokens', 'Thinking Tokens', 'Response Tokens',
+  'Retry Count', 'Retry Of', 'Context Length Raw',
+])
+
 interface PendingDelete {
   runs: api.HistoryEntry[] | null
   kind: 'single' | 'bulk' | 'clear'
@@ -66,9 +73,18 @@ export function useRunHistory({ selectedRunId, onOpenRun, onDetachRun, onClearDe
     const sorted = [...visibleRuns].sort((a, b) => {
       const va = a[sortColumn as keyof api.HistoryEntry] ?? ''
       const vb = b[sortColumn as keyof api.HistoryEntry] ?? ''
-      const numA = parseFloat(String(va).replace(/[^0-9.-]/g, ''))
-      const numB = parseFloat(String(vb).replace(/[^0-9.-]/g, ''))
-      if (!isNaN(numA) && !isNaN(numB)) return sortDir === 'asc' ? numA - numB : numB - numA
+      // Numbers only for real numeric columns: stripping every non-digit from
+      // names sorted "mistral-7b" as 7. Accuracy is a "90%" string but its
+      // digits are meaningful, so it parses too.
+      if (NUMERIC_SORT_COLUMNS.has(sortColumn) || sortColumn === 'Accuracy') {
+        const numA = sortColumn === 'Accuracy'
+          ? parseFloat(String(va).replace(/[^0-9.-]/g, ''))
+          : Number(va)
+        const numB = sortColumn === 'Accuracy'
+          ? parseFloat(String(vb).replace(/[^0-9.-]/g, ''))
+          : Number(vb)
+        if (!isNaN(numA) && !isNaN(numB)) return sortDir === 'asc' ? numA - numB : numB - numA
+      }
       return sortDir === 'asc' ? String(va).localeCompare(String(vb)) : String(vb).localeCompare(String(va))
     })
     return sorted
@@ -130,8 +146,15 @@ export function useRunHistory({ selectedRunId, onOpenRun, onDetachRun, onClearDe
     const benchmarks = [...new Set(filteredRuns.map(r => r.Benchmark))]
     const models = [...new Set(filteredRuns.map(r => r.Model))]
     let bestAcc = 0, bestModel = '—', bestBench = '—', bestRunId: number | string = '—'
-    for (const r of filteredRuns) { const acc = parseFloat((r.Accuracy || '0%').replace(/[^0-9.-]/g, '')); if (!isNaN(acc) && acc > bestAcc) { bestAcc = acc; bestModel = r.Model; bestBench = r.Benchmark; bestRunId = r['Run ID'] } }
-    return { total_runs: total, completed_runs: completed, total_tokens_generated: totalTokens, benchmarks_run: benchmarks, models_tested: models, best_accuracy: { model: bestModel, benchmark: bestBench, accuracy: bestAcc || '—', run_id: bestRunId } }
+    // Track the first run with a valid accuracy even when it is 0%, so a
+    // genuine 0% renders as "0%" instead of the empty-state "—".
+    for (const r of filteredRuns) {
+      const acc = parseFloat((r.Accuracy || '0%').replace(/[^0-9.-]/g, ''))
+      if (!isNaN(acc) && (bestRunId === '—' || acc > bestAcc)) {
+        bestAcc = acc; bestModel = r.Model; bestBench = r.Benchmark; bestRunId = r['Run ID']
+      }
+    }
+    return { total_runs: total, completed_runs: completed, total_tokens_generated: totalTokens, benchmarks_run: benchmarks, models_tested: models, best_accuracy: { model: bestModel, benchmark: bestBench, accuracy: bestRunId === '—' ? '—' : bestAcc, run_id: bestRunId } }
   }, [filteredRuns])
 
   // Mount-load + reload on refreshKey bump + reload on switch-to-history,

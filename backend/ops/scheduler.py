@@ -283,7 +283,11 @@ def _single(values: frozenset[int]) -> Optional[int]:
 
 def describe_cron(expr: str) -> str:
     """Plain-English description for the UI; falls back to the raw expression."""
-    parsed = _parse_cron(expr)
+    try:
+        parsed = _parse_cron(expr)
+    except Exception:
+        # A corrupt stored row must not turn the schedules list into a 500.
+        return f"custom: {expr}"
     minute = _single(parsed.minutes)
     hour = _single(parsed.hours)
     full_day = parsed.dom_any and parsed.dow_any
@@ -646,6 +650,7 @@ def tick_schedules(now: datetime | None = None) -> list[int]:
                 model.enabled == True,  # noqa: E712 — explicit SQL bool comparison
                 model.next_run_at <= current,
             ).all()
+            dirty = False
             for row in rows:
                 # Compute from ``current`` rather than the stale stored slot so
                 # a long downtime never produces a catch-up storm: only the
@@ -660,11 +665,14 @@ def tick_schedules(now: datetime | None = None) -> list[int]:
                                    row.id, exc)
                     row.enabled = False
                     row.last_status = f"error: invalid schedule ({exc})"
+                    dirty = True
                     continue
                 row.last_run_at = current
                 row.run_count = (row.run_count or 0) + 1
                 claimed.append((row.id, _read_params(row)))
-            if claimed:
+            if claimed or dirty:
+                # The disable must be durable even when nothing was claimed,
+                # or the same corrupt row logs a warning every tick forever.
                 db.commit()  # claim is durable before any model call
 
     triggered: list[int] = []

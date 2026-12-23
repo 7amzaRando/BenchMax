@@ -31,6 +31,28 @@ def facade(name: str):
     return getattr(lifecycle, name)
 
 
+# Progress statuses that are also advertised lifecycle stage events. "halted"
+# is deliberately absent: halt_run fires it explicitly (the terminal progress
+# fire would otherwise deliver run.halted twice for one halt).
+_STAGE_BY_STATUS = {"queued": "queued", "running": "started",
+                    "paused": "paused", "resumed": "resumed"}
+
+
+def _fire_stage(run_id, stage, *, model_name=None, benchmark_name=None,
+                batch_id=None, **fields) -> None:
+    """Best-effort lifecycle stage webhook (run.started/paused/halted/...)."""
+    try:
+        from backend.ops.webhooks import fire_run_stage
+        fire_run_stage(
+            run_id, stage, model_name=model_name or "",
+            benchmark_name=benchmark_name or "", batch_id=batch_id or "",
+            **fields,
+        )
+    except Exception:
+        logger.debug("stage webhook failed for run %s (%s)", run_id, stage,
+                     exc_info=True)
+
+
 def _fire_progress(run_id, status, *, model_name=None, benchmark_name=None,
                    samples_done=None, total_samples=None, batch_id=None,
                    detail=None) -> None:
@@ -43,6 +65,10 @@ def _fire_progress(run_id, status, *, model_name=None, benchmark_name=None,
             samples_done=samples_done or 0, total_samples=total_samples or 0,
             batch_id=batch_id or "", detail=detail or {},
         )
+        stage = _STAGE_BY_STATUS.get((status or "").lower())
+        if stage:
+            _fire_stage(run_id, stage, model_name=model_name,
+                        benchmark_name=benchmark_name, batch_id=batch_id)
     except Exception:
         logger.debug("progress webhook failed for run %s (%s)", run_id, status,
                      exc_info=True)

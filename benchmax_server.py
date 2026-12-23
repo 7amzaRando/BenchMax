@@ -19,6 +19,10 @@ LOG_LEVEL = (os.environ.get("BENCHMAX_LOG_LEVEL") or "INFO").upper()
 
 from backend.logging_setup import configure_logging
 configure_logging()
+# The mounted MCP tools call the REST API; let them find this server when it
+# is not on the default host/port (before backend.main imports mcp_server).
+os.environ.setdefault("BENCHMAX_HOST", HOST)
+os.environ.setdefault("BENCHMAX_PORT", str(PORT))
 logging.info("Starting BenchMax...")
 logging.info(f"sys.executable: {sys.executable}")
 logging.info(f"sys.argv: {sys.argv}")

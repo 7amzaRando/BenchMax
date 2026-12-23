@@ -129,8 +129,9 @@ def _restore_retry_pass(run, index_mode: str = "leave") -> None:
 
     ``index_mode``: ``"complete"`` (pass finished — restore current_index to
     the original total, matching the fresh-run invariant rows == index),
-    ``"original"`` (open-time failure — restore the pre-retry position
-    verbatim), ``"leave"`` (FAILED/HALTED mid-pass — keep the pass position).
+    ``"original"`` (pass aborted or open-time failure — restore the pre-retry
+    position verbatim), ``"leave"`` (keep the pass position; retained for
+    callers that explicitly want the filtered-subset index).
     """
     params = run.get_parameters() or {}
     orig_total = params.pop("original_total_samples", None)
@@ -356,6 +357,11 @@ class _RunContext:
                         "Docker recovered at sample %d/%d — re-running it.",
                         i + 1, len(self.dataset))
                     return "retry"
+                if self.is_halted():
+                    # The user halted during the restart wait: that is a halt,
+                    # not a Docker failure (it used to end the run FAILED with
+                    # termination_reason=docker_unavailable).
+                    return "halt"
                 return "give_up"
         else:
             self.docker_skip_streak = 0
@@ -517,19 +523,23 @@ class BaseBenchmark(ABC):
         mini_name: str | None = None,
         fetch_hint: str = "",
     ) -> str:
-        """Resolve dataset path with full→mini fallback. Returns the resolved path.
-        Raises FileNotFoundError with a helpful message if neither exists."""
+        """Resolve the dataset path for this run mode. Returns the resolved path.
+
+        No silent full→mini fallback: a full run that quietly executed five
+        mini samples would finish COMPLETED under the full benchmark name and
+        pollute the leaderboard. Quick Test asks for the mini file explicitly;
+        a missing full dataset is a clear FileNotFoundError instead.
+        """
         if mini_name is None:
             mini_name = full_name.replace("_full.", "_mini.")
-        resolved = resolve_data_file(__file__, full_name if not self.quick_test else mini_name)
+        wanted = mini_name if self.quick_test else full_name
+        resolved = resolve_data_file(__file__, wanted)
         if not resolved:
-            resolved = resolve_data_file(__file__, mini_name)
-            if resolved:
-                logger.warning(f"Full dataset {full_name} not found, falling back to mini")
-        if not resolved:
-            msg = f"Dataset {full_name} not found."
+            msg = f"Dataset {wanted} not found."
             if fetch_hint:
                 msg += f" {fetch_hint}"
+            if not self.quick_test:
+                msg += " Install the full dataset or enable Quick Test to use the mini dataset."
             raise FileNotFoundError(msg)
         return resolved
 
@@ -945,7 +955,8 @@ class BaseBenchmark(ABC):
                           params: Dict[str, Any] | None = None) -> None:
         """Record a repetition-skipped sample and advance the index."""
         run_logger.warning("Repetition detected at index %d, skipping sample.", i)
-        trigger = getattr(self.client, '_rep_trigger', None) or {}
+        trigger = (getattr(self.client, '_rep_trigger_sample', None)
+                   or getattr(self.client, '_rep_trigger', None) or {})
         attempt, retry_ids_json = _retry_lineage(
             params, sample.get("task_id", f"sample_{i}"))
         rep_details = {"repetition": {
@@ -1032,6 +1043,11 @@ class BaseBenchmark(ABC):
         if isinstance(sd, str):
             scoring_details = sd  # already serialized by the benchmark
         else:
+            if isinstance(sd, dict):
+                # Provenance: which scoring semantics produced this row. A
+                # rescore rewrites the row through this path, so the stamp
+                # always reflects the grader that actually ran.
+                sd.setdefault("scorer_rev", SCORER_REV)
             # NaN/Inf are not valid JSON and would poison exports (they bypass
             # the API layer's sanitizer).
             scoring_details = json.dumps(json_safe(sd)) if sd else None
@@ -1221,6 +1237,14 @@ class BaseBenchmark(ABC):
 
                 sample = dataset[i]
 
+                # New sample: clear the per-sample repetition aggregate. The
+                # client resets its detector per generation call, so a loop in
+                # an earlier call of a multi-call sample would otherwise be
+                # lost (and the next non-generating sample would inherit it).
+                begin_rep = getattr(self.client, "_begin_rep_sample", None)
+                if callable(begin_rep):
+                    begin_rep()
+
                 # One sample can be retried after a Docker daemon restart:
                 # this loop re-runs the same sample when the wait succeeds,
                 # instead of recording a skip/failure for it.
@@ -1248,7 +1272,14 @@ class BaseBenchmark(ABC):
                             self.db.commit()
                             return
 
-                        rep_detected = not getattr(self.client, '_rep_disabled', False) and getattr(self.client, '_repetition_detected', False)
+                        # Prefer the per-sample aggregate, but only when it is a
+                        # real bool: a MagicMock client auto-creates every
+                        # attribute (a truthy mock), which must not read as a
+                        # detected loop.
+                        rep_hit = getattr(self.client, '_rep_hit_in_sample', None)
+                        if not isinstance(rep_hit, bool):
+                            rep_hit = bool(getattr(self.client, '_repetition_detected', False))
+                        rep_detected = not getattr(self.client, '_rep_disabled', False) and rep_hit
                         if rep_detected:
                             self._store_repetition(run_id, run, sample, i, result_data,
                                                    run_logger, params)
@@ -1269,6 +1300,11 @@ class BaseBenchmark(ABC):
                         docker_action = ctx.handle_docker_skip(skip_reason, i)
                         if docker_action == "retry":
                             continue
+                        if docker_action == "halt":
+                            ctx.flush_batch(i)
+                            run.status = "HALTED"
+                            self.db.commit()
+                            return
                         docker_give_up = docker_action == "give_up"
 
                         result_record = self._result_to_record(
@@ -1369,8 +1405,11 @@ class BaseBenchmark(ABC):
             # terminal payload and poll() see the repaired row.
             if params.get("retry_in_place") and run.status in ("COMPLETED", "FAILED", "HALTED"):
                 try:
+                    # FAILED/HALTED must restore the ORIGINAL dataset index: the
+                    # pass index is relative to the filtered retry subset, and a
+                    # later plain resume would purge the full-dataset tail from it.
                     _restore_retry_pass(
-                        run, index_mode="complete" if run.status == "COMPLETED" else "leave")
+                        run, index_mode="complete" if run.status == "COMPLETED" else "original")
                     self.db.commit()
                 except Exception:
                     run_logger.error("retry-in-place finalization restore failed", exc_info=True)

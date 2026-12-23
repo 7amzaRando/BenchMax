@@ -38,6 +38,7 @@ from backend.ops.lifecycle_common import (
     _paired_runs,
     _finalize_run_observability,
     _fire_progress,
+    _fire_stage,
     _fire_terminal_progress,
     facade,
 )
@@ -341,7 +342,16 @@ def trigger_run(
                 marker_batch_id=pair_token,
                 kind="batch" if pair_token else "fresh",
             )
-            ahead = _enqueue_request(request, run_id)
+            try:
+                ahead = _enqueue_request(request, run_id)
+            except Exception:
+                # The PENDING rows are already committed; without a queue entry
+                # they would be invisible zombies only a startup sweep parks.
+                db.query(Run).filter(
+                    Run.id.in_(run_ids), Run.status == "PENDING",
+                ).update({"status": "PAUSED"}, synchronize_session=False)
+                db.commit()
+                raise
             started = _drain_resume_queue()
             pair_note = ""
             if pair_token:
@@ -566,6 +576,8 @@ def resume_run(
             # the run right away, otherwise it stays queued and starts when
             # the active run's thread finishes.
             previous_status = run.status
+            previous_terminal = (run.ended_at, run.termination_reason,
+                                 run.error_class, run.failed_at_index)
             run.status = "PENDING"
             run.ended_at = None
             run.termination_reason = None
@@ -600,7 +612,19 @@ def resume_run(
                 previous_status=previous_status,
                 kind="resume",
             )
-            ahead = _enqueue_request(request, run_id)
+            try:
+                ahead = _enqueue_request(request, run_id)
+            except Exception:
+                # Same restore as the -1 branch: the PENDING commit stands even
+                # though no queue entry exists, so undo it here instead of
+                # leaving a hidden zombie for the startup sweep.
+                run.status = previous_status
+                run.set_parameters(original_params)
+                run.notes = original_notes
+                (run.ended_at, run.termination_reason,
+                 run.error_class, run.failed_at_index) = previous_terminal
+                db.commit()
+                raise
             if ahead == -1:
                 # Undo the mutation: the queued entry keeps the old settings,
                 # so the user's new params must not be persisted.
@@ -670,6 +694,8 @@ def halt_run(run_id: int) -> str:
                             batch_id=run.batch_id)
                 result = halt_model_queue()
                 _fire_progress(run_id, "halted", **meta)
+                _fire_stage(run_id, "halted", model_name=run.model_name,
+                            benchmark_name=run.benchmark_name, batch_id=run.batch_id)
                 return f"Run {run_id} halted. {result}"
             with _halt_events_lock:
                 halt_ev = _halt_events.get(run_id)
@@ -699,6 +725,8 @@ def halt_run(run_id: int) -> str:
                 benchmark_name=run.benchmark_name, samples_done=run.current_index,
                 total_samples=run.total_samples, batch_id=run.batch_id,
             )
+            _fire_stage(run_id, "halted", model_name=run.model_name,
+                        benchmark_name=run.benchmark_name, batch_id=run.batch_id)
             # Stop the run's telemetry sampler immediately so a halted run
             # records no further rows (the run thread also stops it in its
             # own finally block when it observes the halt).

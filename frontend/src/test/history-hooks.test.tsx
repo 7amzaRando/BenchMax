@@ -78,6 +78,15 @@ describe('useRunHistory', () => {
     expect(result.current.sortDir).toBe('desc')
   })
 
+  it('requests every run when the toolbar asks for all (limit 0)', async () => {
+    const { result } = renderHistory()
+    await waitFor(() => expect(result.current.runs).toHaveLength(3))
+
+    await act(async () => { await result.current.loadRuns(0) })
+    // api.loadHistory maps 0 to the server's all=true escape hatch.
+    expect(vi.mocked(api.loadHistory)).toHaveBeenLastCalledWith(0)
+  })
+
   it('handles clicking, ctrl-click, shift-click and page selection', async () => {
     const { result, opts } = renderHistory()
     await waitFor(() => expect(result.current.runs).toHaveLength(3))

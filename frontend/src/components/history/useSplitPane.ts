@@ -5,8 +5,12 @@ const SPLIT_STORAGE_KEY = 'benchmax-history-split'
 /** Master–detail split (xl only), persisted so the layout survives reloads. */
 export function useSplitPane() {
   const [splitPct, setSplitPct] = useState<number>(() => {
-    const v = Number(localStorage.getItem(SPLIT_STORAGE_KEY))
-    return Number.isFinite(v) && v >= 25 && v <= 75 ? v : 45
+    try {
+      const v = Number(localStorage.getItem(SPLIT_STORAGE_KEY))
+      return Number.isFinite(v) && v >= 25 && v <= 75 ? v : 45
+    } catch {
+      return 45  // storage blocked (privacy mode)
+    }
   })
   const splitRef = useRef<HTMLDivElement>(null)
   const splitDraggingRef = useRef(false)

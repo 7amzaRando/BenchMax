@@ -393,12 +393,17 @@ def _write_csv_rows(fh, columns, rows) -> int:
 
 
 def _write_json_rows(fh, rows) -> int:
+    from backend.observability import json_safe
     fh.write("[\n")
     count = 0
     for row in rows:
         if count:
             fh.write(",\n")
-        fh.write("  " + json.dumps(row, default=str, ensure_ascii=False))
+        # allow_nan=False: a NaN run parameter used to be written as bare
+        # NaN/Infinity, which is not valid JSON (the API layer sanitizes,
+        # file exports bypass it).
+        fh.write("  " + json.dumps(json_safe(row), default=str,
+                                  ensure_ascii=False, allow_nan=False))
         count += 1
     fh.write("\n]\n")
     return count
@@ -532,8 +537,13 @@ def export_run_markdown(run_id_str: str) -> tuple[str | None, str]:
         cfg = _run_params_for_export(run)
 
         duration_str = "—"
-        if run.status in ("COMPLETED", "FAILED", "HALTED") and run.updated_at and run.created_at:
-            diff_sec = int((run.updated_at - run.created_at).total_seconds())
+        # Execution window, not created_at→updated_at: notes edits and
+        # resumes bump updated_at and would inflate an old run's duration
+        # by days (history.py uses the same rule).
+        _started = run.started_at or run.created_at
+        _ended = run.ended_at or run.updated_at
+        if run.status in ("COMPLETED", "FAILED", "HALTED") and _started and _ended:
+            diff_sec = int((_ended - _started).total_seconds())
             if diff_sec >= 3600:
                 duration_str = f"{diff_sec // 3600}h {(diff_sec % 3600) // 60}m"
             elif diff_sec >= 60:

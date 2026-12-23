@@ -24,7 +24,11 @@ from backend.lm_studio.kv_cache import detect_kv_cache_quant
 
 logger = logging.getLogger(__name__)
 
-SCORER_REV = "2026-11-28.1"
+# Single source lives in benchmarks/scoring.py; this alias keeps the existing
+# importers (base, rescore, exports) working.
+from backend.benchmarks.scoring import SCORING_REV  # noqa: E402
+
+SCORER_REV = SCORING_REV
 
 
 def utcnow() -> datetime:

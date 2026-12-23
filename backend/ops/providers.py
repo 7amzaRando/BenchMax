@@ -35,8 +35,17 @@ logger = logging.getLogger(__name__)
 # stay the original hostname, so virtual-hosting and TLS cert verification
 # keep working. IMPORTANT: the URL/authority seen by callers is unchanged.
 def _is_public_address(addr) -> bool:
-    return not (addr.is_private or addr.is_loopback or addr.is_link_local
-                or addr.is_reserved or addr.is_multicast or addr.is_unspecified)
+    """Public = globally routable unicast (is_global).
+
+    Checking only is_private let non-global-but-not-private ranges through:
+    CGNAT 100.64.0.0/10 (which includes Tailscale and Alibaba's metadata
+    address 100.100.100.200). Conversely is_reserved wrongly rejected NAT64
+    (64:ff9b::/96), which is_global accepts because it is legitimate egress
+    for IPv6-only clients.
+    """
+    # is_multicast is excluded explicitly: ipaddress reports is_global True
+    # for 224.0.0.0/4 on some versions while multicast is never a valid target.
+    return bool(addr.is_global and not addr.is_multicast)
 
 
 def _resolve_validated_target(url: str, *, allow_loopback: bool = False) -> tuple[str, str]:
@@ -337,14 +346,14 @@ def get_default_provider() -> dict:
     return {"url": url, "set": bool(url)}
 
 
-async def set_default_provider(url: str) -> dict:
+async def set_default_provider(url: str, api_key: str = "") -> dict:
     """Validate, probe, and persist the default provider URL (key never stored)."""
     normalized = validate_provider_url(url)
     os.makedirs(PROVIDER_FILE.parent, exist_ok=True)
     PROVIDER_FILE.write_text(json.dumps({"url": normalized}), encoding="utf-8")
     _harden_secret_file(PROVIDER_FILE)
     try:
-        health = await check_provider_health(normalized)
+        health = await check_provider_health(normalized, api_key=api_key)
     except Exception:
         logger.warning("Provider probe after save failed", exc_info=True)
         health = {"reachable": False, "latency_ms": None, "models_loaded": 0, "models": []}
@@ -368,7 +377,8 @@ def resolve_api_url(explicit: str = "") -> str:
     return validate_provider_url(saved)
 
 
-async def check_provider_health(api_url: str = "", timeout: float = 10.0) -> dict:
+async def check_provider_health(api_url: str = "", timeout: float = 10.0,
+                                api_key: str = "") -> dict:
     """Is the LLM backend serving? Times GET <url>/models and counts models.
 
     Answers the "is LM Studio actually up" question without burning a run.
@@ -385,7 +395,10 @@ async def check_provider_health(api_url: str = "", timeout: float = 10.0) -> dic
     try:
         # Pin the validated IP at connect time so a DNS rebind cannot redirect
         # this probe to an internal host after validate_provider_url checked it.
-        async with _pinned_async_client(url, allow_loopback=True, timeout=timeout) as c:
+        # Probe-only key: sent on this request, never stored.
+        headers = {"Authorization": f"Bearer {api_key}"} if api_key else None
+        async with _pinned_async_client(url, allow_loopback=True, timeout=timeout,
+                                        headers=headers) as c:
             r = await c.get(f"{url.rstrip('/')}/models")
             r.raise_for_status()
             data = r.json()

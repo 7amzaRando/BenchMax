@@ -366,16 +366,20 @@ class BFCLBenchmark(BaseBenchmark):
         conversation_history = []
 
         for turn_idx, turn in enumerate(question_turns):
-            user_msg = turn[0]["content"] if isinstance(turn, list) and turn else str(turn)
+            user_msg = self._turn_user_text(turn)
 
             prompt_parts = [system_prompt]
             if conversation_history:
                 prompt_parts.append("\nConversation so far:")
                 for entry in conversation_history:
-                    prompt_parts.append(f"\nUser: {entry['user']}")
+                    if entry["user"]:
+                        prompt_parts.append(f"\nUser: {entry['user']}")
                     if entry["model_calls"]:
                         prompt_parts.append(f"Assistant: {json.dumps(entry['model_calls'])}")
-            prompt_parts.append(f"\n\nNew request: {user_msg}")
+            # An empty turn is a silent turn (the model continues from the
+            # prior context) - never the literal string "[]" as user content.
+            prompt_parts.append(f"\n\nNew request: {user_msg}" if user_msg
+                                else "\n\nContinue with the next step.")
             full_prompt = "\n".join(prompt_parts)
 
             generation = await self.client.generate_completion(
@@ -455,6 +459,19 @@ class BFCLBenchmark(BaseBenchmark):
                 "categories": [category],
             },
         )
+
+    @staticmethod
+    def _turn_user_text(turn) -> str:
+        """User text for one BFCL multi-turn turn.
+
+        Empty turns are legitimate in the dataset (nothing said that turn);
+        they must stay silent instead of becoming the literal "[]".
+        """
+        if isinstance(turn, list):
+            if turn and isinstance(turn[0], dict):
+                return turn[0].get("content") or ""
+            return ""
+        return str(turn) if turn else ""
 
     def _build_function_prompt(self, functions: List[Dict]) -> str:
         """Convert function schemas to a structured prompt"""

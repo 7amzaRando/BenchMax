@@ -62,7 +62,10 @@ def test_cpp_compiler():
 
 
 def test_bfcl_data():
-    d = json.loads(open("data/bfcl/bfcl_full.json", "r", encoding="utf-8").read())
+    from pathlib import Path
+    # Repo-root relative, not cwd relative: the script is runnable from anywhere.
+    path = Path(__file__).resolve().parents[1] / "data" / "bfcl" / "bfcl_full.json"
+    d = json.loads(path.read_text(encoding="utf-8"))
     mt = [s for s in d if s.get("multi_turn")]
     check("BFCL dataset total", len(d) == 4696, f"{len(d)} samples")
     check("BFCL multi-turn count", len(mt) == 800, f"{len(mt)} samples")

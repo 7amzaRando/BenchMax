@@ -89,6 +89,21 @@ def test_frozen_loader_reads_persistent_dataset_folder(tmp_path, monkeypatch):
     assert resolve_data_file(__file__, "toy_full.json") == str(dataset)
 
 
+def test_full_run_never_falls_back_to_mini(monkeypatch):
+    """A missing full dataset must fail clearly, not silently run 5 mini
+    samples under the full benchmark name (which finishes COMPLETED)."""
+    from unittest.mock import MagicMock
+    from backend.benchmarks.mmlu_pro import MMLUProBenchmark
+
+    bench = MMLUProBenchmark(MagicMock(), MagicMock())
+    monkeypatch.setattr(
+        "backend.benchmarks.base.resolve_data_file",
+        lambda _file, name: "mini.json" if "mini" in name else None)
+    with pytest.raises(FileNotFoundError) as exc:
+        bench._resolve_dataset("toy_full.json")
+    assert "toy_full.json" in str(exc.value)
+
+
 def test_storage_locations_endpoint():
     from backend.main import app
     client = TestClient(app, base_url="http://127.0.0.1")

@@ -241,7 +241,9 @@ class MastSctBenchmark(BaseBenchmark):
             prompt, gen,
             extracted_code=f"Rating: {rating}",
             correct=scored["in_expert_set"],
-            error_message=None,
+            # Name the failure so failure-by-type consumers can bucket it.
+            error_message=(None if scored["in_expert_set"]
+                           else f"Rating {rating} not in expert set (modal {modal})"),
             scoring_details=details,
         )
 

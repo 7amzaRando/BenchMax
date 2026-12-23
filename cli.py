@@ -215,7 +215,11 @@ def _get_saved_api_key() -> str:
 # ── HTTP helpers ─────────────────────────────────────────────────────────────
 
 def _client(base: str) -> httpx.Client:
-    return httpx.Client(base_url=base, timeout=60.0)
+    # A LAN-bound server gates every /api call behind a Bearer token; the CLI
+    # had no way to send one (the MCP server already honors BENCHMAX_TOKEN).
+    token = (os.environ.get("BENCHMAX_TOKEN") or "").strip()
+    headers = {"Authorization": f"Bearer {token}"} if token else None
+    return httpx.Client(base_url=base, timeout=60.0, headers=headers)
 
 
 _SENSITIVE_KEYS = ("api_key", "api-key", "token", "hf_token", "password")
@@ -321,8 +325,14 @@ def _trunc(s, maxlen=30):
 
 
 def _confirm(prompt, yes=False):
-    if yes or _json_mode:
+    if yes:
         return True
+    if _json_mode:
+        # --json selects the output format; it is not consent. Refuse instead
+        # of destroying data silently or blocking automation on stdin.
+        print(f"Refusing without confirmation: {prompt} Pass --yes to proceed.",
+              file=sys.stderr)
+        return False
     resp = input(f"{prompt} [y/N] ").strip().lower()
     return resp in ("y", "yes")
 
@@ -407,7 +417,12 @@ def _poll_batch(client, batch_id, *, interval=3.0):
     while True:
         s = _get(client, f"/api/batch/{batch_id}")
         rows = s.get("summary", [])
-        done = sum(1 for r in rows if r.get("Status") in ("COMPLETED", "FAILED"))
+        if not rows:
+            return s  # batch gone/empty: waiting forever helps nobody
+        # HALTED is terminal too: counting only COMPLETED/FAILED looped forever
+        # after a halt.
+        done = sum(1 for r in rows
+                   if r.get("Status") in ("COMPLETED", "FAILED", "HALTED"))
         total = len(rows)
         eta_str = ""
         if done > 0 and total > 0 and done < total:
@@ -604,9 +619,13 @@ def cmd_maintenance_overview(args):
 
 def cmd_maintenance(args):
     body = {
-        "keep": args.keep, "confirm": bool(args.confirm),
+        "confirm": bool(args.confirm),
         "dry_run": not bool(args.confirm),
     }
+    # Omit keep unless given: the API applies the per-action default
+    # (prune_exports 50, prune_backups 1), which a hardcoded 50 overrode.
+    if args.keep is not None:
+        body["keep"] = args.keep
     with _client(args.server) as c:
         _out(_post(c, f"/api/maintenance/{args.action}", body))
 
@@ -1018,10 +1037,17 @@ def cmd_resume(args):
     saved = _load_config()
     body = {"api_url": args.api_url or saved.get("api_url", ""),
             "api_key": args.api_key or saved.get("api_key", ""),
-            "temperature": args.temperature, "max_tokens": args.max_tokens,
-            "system_prompt": args.system_prompt or "",
-            "notes": getattr(args, "notes", "") or "",
-            "stream_timeout": args.stream_timeout, "stream_retries": args.stream_retries}
+            "notes": getattr(args, "notes", "") or ""}
+    # Send only explicitly set overrides: the server keeps the run's stored
+    # values for omitted fields, so always sending defaults silently ignored
+    # the user's flags (and reset the stored system prompt to "").
+    for key, value in (("temperature", args.temperature),
+                       ("max_tokens", args.max_tokens),
+                       ("system_prompt", args.system_prompt),
+                       ("stream_timeout", args.stream_timeout),
+                       ("stream_retries", args.stream_retries)):
+        if value is not None and value != "":
+            body[key] = value
     pause = getattr(args, "pause_on_no_answer", None)
     if pause is not None:
         body["pause_on_no_answer"] = pause
@@ -1225,11 +1251,14 @@ examples:
     p.add_argument("--yes", action="store_true", help="Skip confirmation prompts")
     sub = p.add_subparsers(dest="command")
 
-    # Common parent so --json/--verbose/--yes work in any position
+    # Common parent so the global flags work in any position. SUPPRESS is
+    # load-bearing: a subparser default (False/None) would overwrite a value
+    # parsed before the subcommand ("benchmax --yes shutdown" used to prompt).
     common = argparse.ArgumentParser(add_help=False)
-    common.add_argument("--json", action="store_true")
-    common.add_argument("--verbose", action="store_true")
-    common.add_argument("--yes", action="store_true")
+    common.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+    common.add_argument("--verbose", action="store_true", default=argparse.SUPPRESS)
+    common.add_argument("--yes", action="store_true", default=argparse.SUPPRESS)
+    common.add_argument("--server", default=argparse.SUPPRESS)
 
     sub.add_parser("health", parents=[common], help="Check server status")
     sub.add_parser("shutdown", parents=[common], help="Stop the server")
@@ -1280,7 +1309,8 @@ examples:
     mn = sub.add_parser("maintenance", parents=[common], help="Preview or run a maintenance action")
     mn.add_argument("--action", required=True,
                     help="vacuum|prune_exports|prune_backups|hf_prune")
-    mn.add_argument("--keep", type=int, default=50)
+    mn.add_argument("--keep", type=int, default=None,
+                    help="Files to keep (default: the action's own default)")
     mn.add_argument("--confirm", action="store_true", help="Actually perform the action")
 
     # scheduled runs

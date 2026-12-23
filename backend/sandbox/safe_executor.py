@@ -56,13 +56,16 @@ try:
     from backend.sandbox.docker_executor import (
         run_in_container,
         run_aider_in_container,
-        read_container_result,
         aider_sample_needs_network,
         ensure_image,
         _build_docker_cmd,
         _kill_container,
         _engine_wedge_suffix,
-        _docker_available as docker_daemon_running,
+        # Cached probe: `docker info` can take tens of seconds on a wedged
+        # host, and this is checked per sample (4 call sites).
+        is_docker_available_cached as docker_daemon_running,
+        trusted_result,
+        new_result_nonce,
     )
     DOCKER_AVAILABLE = True
 except ImportError:
@@ -260,6 +263,7 @@ def check_correctness_humaneval_plus(
         with open(config_path, "w", encoding="utf-8") as f:
             json.dump(config, f)
 
+        nonce = new_result_nonce()
         cmd = _build_docker_cmd(
             tmpdir, block_network=True, memory="4g", container_name=name,
         )
@@ -271,6 +275,7 @@ def check_correctness_humaneval_plus(
             cmd, capture_output=True, text=True,
             timeout=float(suite_timeout) + 60.0,
             encoding="utf-8", errors="replace",
+            input=nonce,  # per-sample secret for the result MAC
         )
         meta["elapsed_s"] = round(time.monotonic() - t0, 3)
         meta["exit_code"] = proc.returncode
@@ -285,7 +290,8 @@ def check_correctness_humaneval_plus(
             raise RuntimeError(f"HumanEval+ container produced no result: {detail or proc.returncode}")
 
         try:
-            payload = read_container_result(output_path)
+            payload = trusted_result(
+                output_path, nonce, "humaneval_plus", proc.returncode)
         except ValueError as e:
             raise RuntimeError(f"HumanEval+ container result rejected: {e}") from e
         if not isinstance(payload, list) or not payload:

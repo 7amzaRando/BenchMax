@@ -51,7 +51,12 @@ export function useRunDetails(setLoadError: SetLoadError) {
   const [benchMetaMap, setBenchMetaMap] = useState<Record<string, { runtime_generated?: boolean }>>({})
 
   const mountedRef = useRef(true)
-  useEffect(() => { return () => { mountedRef.current = false } }, [])
+  useEffect(() => {
+    // StrictMode runs setup→cleanup→setup: without re-setting true on the
+    // second setup every guarded async result is dropped in dev.
+    mountedRef.current = true
+    return () => { mountedRef.current = false }
+  }, [])
   const loadDetailsRunIdRef = useRef<number | null>(null)
 
   useEffect(() => {
@@ -66,6 +71,9 @@ export function useRunDetails(setLoadError: SetLoadError) {
   async function loadDetails(runId: number, loadAll = false) {
     loadDetailsRunIdRef.current = runId
     setRetryMenuOpen(false)
+    // Reset the selected task too: keeping it across a run switch let "Generate
+    // diff" target a task the new run does not have.
+    setSelectedTask('')
     setSelectedRunId(runId); setDiffHtml(''); setDiffAttempted(false); setRunDetails(null); setLoadError(null); setDepthResults([]); setSampleCategoryFilter('__all'); setSampleSort(null)
     setDetailsLoading(true)
     try {
@@ -84,7 +92,11 @@ export function useRunDetails(setLoadError: SetLoadError) {
           setLoadError('Failed to load depth results for this run')
         }
       }
-    } catch { setLoadError('Failed to load run details') } finally {
+    } catch {
+      if (mountedRef.current && loadDetailsRunIdRef.current === runId) {
+        setLoadError('Failed to load run details')
+      }
+    } finally {
       if (mountedRef.current && loadDetailsRunIdRef.current === runId) setDetailsLoading(false)
     }
   }
@@ -100,11 +112,20 @@ export function useRunDetails(setLoadError: SetLoadError) {
 
   async function handleDiff() {
     if (!selectedRunId || !selectedTask || diffBusy) return
+    const runId = selectedRunId
     setLoadError(null); setDiffAttempted(true); setDiffBusy(true)
     try {
-      const data = await api.getDiff(selectedRunId, selectedTask)
-      if (mountedRef.current) setDiffHtml(data.html || '')
-    } catch { setLoadError('Failed to generate diff') } finally { setDiffBusy(false) }
+      const data = await api.getDiff(runId, selectedTask)
+      // The user may have switched runs while the diff was in flight: never
+      // render one run's diff under another.
+      if (mountedRef.current && loadDetailsRunIdRef.current === runId) {
+        setDiffHtml(data.html || '')
+      }
+    } catch {
+      if (mountedRef.current && loadDetailsRunIdRef.current === runId) {
+        setLoadError('Failed to generate diff')
+      }
+    } finally { setDiffBusy(false) }
   }
 
   // Open the inspector for one row and fetch its sample_meta. The request is
@@ -143,13 +164,18 @@ export function useRunDetails(setLoadError: SetLoadError) {
     setInspectLoading(false)
   }
 
+  // Run id the open preview belongs to: confirm must never target another.
+  const rescoreRunIdRef = useRef<number | null>(null)
+
   async function handleRescoreClick() {
     if (selectedRunId === null || rescoreBusy) return
+    const runId = selectedRunId
     setRescoreBusy(true)
     setRescorePreview(null)
     try {
-      const preview = await api.getRescorePreview(selectedRunId)
-      if (!mountedRef.current) return
+      const preview = await api.getRescorePreview(runId)
+      if (!mountedRef.current || loadDetailsRunIdRef.current !== runId) return
+      rescoreRunIdRef.current = runId
       if (!preview.eligible) {
         toast({ title: 'Rescore unavailable', description: preview.reason || 'This run cannot be re-scored.', variant: 'warning' })
         setRescoreOpen(false)
@@ -166,16 +192,25 @@ export function useRunDetails(setLoadError: SetLoadError) {
 
   async function confirmRescore() {
     if (selectedRunId === null) return
+    if (rescoreRunIdRef.current !== selectedRunId) {
+      // Preview was for another run: close and refetch rather than rescoring
+      // the wrong one with A's preview on screen.
+      setRescoreOpen(false)
+      setRescorePreview(null)
+      return
+    }
+    const runId = selectedRunId
     setRescoreBusy(true)
     setRescoreOpen(false)
     try {
-      const res = await api.rescoreRun(selectedRunId, { dry_run: rescoreDryRun })
+      const res = await api.rescoreRun(runId, { dry_run: rescoreDryRun })
       toast({
         title: rescoreDryRun ? 'Rescore dry run complete' : 'Rescore complete',
         description: `${res.changed} changed / ${res.scored} scored${res.dry_run ? ' (dry run — nothing saved)' : ''}.`,
         variant: 'success',
       })
-      await loadDetails(selectedRunId)
+      // Only refresh if the user is still looking at the rescored run.
+      if (loadDetailsRunIdRef.current === runId) await loadDetails(runId)
       dispatch({ type: 'INCREMENT_HISTORY_REFRESH' })
     } catch (e: unknown) {
       toast({ title: 'Rescore failed', description: errMsg(e), variant: 'error' })

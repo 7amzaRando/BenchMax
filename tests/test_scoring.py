@@ -111,6 +111,15 @@ class TestScoreMcqMulti:
         ok, _ = score_mcq_multi("", ["A"], "A-F")
         assert ok is False
 
+    def test_article_a_is_not_an_option(self):
+        # Regression: "as a result" used to add a phantom option A.
+        ok, err = score_mcq_multi("As a result, B and D are the ones to call.", ["B", "D"], "A-F")
+        assert ok is True, err
+
+    def test_real_extra_letter_still_fails(self):
+        ok, _ = score_mcq_multi("B, D, E", ["B", "D"], "A-F")
+        assert ok is False
+
 
 # ── score_code ─────────────────────────────────────────────────────
 
@@ -180,7 +189,28 @@ class TestScoreExact:
 
     def test_numeric_falls_back_when_answer_not_numeric(self):
         ok, _ = score_exact("Paris is the capital", "Paris", match="numeric")
-        assert ok is True
+        assert ok
+
+    def test_numeric_superseded_value_does_not_pass(self):
+        # Regression: the old matcher accepted ANY number in the response.
+        ok, _ = score_exact("I first thought 7, but the real answer is 9.", "7", match="numeric")
+        assert not ok
+        ok, _ = score_exact("I first thought 7, but the real answer is 9.", "9", match="numeric")
+        assert ok
+
+    def test_numeric_last_number_wins_without_marker(self):
+        ok, _ = score_exact("First 7, then corrected to 9", "9", match="numeric")
+        assert ok
+        ok, _ = score_exact("First 7, then corrected to 9", "7", match="numeric")
+        assert not ok
+
+    def test_numeric_multi_keeps_conjunction_anywhere(self):
+        ok, _ = score_exact_multi("A=6 then B=44", ["6", "44"], match="numeric")
+        assert ok
+
+    def test_numeric_multi_ignores_superseded_before_marker(self):
+        ok, _ = score_exact_multi("I first thought 7, but the answer is 9.", ["7"], match="numeric")
+        assert not ok
 
 
 # ── score_exact_multi ────────────────────────────────────────────
@@ -236,6 +266,16 @@ class TestScoreConstraints:
 
     def test_empty_constraints(self):
         ok, _ = score_constraints("anything", [])
+        assert ok is False
+
+    def test_forbidden_uses_word_boundaries(self):
+        # "very"/"sun" inside "Every morning is sunny." are not violations.
+        ok, err = score_constraints(
+            "Every morning is sunny.",
+            [{"rule": "forbidden", "words": ["very", "sun"]}])
+        assert ok is True, err
+        ok, _ = score_constraints(
+            "That is very sunny.", [{"rule": "forbidden", "words": ["very"]}])
         assert ok is False
 
 
@@ -297,6 +337,25 @@ class TestScoreFreeForm:
 
 
 # ── get_scorer ─────────────────────────────────────────────────────
+
+class TestScoringProvenance:
+    def test_single_source_and_format(self):
+        import re
+        from backend.benchmarks.scoring import SCORING_REV
+        from backend.observability import SCORER_REV
+        assert SCORER_REV == SCORING_REV
+        assert re.fullmatch(r"\d{4}-\d{2}-\d{2}\.\d+", SCORING_REV)
+
+    def test_result_records_stamp(self):
+        import json
+        from backend.benchmarks.base import BaseBenchmark
+        from backend.benchmarks.scoring import SCORING_REV
+        rec = BaseBenchmark._result_to_record(
+            1, {"task_id": "t/0"}, 0,
+            {"prompt": "q", "raw_response": "r", "correct": False,
+             "scoring_details": {"category": "x"}})
+        assert json.loads(rec.scoring_details)["scorer_rev"] == SCORING_REV
+
 
 class TestGetScorer:
     def test_mcq(self):

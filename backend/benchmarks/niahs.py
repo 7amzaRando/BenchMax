@@ -1,5 +1,6 @@
 import logging
 import random
+import re
 import threading
 from typing import Dict, Any, List
 from backend.benchmarks.base import BaseBenchmark
@@ -9,6 +10,16 @@ from backend.benchmarks.scoring import answer_text
 logger = logging.getLogger(__name__)
 
 CHARS_PER_TOKEN = 4
+
+
+def _needle_found(needle: str, text: str) -> bool:
+    """Digit-bounded needle match.
+
+    Plain substring matching credited an 8-digit key found inside a longer
+    number (needle "12345678" in "123456789"); the generated secrets are
+    whole numeric tokens, so require non-digit neighbours.
+    """
+    return re.search(rf'(?<!\d){re.escape(needle)}(?!\d)', text) is not None
 
 
 def _random_needle() -> str:
@@ -61,7 +72,11 @@ class NIAHSBenchmark(BaseBenchmark):
         return (corpus * repeats)[:target_chars]
 
     async def evaluate_sample(self, sample: Dict[str, Any], params: Dict[str, Any], model_name: str) -> Dict[str, Any]:
-        ctx_len = params.get("context_length", 65536)
+        from backend.config import clamp_context_length
+        raw_ctx = params.get("context_length", 65536)
+        ctx_len = clamp_context_length(raw_ctx)
+        if ctx_len != raw_ctx:
+            logger.warning("context_length %r out of range; using %d", raw_ctx, ctx_len)
         depths: List[float] = sample.get("depths") or [0.10, 0.25, 0.50, 0.75, 0.90]
 
         # Generate 5 distinct 8-digit needles (depth → value)
@@ -102,7 +117,7 @@ class NIAHSBenchmark(BaseBenchmark):
         per_depth_correct: Dict[str, bool] = {}
         for d in depths:
             key = str(d)
-            per_depth_correct[key] = needles[key] in response
+            per_depth_correct[key] = _needle_found(needles[key], response)
 
         # Overall strict: all 5 must be found
         correct = all(per_depth_correct.values())
