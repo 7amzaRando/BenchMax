@@ -45,7 +45,11 @@ class RULERBenchmark(BaseBenchmark):
 
     async def evaluate_sample(self, sample: Dict[str, Any], params: Dict[str, Any], model_name: str) -> Dict[str, Any]:
         task = sample.get("task", "niah_single_2")
-        ctx = params.get("context_length", 65536)
+        from backend.config import clamp_context_length
+        raw_ctx = params.get("context_length", 65536)
+        ctx = clamp_context_length(raw_ctx)
+        if ctx != raw_ctx:
+            logger.warning("context_length %r out of range; using %d", raw_ctx, ctx)
         run_id = params.get("_run_id") or params.get("run_id") or 0
         task_id = sample.get("task_id", task)
 

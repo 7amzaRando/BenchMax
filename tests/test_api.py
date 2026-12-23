@@ -38,6 +38,25 @@ async def test_benchmarks(client):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("value", [-1, 0, 2_000_000_000])
+async def test_context_length_out_of_range_rejected(client, value):
+    """Long-context haystacks scale with context_length; absurd values are
+    rejected at the API boundary before any allocation."""
+    resp = await client.post("/api/run/check", json={
+        "benchmarks": ["MMLU-Pro"], "context_length": value})
+    assert resp.status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_context_length_bounds_accepted(client):
+    from backend.config import MAX_CONTEXT_LENGTH
+    for value in (1, 250_000, MAX_CONTEXT_LENGTH):
+        resp = await client.post("/api/run/check", json={
+            "benchmarks": ["MMLU-Pro"], "context_length": value})
+        assert resp.status_code == 200
+
+
+@pytest.mark.asyncio
 async def test_datasets(client):
     resp = await client.get("/api/datasets")
     assert resp.status_code == 200

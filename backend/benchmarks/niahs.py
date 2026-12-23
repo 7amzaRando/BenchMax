@@ -61,7 +61,11 @@ class NIAHSBenchmark(BaseBenchmark):
         return (corpus * repeats)[:target_chars]
 
     async def evaluate_sample(self, sample: Dict[str, Any], params: Dict[str, Any], model_name: str) -> Dict[str, Any]:
-        ctx_len = params.get("context_length", 65536)
+        from backend.config import clamp_context_length
+        raw_ctx = params.get("context_length", 65536)
+        ctx_len = clamp_context_length(raw_ctx)
+        if ctx_len != raw_ctx:
+            logger.warning("context_length %r out of range; using %d", raw_ctx, ctx_len)
         depths: List[float] = sample.get("depths") or [0.10, 0.25, 0.50, 0.75, 0.90]
 
         # Generate 5 distinct 8-digit needles (depth → value)
