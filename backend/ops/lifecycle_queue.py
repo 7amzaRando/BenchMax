@@ -19,7 +19,7 @@ from backend.ops.state import (
     clear_active_batch,
     set_active_batch,
 )
-from backend.ops.lifecycle_common import _RunRequest, facade
+from backend.ops.lifecycle_common import _RunRequest, _fire_stage, facade
 from backend.ops.run_options import RunOptions
 
 logger = logging.getLogger(__name__)
@@ -300,6 +300,9 @@ def cancel_queued_resume(run_id: int) -> str:
             # resume/delete them from the UI.
             prev = entry.get("previous_status", "PAUSED")
             restore = prev if prev in ("PAUSED", "HALTED", "FAILED", "COMPLETED") else "PAUSED"
+            _fire_stage(run_id, "cancelled",
+                        benchmark_name=entry.get("benchmark_name"),
+                        batch_id=entry.get("marker_batch_id"))
             if run.status == "PENDING":
                 run.status = restore
                 # In-place retry entries carry a full snapshot of the run's

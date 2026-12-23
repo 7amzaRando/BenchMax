@@ -235,8 +235,6 @@ def resume_model_queue(api_key: str = "") -> tuple[str, str]:
     """
     from backend.database import ModelQueue
 
-    if _state.model_queue_is_live():
-        return "", "A model queue is already running. Halt it first."
     try:
         with get_db() as db:
             row = (db.query(ModelQueue)
@@ -266,6 +264,9 @@ def resume_model_queue(api_key: str = "") -> tuple[str, str]:
         start_benchmark_index=start_bi,
     )
     with _model_queue_lock:
+        # Same atomic claim as start: never spawn a second worker.
+        if _model_queue_state.get("status") in _state._MODEL_QUEUE_LIVE_STATUSES:
+            return "", "A model queue is already running. Halt it first."
         _model_queue_state.clear()
         fresh = _fresh_model_queue_state(queue_id, cfg.model_benchmarks)
         fresh["current_model_index"] = start_mi
@@ -766,21 +767,19 @@ def start_model_queue(
     if unknown:
         return "", f"Unknown benchmark(s): {', '.join(unknown)}"
 
-    # Refuse to start a second queue while one is live — otherwise two
-    # queue threads would race to load different models onto the same GPU.
-    if _state.model_queue_is_live():
-        with _model_queue_lock:
-            current = _model_queue_state.get("models", ["?"])
-        return "", f"A model queue is already running ({current[0] if current else '?'}…). Halt it first."
-
     queue_id = str(uuid.uuid4())
     total_models = len(model_benchmarks)
     total_benches = sum(len(b) for _, b in model_benchmarks)
 
-    # Reset the shared state to a fully fresh payload BEFORE the thread starts,
-    # so /api/model-queue/active never reports the previous queue's leftovers
-    # (failure message, stale run stats, old benchmark map) even for one poll.
+    # Claim the queue slot and reset the state in ONE critical section. A
+    # check-then-act let two concurrent starts both pass the live check and
+    # spawn two workers loading different models onto the same GPU. The reset
+    # also keeps /api/model-queue/active from reporting the previous queue's
+    # leftovers even for one poll.
     with _model_queue_lock:
+        if _model_queue_state.get("status") in _state._MODEL_QUEUE_LIVE_STATUSES:
+            current = _model_queue_state.get("models") or ["?"]
+            return "", f"A model queue is already running ({current[0] if current else '?'}…). Halt it first."
         _model_queue_state.clear()
         _model_queue_state.update(_fresh_model_queue_state(queue_id, model_benchmarks))
 

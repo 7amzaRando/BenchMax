@@ -38,6 +38,7 @@ from backend.ops.lifecycle_common import (
     _paired_runs,
     _finalize_run_observability,
     _fire_progress,
+    _fire_stage,
     _fire_terminal_progress,
     facade,
 )
@@ -670,6 +671,8 @@ def halt_run(run_id: int) -> str:
                             batch_id=run.batch_id)
                 result = halt_model_queue()
                 _fire_progress(run_id, "halted", **meta)
+                _fire_stage(run_id, "halted", model_name=run.model_name,
+                            benchmark_name=run.benchmark_name, batch_id=run.batch_id)
                 return f"Run {run_id} halted. {result}"
             with _halt_events_lock:
                 halt_ev = _halt_events.get(run_id)
@@ -699,6 +702,8 @@ def halt_run(run_id: int) -> str:
                 benchmark_name=run.benchmark_name, samples_done=run.current_index,
                 total_samples=run.total_samples, batch_id=run.batch_id,
             )
+            _fire_stage(run_id, "halted", model_name=run.model_name,
+                        benchmark_name=run.benchmark_name, batch_id=run.batch_id)
             # Stop the run's telemetry sampler immediately so a halted run
             # records no further rows (the run thread also stops it in its
             # own finally block when it observes the halt).

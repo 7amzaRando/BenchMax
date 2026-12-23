@@ -655,18 +655,18 @@ def delete_leaderboard_entry(run_id_str: str) -> tuple[pd.DataFrame, str]:
     Returns:
         Tuple of (updated_leaderboard_df, status_message).
     """
+    try:
+        run_id = int(run_id_str)
+    except (TypeError, ValueError):
+        return load_leaderboard(), "Run not found."
     with get_db() as db:
-        try:
-            run_id = int(run_id_str)
-            run = db.query(Run).filter(Run.id == run_id).first()
-            if not run:
-                return load_leaderboard(), "Run not found."
-            db.delete(run)
-            db.commit()
-            return load_leaderboard(), f"Run {run_id} deleted."
-        except Exception as e:
-            logger.error(f"delete_leaderboard_entry failed: {e}", exc_info=True)
-            return pd.DataFrame(), str(e)
+        exists = db.query(Run.id).filter(Run.id == run_id).first() is not None
+    if not exists:
+        return load_leaderboard(), "Run not found."
+    # Same path as the canonical bulk delete: halt+quiesce the thread, drop
+    # queued intent and clean in-memory state. A raw row delete raced a
+    # running writer into FK errors and leaked halt events.
+    return delete_runs(str(run_id))
 
 
 def delete_runs(run_ids_csv: str) -> tuple[pd.DataFrame, str]:
@@ -718,7 +718,12 @@ def delete_runs(run_ids_csv: str) -> tuple[pd.DataFrame, str]:
                     _pause_events.pop(rid, None)
             with _active_threads_lock:
                 for rid in ids:
-                    _active_threads.pop(rid, None)
+                    thread = _active_threads.get(rid)
+                    # A thread that survived the quiesce wait must keep its
+                    # registry entry: it still owns a run slot and the
+                    # "nothing is running" gate. Its own finally removes it.
+                    if thread is None or not getattr(thread, "is_alive", lambda: False)():
+                        _active_threads.pop(rid, None)
             for rid in ids:
                 clear_live_progress(rid)
                 clear_live_stats(rid)

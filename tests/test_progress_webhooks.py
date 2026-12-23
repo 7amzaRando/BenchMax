@@ -71,6 +71,20 @@ def _last(seen):
     return seen[-1][1]
 
 
+def test_progress_status_fires_matching_stage_once(deliveries):
+    """Lifecycle statuses flowing through _fire_progress also emit their
+    advertised stage event; "halted" is excluded because halt_run fires it
+    explicitly (the terminal progress fire would otherwise double-deliver)."""
+    seen, _ = deliveries
+    wh.register_webhook(URL, events=[
+        "run.started", "run.paused", "run.resumed", "run.queued", "run.halted"])
+    from backend.ops.lifecycle_common import _fire_progress
+    for status in ("running", "paused", "resumed", "queued", "halted"):
+        _fire_progress(7, status, model_name="m", benchmark_name="b")
+    assert [p["event"] for _url, p in seen] == [
+        "run.started", "run.paused", "run.resumed", "run.queued"]
+
+
 # ── subscription compatibility ────────────────────────────────────────
 
 def test_legacy_hook_gets_completion_only(deliveries):
