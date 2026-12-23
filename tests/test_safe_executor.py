@@ -42,16 +42,19 @@ class TestSafeHumanevalImport:
         with pytest.raises(ImportError, match="not allowed"):
             _safe_humaneval_import("subprocess")
 
-    def test_blocks_os_system(self):
-        """'os' is in the safe whitelist — only dangerous submodules blocked."""
-        mod = _safe_humaneval_import("os")
-        assert mod is not None
-        # os.system is not accessible since we only import the module
-        assert hasattr(mod, "path")
+    @pytest.mark.parametrize("name", ["os", "socket", "builtins"])
+    def test_blocks_capability_escapes(self, name):
+        """These re-grant what the stripped builtins remove (exec, system,
+        file/process access), so they are not importable in the HumanEval hook."""
+        with pytest.raises(ImportError, match="not allowed"):
+            _safe_humaneval_import(name)
 
     def test_fromlist_resolves_submodule(self):
-        mod = _safe_humaneval_import("os", fromlist=["path"])
+        mod = _safe_humaneval_import("collections", fromlist=["abc"])
         assert mod is not None
+
+    def test_allows_submodule_of_allowed_root(self):
+        assert _safe_humaneval_import("collections.abc") is not None
 
 
 # ── check_correctness_humaneval ────────────────────────────────────
