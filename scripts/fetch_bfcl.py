@@ -70,8 +70,10 @@ def download_bfcl():
                     if line.strip():
                         gt = json.loads(line)
                         gt_by_id[gt["id"]] = gt["ground_truth"]
-        except Exception:
-            pass
+        except Exception as e:
+            # Never write a dataset whose ground truth silently failed to
+            # download: every answer for this file would be an empty list.
+            raise SystemExit(f"Ground-truth download failed for {fname}: {e}")
 
     # Multi-turn ground truth: same URL pattern, but GT is list of str lists
     mt_gt_by_id = {}
@@ -84,8 +86,8 @@ def download_bfcl():
                     if line.strip():
                         gt = json.loads(line)
                         mt_gt_by_id[gt["id"]] = gt["ground_truth"]
-        except Exception:
-            pass
+        except Exception as e:
+            raise SystemExit(f"Multi-turn ground-truth download failed for {fname}: {e}")
 
     def _is_multi_turn(sample):
         sid = sample["id"]

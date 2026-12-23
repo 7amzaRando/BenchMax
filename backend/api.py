@@ -377,7 +377,7 @@ async def api_set_provider(body: ProviderBody):
     http(s) scheme), probed for reachability, and persisted; runs without
     an explicit api_url fall back to it. The api_key is probe-only."""
     try:
-        return await set_default_provider(body.url)
+        return await set_default_provider(body.url, api_key=body.api_key)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
 

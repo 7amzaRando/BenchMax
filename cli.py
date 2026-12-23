@@ -619,9 +619,13 @@ def cmd_maintenance_overview(args):
 
 def cmd_maintenance(args):
     body = {
-        "keep": args.keep, "confirm": bool(args.confirm),
+        "confirm": bool(args.confirm),
         "dry_run": not bool(args.confirm),
     }
+    # Omit keep unless given: the API applies the per-action default
+    # (prune_exports 50, prune_backups 1), which a hardcoded 50 overrode.
+    if args.keep is not None:
+        body["keep"] = args.keep
     with _client(args.server) as c:
         _out(_post(c, f"/api/maintenance/{args.action}", body))
 
@@ -1247,11 +1251,14 @@ examples:
     p.add_argument("--yes", action="store_true", help="Skip confirmation prompts")
     sub = p.add_subparsers(dest="command")
 
-    # Common parent so --json/--verbose/--yes work in any position
+    # Common parent so the global flags work in any position. SUPPRESS is
+    # load-bearing: a subparser default (False/None) would overwrite a value
+    # parsed before the subcommand ("benchmax --yes shutdown" used to prompt).
     common = argparse.ArgumentParser(add_help=False)
-    common.add_argument("--json", action="store_true")
-    common.add_argument("--verbose", action="store_true")
-    common.add_argument("--yes", action="store_true")
+    common.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+    common.add_argument("--verbose", action="store_true", default=argparse.SUPPRESS)
+    common.add_argument("--yes", action="store_true", default=argparse.SUPPRESS)
+    common.add_argument("--server", default=argparse.SUPPRESS)
 
     sub.add_parser("health", parents=[common], help="Check server status")
     sub.add_parser("shutdown", parents=[common], help="Stop the server")
@@ -1302,7 +1309,8 @@ examples:
     mn = sub.add_parser("maintenance", parents=[common], help="Preview or run a maintenance action")
     mn.add_argument("--action", required=True,
                     help="vacuum|prune_exports|prune_backups|hf_prune")
-    mn.add_argument("--keep", type=int, default=50)
+    mn.add_argument("--keep", type=int, default=None,
+                    help="Files to keep (default: the action's own default)")
     mn.add_argument("--confirm", action="store_true", help="Actually perform the action")
 
     # scheduled runs
