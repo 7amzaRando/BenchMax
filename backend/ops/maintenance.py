@@ -531,4 +531,13 @@ def run_maintenance(action: str, **kwargs) -> dict:
     if action not in _DISPATCH:
         raise ValueError(f"Unknown maintenance action: {action!r}")
     function, allowed = _DISPATCH[action]
+    if "confirm" in allowed:
+        # One contract for every action: dry_run always wins over confirm, and
+        # nothing destructive runs unless confirm=True AND dry_run=False. The
+        # old per-action mix deleted files with dry_run=True (prune_exports/
+        # prune_backups ignored it) while hf_prune previewed.
+        effective_dry = bool(kwargs.get("dry_run", True)) or not bool(kwargs.get("confirm", False))
+        kwargs["confirm"] = not effective_dry
+        if "dry_run" in allowed:
+            kwargs["dry_run"] = effective_dry
     return function(**{k: v for k, v in kwargs.items() if k in allowed})

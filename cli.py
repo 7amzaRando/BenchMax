@@ -215,7 +215,11 @@ def _get_saved_api_key() -> str:
 # ── HTTP helpers ─────────────────────────────────────────────────────────────
 
 def _client(base: str) -> httpx.Client:
-    return httpx.Client(base_url=base, timeout=60.0)
+    # A LAN-bound server gates every /api call behind a Bearer token; the CLI
+    # had no way to send one (the MCP server already honors BENCHMAX_TOKEN).
+    token = (os.environ.get("BENCHMAX_TOKEN") or "").strip()
+    headers = {"Authorization": f"Bearer {token}"} if token else None
+    return httpx.Client(base_url=base, timeout=60.0, headers=headers)
 
 
 _SENSITIVE_KEYS = ("api_key", "api-key", "token", "hf_token", "password")
@@ -321,8 +325,14 @@ def _trunc(s, maxlen=30):
 
 
 def _confirm(prompt, yes=False):
-    if yes or _json_mode:
+    if yes:
         return True
+    if _json_mode:
+        # --json selects the output format; it is not consent. Refuse instead
+        # of destroying data silently or blocking automation on stdin.
+        print(f"Refusing without confirmation: {prompt} Pass --yes to proceed.",
+              file=sys.stderr)
+        return False
     resp = input(f"{prompt} [y/N] ").strip().lower()
     return resp in ("y", "yes")
 
@@ -407,7 +417,12 @@ def _poll_batch(client, batch_id, *, interval=3.0):
     while True:
         s = _get(client, f"/api/batch/{batch_id}")
         rows = s.get("summary", [])
-        done = sum(1 for r in rows if r.get("Status") in ("COMPLETED", "FAILED"))
+        if not rows:
+            return s  # batch gone/empty: waiting forever helps nobody
+        # HALTED is terminal too: counting only COMPLETED/FAILED looped forever
+        # after a halt.
+        done = sum(1 for r in rows
+                   if r.get("Status") in ("COMPLETED", "FAILED", "HALTED"))
         total = len(rows)
         eta_str = ""
         if done > 0 and total > 0 and done < total:
@@ -1018,10 +1033,17 @@ def cmd_resume(args):
     saved = _load_config()
     body = {"api_url": args.api_url or saved.get("api_url", ""),
             "api_key": args.api_key or saved.get("api_key", ""),
-            "temperature": args.temperature, "max_tokens": args.max_tokens,
-            "system_prompt": args.system_prompt or "",
-            "notes": getattr(args, "notes", "") or "",
-            "stream_timeout": args.stream_timeout, "stream_retries": args.stream_retries}
+            "notes": getattr(args, "notes", "") or ""}
+    # Send only explicitly set overrides: the server keeps the run's stored
+    # values for omitted fields, so always sending defaults silently ignored
+    # the user's flags (and reset the stored system prompt to "").
+    for key, value in (("temperature", args.temperature),
+                       ("max_tokens", args.max_tokens),
+                       ("system_prompt", args.system_prompt),
+                       ("stream_timeout", args.stream_timeout),
+                       ("stream_retries", args.stream_retries)):
+        if value is not None and value != "":
+            body[key] = value
     pause = getattr(args, "pause_on_no_answer", None)
     if pause is not None:
         body["pause_on_no_answer"] = pause
