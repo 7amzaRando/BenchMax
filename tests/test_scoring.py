@@ -180,7 +180,28 @@ class TestScoreExact:
 
     def test_numeric_falls_back_when_answer_not_numeric(self):
         ok, _ = score_exact("Paris is the capital", "Paris", match="numeric")
-        assert ok is True
+        assert ok
+
+    def test_numeric_superseded_value_does_not_pass(self):
+        # Regression: the old matcher accepted ANY number in the response.
+        ok, _ = score_exact("I first thought 7, but the real answer is 9.", "7", match="numeric")
+        assert not ok
+        ok, _ = score_exact("I first thought 7, but the real answer is 9.", "9", match="numeric")
+        assert ok
+
+    def test_numeric_last_number_wins_without_marker(self):
+        ok, _ = score_exact("First 7, then corrected to 9", "9", match="numeric")
+        assert ok
+        ok, _ = score_exact("First 7, then corrected to 9", "7", match="numeric")
+        assert not ok
+
+    def test_numeric_multi_keeps_conjunction_anywhere(self):
+        ok, _ = score_exact_multi("A=6 then B=44", ["6", "44"], match="numeric")
+        assert ok
+
+    def test_numeric_multi_ignores_superseded_before_marker(self):
+        ok, _ = score_exact_multi("I first thought 7, but the answer is 9.", ["7"], match="numeric")
+        assert not ok
 
 
 # ── score_exact_multi ────────────────────────────────────────────

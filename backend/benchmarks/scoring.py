@@ -209,6 +209,44 @@ def _numbers_equal(a, b, tol: float = 1e-9) -> bool:
         return False
 
 
+_ANSWER_MARKER_RE = re.compile(
+    r'(?i)\b(?:final\s+answer|answer)\b\s*(?:is|are|was|=|:|-{1,2}>|\u2192)?'
+)
+
+
+def _final_answer_region(text: str) -> str | None:
+    """Text after the LAST explicit answer marker, or None when absent.
+
+    Markers: "Answer:", "the final answer is", "Answer ->". The last marker
+    wins so a restated conclusion supersedes earlier ones.
+    """
+    matches = list(_ANSWER_MARKER_RE.finditer(text))
+    return text[matches[-1].end():] if matches else None
+
+
+def _numeric_tokens(text: str, prefer_final: bool) -> List[str]:
+    """Number tokens to compare, bounded to the model's final answer if possible.
+
+    The old scorer accepted ANY number in the response, so a superseded
+    intermediate value ("I first thought 7, but the answer is 9") earned
+    credit for 7. Prefer the region after the last answer marker (and the
+    first number in it when the answer starts there). Without a usable
+    region, single-answer scoring falls back to the LAST number; multi-answer
+    scoring keeps every number because each required part may be stated
+    anywhere.
+    """
+    unwrapped = _unwrap_math(text)
+    region = _final_answer_region(unwrapped)
+    if region is not None:
+        numbers = _NUMBER_RE.findall(region)
+        if numbers and re.match(r'\s*-?\d', region):
+            numbers = numbers[:1]
+        if numbers:
+            return numbers
+    numbers = _NUMBER_RE.findall(unwrapped)
+    return numbers[-1:] if prefer_final and numbers else numbers
+
+
 def score_exact(response: str, answer: str, match: str = "strict") -> Tuple[bool, str]:
     if not response or not response.strip():
         return False, "Empty response"
@@ -217,7 +255,7 @@ def score_exact(response: str, answer: str, match: str = "strict") -> Tuple[bool
         if expected is None:
             # Ground truth isn't numeric — fall back to strict substring.
             return score_exact(response, answer, match="strict")
-        for tok in _NUMBER_RE.findall(_unwrap_math(response)):
+        for tok in _numeric_tokens(response, prefer_final=True):
             cand = _parse_number(tok)
             if cand is not None and _numbers_equal(cand, expected):
                 return True, ""
@@ -249,7 +287,21 @@ def score_exact_multi(response: str, answers: Sequence[str],
         return False, "No ground-truth answers configured"
     missing = []
     for part in parts:
-        ok, _ = score_exact(response, part, match=match)
+        if match == "numeric":
+            # Same final-answer bound as the single scorer, but keep every
+            # number in the region: each required part may appear anywhere.
+            expected = _parse_number(_unwrap_math(part))
+            ok = False
+            if expected is None:
+                ok, _ = score_exact(response, part, match="strict")
+            else:
+                for tok in _numeric_tokens(response, prefer_final=False):
+                    cand = _parse_number(tok)
+                    if cand is not None and _numbers_equal(cand, expected):
+                        ok = True
+                        break
+        else:
+            ok, _ = score_exact(response, part, match=match)
         if not ok:
             missing.append(part)
     if missing:
