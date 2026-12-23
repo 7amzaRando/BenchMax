@@ -62,7 +62,9 @@ try:
         _build_docker_cmd,
         _kill_container,
         _engine_wedge_suffix,
-        _docker_available as docker_daemon_running,
+        # Cached probe: `docker info` can take tens of seconds on a wedged
+        # host, and this is checked per sample (4 call sites).
+        is_docker_available_cached as docker_daemon_running,
     )
     DOCKER_AVAILABLE = True
 except ImportError:

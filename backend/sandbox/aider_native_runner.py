@@ -225,9 +225,9 @@ def run_exercise(sample: Dict[str, Any], params: Dict[str, Any],
                  timeout: float = DEFAULT_TIMEOUT) -> Dict[str, Any]:
     """Run one exercise through upstream's harness and return a result dict."""
     from backend.sandbox.docker_executor import (
-        egress_sidecar, is_docker_available, proxy_env)
+        egress_sidecar, is_docker_available_cached, proxy_env)
 
-    if not is_docker_available():
+    if not is_docker_available_cached():
         raise SandboxUnavailableError(
             "Docker daemon is not running; Aider Polyglot (Native) cannot run.")
     if not image_available():

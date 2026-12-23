@@ -81,8 +81,14 @@ def _swallow_io():
     sys.stdin = old_stdin
 
 
-class _TimeoutError(Exception):
-    pass
+class _TimeoutError(KeyboardInterrupt):
+    """Raised from the SIGALRM handler.
+
+    Subclasses KeyboardInterrupt because unittest treats ordinary Exceptions
+    as a test error and carries on with the one-shot alarm spent (the next
+    hanging test then had no timeout); unittest re-raises KeyboardInterrupt,
+    so the alarm always unwinds to the executor's ``except _TimeoutError``.
+    """
 
 
 def _timeout_handler(signum, frame):
@@ -343,13 +349,16 @@ def _execute_bigcodebench(config):
     try:
         full_code = code + "\n" + test_code
         with _swallow_io():
-            exec(compile(full_code, f"{module_name}.py", "exec"), new_module.__dict__)
-            sys.modules[module_name] = new_module
-            TestCases = getattr(new_module, "TestCases")
-            loader = unittest.TestLoader()
-            suite = loader.loadTestsFromTestCase(TestCases)
-            test_result = unittest.TestResult()
+            # One budget for candidate module-level code AND the suite: the
+            # exec used to sit outside the limit, so an import-level infinite
+            # loop ran to the outer Docker timeout.
             with _time_limit(timeout):
+                exec(compile(full_code, f"{module_name}.py", "exec"), new_module.__dict__)
+                sys.modules[module_name] = new_module
+                TestCases = getattr(new_module, "TestCases")
+                loader = unittest.TestLoader()
+                suite = loader.loadTestsFromTestCase(TestCases)
+                test_result = unittest.TestResult()
                 suite.run(test_result)
 
         issues = test_result.failures + test_result.errors
@@ -463,7 +472,10 @@ def _execute_livecodebench(config):
             safe_lcb_builtins["__import__"] = _safe_lcb_import
             full_code = _LCB_IMPORTS + "\n" + code
             exec_globals = {"__builtins__": safe_lcb_builtins}
-            exec(compile(full_code, "lcb_solution.py", "exec"), exec_globals)
+            # Module-level candidate code is bounded too (per-test limits
+            # below cannot protect against an import-level infinite loop).
+            with _time_limit(timeout):
+                exec(compile(full_code, "lcb_solution.py", "exec"), exec_globals)
 
             if re.search(r'\bclass\s+Solution\b', code):
                 sol = exec_globals.get("Solution")
@@ -498,7 +510,8 @@ def _execute_livecodebench(config):
             safe_lcb_builtins = {k: v for k, v in vars(builtins).items() if k not in _DENY_LCB}
             safe_lcb_builtins["__import__"] = _safe_lcb_import
             exec_globals = {"__builtins__": safe_lcb_builtins}
-            exec(compile(wrapped_code, "lcb_solution.py", "exec"), exec_globals)
+            with _time_limit(timeout):
+                exec(compile(wrapped_code, "lcb_solution.py", "exec"), exec_globals)
 
             if has_top_level_yield:
                 method = None

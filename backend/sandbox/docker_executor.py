@@ -298,6 +298,25 @@ def _engine_wedge_suffix(timeout: float = 30.0) -> str:
     )
 
 
+class DockerEngineLost(RuntimeError):
+    """The daemon/engine vanished mid-command (infrastructure, not a grade)."""
+
+
+# stderr shapes Docker CLI emits when the daemon dies between probe and run.
+_ENGINE_LOST_MARKERS = (
+    "cannot connect to the docker daemon",
+    "error during connect",
+    "is the docker daemon running",
+    "docker daemon is not running",
+    "open //./pipe/docker",
+)
+
+
+def _looks_like_engine_loss(stderr: str) -> bool:
+    low = (stderr or "").lower()
+    return any(marker in low for marker in _ENGINE_LOST_MARKERS)
+
+
 def _image_exists() -> bool:
     """Check if the benchmax-sandbox image exists locally.
 
@@ -625,6 +644,12 @@ def run_in_container(
                               exit_code=result.returncode)
 
         if result.returncode != 0:
+            if _looks_like_engine_loss(stderr):
+                # Infrastructure loss, not a wrong answer: safe_executor maps
+                # this to SandboxUnavailableError (skip), never correct=False.
+                raise DockerEngineLost(
+                    f"Docker daemon unavailable mid-command "
+                    f"(exit {result.returncode}): {stderr[:300]}")
             return _with_meta(
                 [f"failed: Docker exited with code {result.returncode}: {stderr[:300]}"],
                 elapsed=elapsed, stderr=stderr, exit_code=result.returncode)
@@ -637,6 +662,8 @@ def run_in_container(
         logger.warning("Docker container timed out after %.1fs", elapsed)
         _kill_container(name)
         return _with_meta(["timed out" + _engine_wedge_suffix()], elapsed=elapsed)
+    except DockerEngineLost:
+        raise
     except Exception as e:
         logger.warning("Docker execution failed: %s", e)
         return _with_meta([f"failed: {e}"])

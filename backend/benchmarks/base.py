@@ -357,6 +357,11 @@ class _RunContext:
                         "Docker recovered at sample %d/%d — re-running it.",
                         i + 1, len(self.dataset))
                     return "retry"
+                if self.is_halted():
+                    # The user halted during the restart wait: that is a halt,
+                    # not a Docker failure (it used to end the run FAILED with
+                    # termination_reason=docker_unavailable).
+                    return "halt"
                 return "give_up"
         else:
             self.docker_skip_streak = 0
@@ -1295,6 +1300,11 @@ class BaseBenchmark(ABC):
                         docker_action = ctx.handle_docker_skip(skip_reason, i)
                         if docker_action == "retry":
                             continue
+                        if docker_action == "halt":
+                            ctx.flush_batch(i)
+                            run.status = "HALTED"
+                            self.db.commit()
+                            return
                         docker_give_up = docker_action == "give_up"
 
                         result_record = self._result_to_record(

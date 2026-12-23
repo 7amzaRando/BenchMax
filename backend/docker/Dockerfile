@@ -117,7 +117,10 @@ RUN pip install --no-cache-dir \
 # them at test time. This is the set the dataset references (stopwords) plus
 # the tokenizer/tagger data common nltk helpers need -- deliberately not
 # nltk 'all', which is multiple GB.
-RUN python -c "import nltk; [nltk.download(p, download_dir='/usr/local/share/nltk_data', quiet=True) for p in ['stopwords','punkt','punkt_tab','wordnet','omw-1.4','averaged_perceptron_tagger','averaged_perceptron_tagger_eng','words']]"
+# nltk.download returns False instead of raising: fail the build loudly if a
+# network hiccup would otherwise ship an image missing corpora BigCodeBench
+# tasks need at grading time (grading is network-isolated).
+RUN python -c "import sys, nltk; pkgs=['stopwords','punkt','punkt_tab','wordnet','omw-1.4','averaged_perceptron_tagger','averaged_perceptron_tagger_eng','words']; missing=[p for p in pkgs if not nltk.download(p, download_dir='/usr/local/share/nltk_data', quiet=True)]; sys.exit(('nltk download failed: %s' % missing) if missing else 0)"
 
 ENV MPLBACKEND=Agg
 # Grading containers are read-only outside /workspace and /tmp. Point the
