@@ -130,7 +130,7 @@ class TestIsPublicHostname:
         from backend.ops.providers import _is_public_address
         for bad in ("100.100.100.200", "100.64.0.1", "192.168.1.5",
                     "127.0.0.1", "169.254.169.254", "::1", "fe80::1",
-                    "0.0.0.0", "2001:db8::1"):
+                    "0.0.0.0", "224.0.0.1", "2001:db8::1"):
             assert not _is_public_address(ipaddress.ip_address(bad)), bad
         for good in ("8.8.8.8", "1.1.1.1", "2606:4700::1111", "64:ff9b::1"):
             assert _is_public_address(ipaddress.ip_address(good)), good

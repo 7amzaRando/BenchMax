@@ -130,7 +130,7 @@ def _is_public_hostname(host: str) -> bool:
         return False
     # is_global also rejects CGNAT (100.64/10: Tailscale, cloud metadata) and
     # other non-global ranges that is_private alone misses.
-    return all(a.is_global for a in addrs)
+    return all(a.is_global and not a.is_multicast for a in addrs)
 
 
 def _load() -> list:

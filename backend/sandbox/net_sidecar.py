@@ -42,7 +42,7 @@ def is_public_address(addr) -> bool:
     is_global (not just not-is_private): CGNAT 100.64/10 covers Tailscale and
     cloud metadata endpoints, and NAT64 64:ff9b::/96 must stay reachable.
     """
-    return bool(addr.is_global)
+    return bool(addr.is_global and not addr.is_multicast)
 
 
 def resolve_public(host: str, port: int) -> Optional[Tuple[int, tuple]]:
