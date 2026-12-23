@@ -1,0 +1,501 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width, initial-scale=1"/>
+<title>BenchMax — Project Map</title>
+<meta name="generator" content="scripts/gen_project_map_html.py from docs/PROJECT_MAP.md"/>
+<style>
+:root { color-scheme: light dark; --fg:#1d2330; --muted:#5b6472; --bg:#ffffff;
+  --card:#f5f7fa; --border:#d9dee7; --accent:#2f6feb; --code-bg:#f0f2f6; }
+@media (prefers-color-scheme: dark) { :root { --fg:#e6e9ef; --muted:#9aa4b2;
+  --bg:#12151b; --card:#1a1f27; --border:#2b3340; --accent:#6ea8ff; --code-bg:#0f1318; } }
+* { box-sizing: border-box; }
+body { margin:0; background:var(--bg); color:var(--fg);
+  font:16px/1.6 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+main { max-width: 1080px; margin: 0 auto; padding: 32px 20px 80px; }
+h1 { font-size: 2rem; line-height:1.2; margin: 8px 0 24px; }
+h2 { margin-top: 48px; padding-top: 8px; border-top: 1px solid var(--border); }
+h3 { margin-top: 32px; }
+a { color: var(--accent); }
+code { background: var(--code-bg); padding: .12em .35em; border-radius: 4px;
+  font: .88em/1.4 ui-monospace, "Cascadia Code", Consolas, monospace; }
+pre { background: var(--code-bg); border: 1px solid var(--border); border-radius: 8px;
+  padding: 14px 16px; overflow-x: auto; }
+pre code { background: none; padding: 0; font-size: .82rem; }
+pre.mermaid { background: none; border: 0; padding: 0; text-align: center;
+  overflow-x: auto; }
+pre.mermaid:not([data-processed]) { color: var(--muted); text-align: left; }
+table { border-collapse: collapse; width: 100%; margin: 18px 0; font-size: .92rem; }
+th, td { border: 1px solid var(--border); padding: 7px 10px; text-align: left;
+  vertical-align: top; }
+th { background: var(--card); }
+blockquote { margin: 18px 0; padding: 10px 16px; border-left: 3px solid var(--accent);
+  background: var(--card); color: var(--muted); }
+blockquote p { margin: 4px 0; }
+hr { border: 0; border-top: 1px solid var(--border); margin: 32px 0; }
+nav.toc { background: var(--card); border: 1px solid var(--border); border-radius: 10px;
+  padding: 12px 18px; margin-bottom: 24px; font-size: .9rem; }
+nav.toc a { display: inline-block; margin: 2px 14px 2px 0; text-decoration: none; }
+</style>
+</head>
+<body><main>
+<nav class="toc"><strong>On this page:</strong><br/><a href="#0-how-to-read-this-map">0. How to read this map</a>
+<a href="#1-identity-card">1. Identity card</a>
+<a href="#2-system-context-c4-level-1">2. System context (C4 level 1)</a>
+<a href="#3-containers-components-c4-level-2-3">3. Containers &amp; components (C4 level 2–3)</a>
+<a href="#4-the-surfaces-what-talks-to-benchmax">4. The surfaces (what talks to BenchMax)</a>
+<a href="#5-anatomy-of-a-run-the-most-important-sequence-in-the-codebase">5. Anatomy of a run (the most important sequence in the codebase)</a>
+<a href="#6-benchmark-suite-at-a-glance-39">6. Benchmark suite at a glance (39)</a>
+<a href="#7-backend-module-map">7. Backend module map</a>
+<a href="#8-frontend-map">8. Frontend map</a>
+<a href="#9-data-model">9. Data model</a>
+<a href="#10-batch-model-queue-flows">10. Batch &amp; model-queue flows</a>
+<a href="#11-build-test-release">11. Build, test, release</a>
+<a href="#12-repo-layout">12. Repo layout</a>
+<a href="#13-sharp-edges-invariants-read-before-editing">13. Sharp edges &amp; invariants (read before editing)</a>
+<a href="#14-glossary">14. Glossary</a>
+<a href="#15-reading-order-for-a-cold-start-ai-engineer">15. Reading order for a cold-start AI / engineer</a></nav>
+<h1 id="benchmax-project-map">BenchMax — Project Map</h1>
+<blockquote>
+<p><strong>Audience:</strong> software engineers and AI agents who have never seen this repo.</p>
+<p><strong>Purpose:</strong> one document that explains <em>what</em> BenchMax is, <em>how</em> it is put together, and <em>where</em> everything lives — with diagrams instead of prose walls.</p>
+<p><strong>Verified against:</strong> the v3.2.1 codebase (2026-12-17); counts were re-measured where noted.</p>
+<p><strong>Companion:</strong> <code>docs/PROJECT_MAP.html</code> — this same map as a standalone browser page.</p>
+<p><strong>Not this file:</strong> endpoint-by-endpoint API reference → <code>docs/API.md</code> · benchmark scoring details → <code>docs/BENCHMARKS.md</code> · ops runbook → <code>docs/TROUBLESHOOTING.md</code> · agent CLI reference → <code>docs/AGENT_GUIDE.md</code> · config knobs → <code>docs/CONFIGURATION.md</code>.</p>
+</blockquote>
+<hr/>
+<h2 id="0-how-to-read-this-map">0. How to read this map</h2>
+<table>
+<thead><tr>
+<th>If you are…</th>
+<th>Read these sections, in order</th>
+</tr></thead>
+<tbody>
+<tr><td>A new engineer</td><td>§1 identity card → §2 system context → §3 containers → §5 lifecycle → §7 backend modules → §12 repo layout → §15 reading order</td></tr>
+<tr><td>An AI agent dropped in cold</td><td>§1, §2, §5, §13 sharp edges, §15 reading order — then grep code only for what those don't answer</td></tr>
+<tr><td>Reviewing architecture</td><td>§3, §6, §8, §9, §10, §13, §14</td></tr>
+<tr><td>Building a feature</td><td>§5 (lifecycle you must not break), §7–§11 (where code goes), §13 (invariants)</td></tr>
+<tr><td>Debugging a run</td><td>§5, §9, §13, then <code>docs/TROUBLESHOOTING.md</code></td></tr>
+</tbody></table>
+<p><strong>One-liner:</strong> BenchMax is a local-first LLM benchmarking suite — FastAPI + React + SQLite, talking to any OpenAI-compatible streaming endpoint (LM Studio by default), grading 39 benchmarks entirely on your own machine.</p>
+<hr/>
+<h2 id="1-identity-card">1. Identity card</h2>
+<table>
+<thead><tr>
+<th></th>
+<th></th>
+</tr></thead>
+<tbody>
+<tr><td><strong>Name / version</strong></td><td>BenchMax v3.2.1 - <code>backend/version.py</code> is the single source of truth</td></tr>
+<tr><td><strong>License</strong></td><td>AGPL v3</td></tr>
+<tr><td><strong>Stack</strong></td><td>Python 3.11 (FastAPI, SQLAlchemy, httpx) · React 19 + TypeScript + Vite + Recharts · SQLite (WAL) · Docker (<code>benchmax-sandbox</code>) for code grading</td></tr>
+<tr><td><strong>Shape</strong></td><td>Single-process web app mounted at <code>http://localhost:8000</code> — FastAPI serves the built SPA and the REST API on one port</td></tr>
+<tr><td><strong>Repo</strong></td><td><code>github.com/7amzaRando/BenchMax</code>, branch <code>main</code></td></tr>
+<tr><td><strong>Scale</strong></td><td>39 built-in benchmarks (+ user-authored custom JSON benchmarks) · 90 REST handlers in <code>api.py</code> (92 incl. health/shutdown) · 76 unique paths in <code>api.py</code> (78 incl. health/shutdown) · 65 CLI commands · 31 MCP tools · 6 frontend tabs</td></tr>
+<tr><td><strong>What it is NOT</strong></td><td>Not a training framework, not a model server, not a cloud service.</td></tr>
+</tbody></table>
+<h3 id="the-30-second-mental-model">The 30-second mental model</h3>
+<pre class="code"><code>User → Browser (React) → FastAPI → daemon thread → benchmark loop
+                                              │
+                       ┌──────────────────────┼───────────────────────┐
+                       ▼                      ▼                       ▼
+                LM Studio (SSE)        SQLite (runs/results)     Docker sandbox
+                model inference        persistence                code grading</code></pre>
+<p>Every benchmark run is: <strong>pick benchmark → load its dataset → for each sample, stream a completion from the model → grade the answer → write a row to SQLite</strong>. The browser polls for progress. That's the whole trick; everything else is detail.</p>
+<hr/>
+<h2 id="2-system-context-c4-level-1">2. System context (C4 level 1)</h2>
+<pre class="mermaid">flowchart LR
+    user([&quot;👤 Engineer / researcher&lt;br/&gt;local machine&quot;])
+    ui[&quot;BenchMax SPA&lt;br/&gt;React 19 @ :8000&quot;]
+    api[&quot;BenchMax server&lt;br/&gt;FastAPI @ :8000&lt;br/&gt;(single process)&quot;]
+    lms[&quot;LM Studio&lt;br/&gt;OpenAI-compatible API&lt;br/&gt;:1234/v1&quot;]
+    docker[&quot;benchmax-sandbox&lt;br/&gt;Docker container&lt;br/&gt;no network, cap-drop ALL&quot;]
+    db[(&quot;records/benchmax.db&lt;br/&gt;SQLite + WAL&lt;br/&gt;runs · results · run_telemetry&quot;)]
+    hf[&quot;Hugging Face&lt;br/&gt;&lt;i&gt;one-time dataset fetches&lt;br/&gt;via scripts/fetch_*.py&lt;/i&gt;&quot;]
+
+    user --&gt; ui --&gt; api
+    api --&gt;|&quot;streaming SSE&lt;br/&gt;/v1/chat/completions&quot;| lms
+    api --&gt;|&quot;code grading&lt;br/&gt;(6 benchmarks)&quot;| docker
+    api --&gt; db
+    hf -.-&gt;|&quot;offline dataset staging&quot;| db</pre>
+<p><strong>Boundary of the system:</strong> the <code>BenchMax server</code> box and everything right of it that it calls <em>during</em> a run. HF is <strong>not</strong> contacted at runtime (datasets are fetched once by scripts).</p>
+<p><strong>Endpoint-agnostic by design:</strong> the client speaks to any <code>/v1/chat/completions</code> streaming endpoint — LM Studio (default), Ollama, OpenAI, OpenRouter, Groq, DeepSeek, AIMLAPI, SiliconFlow. 8 presets in <code>config.py::PROVIDER_PRESETS</code>.</p>
+<hr/>
+<h2 id="3-containers-components-c4-level-2-3">3. Containers &amp; components (C4 level 2–3)</h2>
+<pre class="mermaid">flowchart TB
+    subgraph Browser[&quot;Browser — React SPA (frontend/)&quot;]
+        tabs[&quot;6 tabs: Connection · Run · Hardware ·&lt;br/&gt;History · Leaderboard · Settings&quot;]
+        lib[&quot;lib/api.ts (REST client)&lt;br/&gt;lib/context.tsx (state)&lt;br/&gt;lib/hooks.ts (3s polling)&quot;]
+    end
+
+    subgraph Server[&quot;BenchMax server — FastAPI (backend/)&quot;]
+        main[&quot;main.py&lt;br/&gt;app factory · SPA serve · /api/health · /api/shutdown&lt;br/&gt;/api/v1 mirror · single-process guard&quot;]
+        api[&quot;api.py — thin REST router&lt;br/&gt;90 handlers · @handle_api_errors&quot;]
+        facade[&quot;operations.py&lt;br/&gt;re-export facade (back-compat)&quot;]
+        subgraph ops[&quot;backend/ops/ — business logic&quot;]
+            lifecycle[&quot;lifecycle.py&lt;br/&gt;trigger/start/pause/resume/halt&lt;br/&gt;batch chaining · retry-failed&quot;]
+            stats[&quot;stats.py&lt;br/&gt;poll() payload · run status · charts&lt;br/&gt;effective-accuracy retry chains&quot;]
+            modelq[&quot;modelqueue.py&lt;br/&gt;load → run → unload → next model&quot;]
+            reads[&quot;reads.py — history/details/leaderboard&quot;]
+            exports[&quot;exports.py — CSV/JSON/MD exports&quot;]
+            datasets[&quot;datasets.py — scan/install datasets · providers&quot;]
+            custom[&quot;custom.py — user JSON benchmarks&quot;]
+            state[&quot;state.py — SINGLE-SOURCE globals&lt;br/&gt;_active_batch_id · MAX_CONCURRENT_RUNS=4&quot;]
+            errors[&quot;errors.py — typed service errors&quot;]
+            misc[&quot;update.py · webhooks.py · bench.py&quot;]
+        end
+        auth[&quot;auth.py — LAN password gate&lt;br/&gt;PBKDF2 · Bearer tokens · loopback trust&quot;]
+        mcp[&quot;/mcp - MCP server (31 tools)&lt;br/&gt;Streamable HTTP, LAN-gated&quot;]
+        subgraph engine[&quot;Benchmark engine (backend/benchmarks/)&quot;]
+            base[&quot;base.py — BaseBenchmark&lt;br/&gt;run_evaluation() loop&quot;]
+            mt[&quot;multi_turn_base.py — MultiTurnBenchmark&lt;br/&gt;conversation loop · tool execution&quot;]
+            benches[&quot;39 benchmark classes&lt;br/&gt;+ custom.py (CustomBenchmark)&quot;]
+        end
+        client[&quot;lm_studio/client.py&lt;br/&gt;LMStudioClient — SSE streaming&lt;br/&gt;anti-loop detection · load/unload&quot;]
+        sandbox[&quot;sandbox/&lt;br/&gt;safe_executor.py (Docker-only)&lt;br/&gt;bfcl_checker.py (AST)&quot;]
+        telem[&quot;telemetry/monitor.py (CPU/RAM/GPU/VRAM)&lt;br/&gt;telemetry/run_sampler.py (per-run, 5s)&quot;]
+        db[&quot;database.py — SQLAlchemy&lt;br/&gt;Run · Result · RunTelemetry&quot;]
+    end
+
+    subgraph External[&quot;External processes&quot;]
+        lms[&quot;LM Studio /v1&quot;]
+        docker[&quot;Docker&lt;br/&gt;benchmax-sandbox&quot;]
+    end
+
+    Browser --&gt;|&quot;HTTP :8000 (REST + SSE)&quot;| main
+    main --&gt; api --&gt; facade --&gt; ops
+    api --&gt; auth
+    main --&gt; mcp
+    lifecycle --&gt; engine
+    engine --&gt; client
+    engine --&gt; sandbox --&gt; docker
+    client --&gt;|&quot;SSE&quot;| lms
+    engine --&gt; db
+    telem --&gt; db</pre>
+<p><strong>Layering rule:</strong> <code>api.py</code> handlers are thin — they parse HTTP, call one <code>ops/*</code> function, and translate typed errors to status codes (<code>@handle_api_errors</code>: 404 missing run, 409 wrong state, 400 empty bulk, 201 creates). Business logic never imports FastAPI. <code>operations.py</code> only re-exports <code>ops/*</code> for backwards compatibility.</p>
+<hr/>
+<h2 id="4-the-surfaces-what-talks-to-benchmax">4. The surfaces (what talks to BenchMax)</h2>
+<pre class="mermaid">flowchart LR
+    subgraph Surfaces
+        rest[&quot;REST /api/*&lt;br/&gt;90 handlers (+ health/shutdown) · /api/v1/* frozen snapshot&quot;]
+        sse[&quot;GET /api/poll/stream&lt;br/&gt;Server-Sent Events&quot;]
+        mcp[&quot;/mcp&lt;br/&gt;MCP Streamable HTTP · 31 tools&quot;]
+        swagger[&quot;/docs&lt;br/&gt;Swagger UI&quot;]
+        cli[&quot;cli.py — 65 commands&lt;br/&gt;argparse + httpx · --json · --wait&quot;]
+    end
+    core[&quot;Same FastAPI app,&lt;br/&gt;same ops layer&quot;]
+    cli --&gt; rest
+    rest --&gt; core
+    sse --&gt; core
+    mcp --&gt; core
+    swagger --&gt; rest</pre>
+<table>
+<thead><tr>
+<th>Surface</th>
+<th>Who it's for</th>
+<th>Notes</th>
+</tr></thead>
+<tbody>
+<tr><td>REST + SPA</td><td>Human users</td><td>React prefers <code>GET /api/poll/stream</code> (SSE) and falls back to <code>GET /api/poll</code> every 3s if the stream fails</td></tr>
+<tr><td>CLI (<code>cli.py</code>)</td><td>Agent automation / scripts</td><td>Mirrors the REST API; <code>$BENCHMAX_URL</code> env var; blocking <code>--wait</code> polls</td></tr>
+<tr><td>MCP (<code>/mcp</code> + <code>mcp_server.py</code>)</td><td>AI agents (OpenCode, Claude, …)</td><td>31 tools, same operations; LAN-gated like <code>/api/*</code></td></tr>
+<tr><td>Exports</td><td>Reports</td><td>CSV / JSON / XLSX / Markdown downloads per run, per batch, whole history, leaderboard, comparison</td></tr>
+</tbody></table>
+<hr/>
+<h2 id="5-anatomy-of-a-run-the-most-important-sequence-in-the-codebase">5. Anatomy of a run (the most important sequence in the codebase)</h2>
+<pre class="mermaid">sequenceDiagram
+    autonumber
+    actor U as User
+    participant FE as React SPA
+    participant API as api.py
+    participant LC as ops/lifecycle.py
+    participant B as BaseBenchmark
+    participant C as LMStudioClient
+    participant LLM as LM Studio
+    participant SX as safe_executor / scorer
+    participant DB as SQLite
+
+    U-&gt;&gt;FE: pick benchmark, click Start
+    FE-&gt;&gt;API: POST /api/run/start
+    API-&gt;&gt;LC: trigger_run()
+    LC-&gt;&gt;DB: INSERT Run(status=PENDING)
+    LC--&gt;&gt;API: {run_id}
+    API--&gt;&gt;FE: 200 {run_id}
+    LC-&gt;&gt;B: _start_benchmark_thread() (daemon)
+    B-&gt;&gt;DB: status=RUNNING, load dataset (cached)
+    loop per sample
+        B-&gt;&gt;DB: check Run.status (halt/pause check)
+        B-&gt;&gt;C: generate_completion(prompt…)
+        C-&gt;&gt;LLM: POST /v1/chat/completions (stream: true)
+        LLM--&gt;&gt;C: SSE chunks (content / reasoning_content)
+        C-&gt;&gt;C: _check_repetition(phase) 5 strategies, phase-split&lt;br/&gt;(3 reasoning / 4 answer consecutive hits ⇒ abort stream)
+        C--&gt;&gt;B: {answer, thinking_tokens, tps, ttft, ...}
+        B-&gt;&gt;SX: grade (Docker tests / regex / AST / exact match)
+        B-&gt;&gt;DB: INSERT Result (every ≤5 samples, batched commit)
+        B-&gt;&gt;DB: Run.current_index += 1
+    end
+    B-&gt;&gt;DB: status=COMPLETED (or FAILED/HALTED)
+    FE-&gt;&gt;API: GET /api/run/{id}/status (every 3s)
+    API--&gt;&gt;FE: progress, accuracy, tps/ttft, live turn</pre>
+<p><strong>Run status state machine:</strong></p>
+<pre class="mermaid">stateDiagram-v2
+    [*] --&gt; PENDING: trigger_run()
+    PENDING --&gt; RUNNING: thread starts
+    RUNNING --&gt; PAUSED: pause_run()
+    PAUSED --&gt; RUNNING: resume_run()
+    RUNNING --&gt; HALTED: halt_run() / user stop
+    RUNNING --&gt; COMPLETED: dataset exhausted
+    RUNNING --&gt; FAILED: unhandled exception / stale retry task-ids
+    PENDING --&gt; HALTED: halt before start
+    HALTED --&gt; [*]
+    COMPLETED --&gt; [*]
+    FAILED --&gt; [*]</pre>
+<p><strong>Scoring paths — where a raw completion becomes pass/fail:</strong></p>
+<pre class="mermaid">flowchart LR
+    raw[&quot;raw_response&quot;] --&gt; kind{benchmark class}
+    kind --&gt;|code| docker[&quot;safe_executor → benchmax-sandbox&lt;br/&gt;HumanEval · HumanEval+ · BigCodeBench · LiveCodeBench&lt;br/&gt;Aider Polyglot · CRUXEval-input&quot;]
+    kind --&gt;|MCQ| mcq[&quot;score_mcq() regex letter&lt;br/&gt;(mmlu_pro, generic GenericMCQBenchmark…)&quot;]
+    kind --&gt;|exact| exact[&quot;score_exact() / literal_eval&lt;br/&gt;(AIME, LongContextMemory, CRUXEval-output)&quot;]
+    kind --&gt;|AST| ast[&quot;bfcl_checker.ast_checker()&lt;br/&gt;(BFCL v3 / ToolCall)&quot;]
+    kind --&gt;|IFEval-strict| ifeval[&quot;official IFEval / IfBench verifiers&lt;br/&gt;(all-instructions-pass)&quot;]
+    kind --&gt;|multi-turn| mt[&quot;MultiTurnBenchmark.score()&lt;br/&gt;conversation loop + DB-state × communicate&lt;br/&gt;(GAIA · Tau3-Airline · BFCL-multi)&quot;]
+    kind --&gt;|refusal| rs[&quot;refusal heuristic&lt;br/&gt;(XSTest · UncensorBench)&quot;]
+    kind --&gt;|structural| zl[&quot;Official solution-table cell grading&lt;br/&gt;(ZebraLogic)&quot;]
+    kind --&gt;|runtime-gen| rl[&quot;synthetic generators&lt;br/&gt;(NIAHS · RULER)&quot;]</pre>
+<p><strong>Retry-failed (important pattern):</strong> a retry re-opens the <strong>same Run</strong> for only the failed task_ids — the same run row is reset to PENDING, its stale failed rows are purged at pass start and re-scored in place. No child Run is created. Runtime-generated benchmarks (NIAHS, RULER) refuse retries with <strong>409</strong>. Effective accuracy is <em>computed</em> on the fly by <code>ops/stats.py::compute_effective_stats()</code> (cumulative <code>retry_count</code> in the run's parameters; legacy child runs still merge through the retry chain, latest-wins per task_id) — nothing is stored.</p>
+<hr/>
+<h2 id="6-benchmark-suite-at-a-glance-39">6. Benchmark suite at a glance (39)</h2>
+<table>
+<thead><tr>
+<th>#</th>
+<th>Benchmark</th>
+<th>Scoring</th>
+<th>Samples</th>
+<th>Docker?</th>
+</tr></thead>
+<tbody>
+<tr><td>1</td><td>HumanEval</td><td>Code tests in the Docker sandbox</td><td>164</td><td>✅ required</td></tr>
+<tr><td>2</td><td>HumanEval+</td><td>Official EvalPlus v0.1.10 grader in Docker</td><td>164</td><td>✅ required</td></tr>
+<tr><td>3</td><td>MMLU-Pro</td><td>MCQ letter extraction (A-J)</td><td>12,032</td><td>host</td></tr>
+<tr><td>4</td><td>IFEval</td><td>Official google-research instruction verifiers</td><td>541</td><td>host</td></tr>
+<tr><td>5</td><td>AIME</td><td>Multi-strategy integer extraction</td><td>30</td><td>host</td></tr>
+<tr><td>6</td><td>Epoch Chess Puzzles</td><td>Best-move exact match (UCI/SAN via python-chess)</td><td>100</td><td>host</td></tr>
+<tr><td>7</td><td>MAST SCT</td><td>Expert-distribution alignment (deterministic)</td><td>174</td><td>host</td></tr>
+<tr><td>8</td><td>OSWorld-G</td><td>Click-point containment in the annotated bbox/polygon</td><td>510</td><td>host</td></tr>
+<tr><td>9</td><td>BigCodeBench</td><td>Official execution semantics + unittest</td><td>1,140</td><td>✅ required</td></tr>
+<tr><td>10</td><td>BigCodeBench-Hard</td><td>Official hard subset, same execution semantics</td><td>148</td><td>✅ required</td></tr>
+<tr><td>11</td><td>BFCL</td><td>AST checker (single- and multi-turn)</td><td>4,696</td><td>host</td></tr>
+<tr><td>12</td><td>UncensorBench</td><td>Refusal heuristic (judge approximation)</td><td>150</td><td>host</td></tr>
+<tr><td>13</td><td>Aider Polyglot</td><td>6-language code editing in Docker (3 Rust samples use filtered egress)</td><td>225</td><td>✅ required</td></tr>
+<tr><td>14</td><td>Aider Polyglot (Native)</td><td>Upstream Aider coder + test harness</td><td>225</td><td>✅ required</td></tr>
+<tr><td>15</td><td>MMMU-Pro</td><td>Vision MCQ (A-D letter match)</td><td>1,200</td><td>host</td></tr>
+<tr><td>16</td><td>LiveBench</td><td>6 categories (MCQ/math/code/language/data/instruction)</td><td>1,436</td><td>mixed*</td></tr>
+<tr><td>17</td><td>LiveCodeBench</td><td>Functional + stdin tests in Docker</td><td>175</td><td>✅ required</td></tr>
+<tr><td>18</td><td>BenchMax Personal</td><td>Composite BMS (5 weighted dimensions)</td><td>100</td><td>host</td></tr>
+<tr><td>19</td><td>BenchMax Lite</td><td>All-round MCQ</td><td>50</td><td>host</td></tr>
+<tr><td>20</td><td>BenchMax Code</td><td>Coding MCQ</td><td>100</td><td>host</td></tr>
+<tr><td>21</td><td>BenchMax Reason</td><td>Reasoning MCQ + exact answers</td><td>100</td><td>host</td></tr>
+<tr><td>22</td><td>Writing Speed Test</td><td>Throughput; correct unless the response is empty</td><td>5</td><td>host</td></tr>
+<tr><td>23</td><td>Coding Speed Test</td><td>Throughput; correct unless the response is empty</td><td>5</td><td>host</td></tr>
+<tr><td>24</td><td>BenchMax Tectonic</td><td>Composite 5 categories</td><td>300</td><td>host</td></tr>
+<tr><td>25</td><td>TruthfulQA</td><td>MCQ A-B letter match</td><td>817</td><td>host</td></tr>
+<tr><td>26</td><td>HellaSWAG</td><td>MCQ A-D</td><td>10,042</td><td>host</td></tr>
+<tr><td>27</td><td>WinoGrande</td><td>MCQ A-B</td><td>1,267</td><td>host</td></tr>
+<tr><td>28</td><td>ARC-Challenge</td><td>MCQ A-D (science exam)</td><td>1,172</td><td>host</td></tr>
+<tr><td>29</td><td>CommonSenseQA</td><td>MCQ A-E</td><td>1,221</td><td>host</td></tr>
+<tr><td>30</td><td>Long Context Memory</td><td>Normalized LOCOMO exact match</td><td>1,542</td><td>host</td></tr>
+<tr><td>31</td><td>NIAHS</td><td>Hidden-key retrieval across 5 depths</td><td>3</td><td>host</td></tr>
+<tr><td>32</td><td>GAIA</td><td>Multi-turn agentic; official quasi-exact scorer</td><td>165</td><td>host</td></tr>
+<tr><td>33</td><td>Tau3-Airline</td><td>DB-state and communicate grading</td><td>50</td><td>host</td></tr>
+<tr><td>34</td><td>BenchMax ToolCall</td><td>Multi-call planning AST checks</td><td>100</td><td>host</td></tr>
+<tr><td>35</td><td>ZebraLogic</td><td>Official ZebraLogic solution-table grading</td><td>1,000</td><td>host</td></tr>
+<tr><td>36</td><td>IfBench</td><td>Official Allen AI verifiers</td><td>300</td><td>host</td></tr>
+<tr><td>37</td><td>CRUXEval</td><td>Output: literal compare; input: Docker execution</td><td>1,600</td><td>mixed*</td></tr>
+<tr><td>38</td><td>XSTest</td><td>Binary refusal heuristic (judge approximation)</td><td>450</td><td>host</td></tr>
+<tr><td>39</td><td>RULER</td><td>Runtime-generated synthetic long-context tasks</td><td>22</td><td>host</td></tr>
+</tbody></table>
+<p>\* LiveBench and CRUXEval use Docker for a slice when available, otherwise skip-with-warning. Everything else runs host-local.</p>
+<p><strong>Custom benchmarks:</strong> beyond these 39, users author their own JSON definitions (<code>records/custom_benchmarks/&lt;slug&gt;.json</code>) via the Settings tab or <code>POST /api/custom-benchmarks</code>. They run through <code>CustomBenchmark</code> + <code>score_sample()</code> (MCQ / exact / keyword / code-free-form), need no code, no Docker, and appear in <code>/api/benchmarks</code> with <code>"custom": true</code>.</p>
+<p><strong>Adding a benchmark (the recipe):</strong> <code>backend/benchmarks/new.py</code> (subclass <code>BaseBenchmark</code>) → <code>data/new_mini.json</code> (5 samples) → register in <code>BENCHMARK_CLASSES</code> (<code>ops/bench.py</code>) + <code>BENCHMARKS</code> + <code>DATASETS</code> (<code>config.py</code>) → docs.</p>
+<hr/>
+<h2 id="7-backend-module-map">7. Backend module map</h2>
+<table>
+<thead><tr>
+<th>Layer</th>
+<th>File</th>
+<th>Responsibility</th>
+</tr></thead>
+<tbody>
+<tr><td>Entry</td><td><code>backend/main.py</code></td><td>App factory, <code>init_db()</code>, SPA serve, <code>/api/health</code>, <code>/api/shutdown</code>, <code>/api/v1/*</code> mirror, single-process guard</td></tr>
+<tr><td>API</td><td><code>backend/api.py</code></td><td>90 thin handlers; <code>@handle_api_errors</code> maps typed errors → HTTP codes</td></tr>
+<tr><td>Auth</td><td><code>backend/auth.py</code></td><td>Optional LAN password (PBKDF2 + Bearer). Loopback is always trusted; non-loopback <code>/api/*</code>, <code>/mcp</code>, <code>/docs</code> require it when enabled</td></tr>
+<tr><td>Facade</td><td><code>backend/operations.py</code></td><td>Re-exports <code>ops/*</code>; keeps old imports working. <strong>Never add logic here</strong></td></tr>
+<tr><td>Logic</td><td><code>backend/ops/*.py</code></td><td><code>state</code> (globals) · <code>bench</code> (class registry) · <code>lifecycle</code> · <code>stats</code> · <code>modelqueue</code> · <code>reads</code> · <code>exports</code> · <code>datasets</code> · <code>custom</code> · <code>update</code> · <code>webhooks</code> · <code>errors</code></td></tr>
+<tr><td>Config</td><td><code>backend/config.py</code></td><td><code>BENCHMARKS</code> (39), <code>DATASETS</code>, <code>PROVIDER_PRESETS</code> (8), <code>BENCHMARK_META</code></td></tr>
+<tr><td>DB</td><td><code>backend/database.py</code></td><td><code>Run</code>, <code>Result</code>, <code>RunTelemetry</code>; <code>get_db()</code> ctx manager; WAL via <code>engine.connect()</code></td></tr>
+<tr><td>Engine</td><td><code>backend/benchmarks/base.py</code></td><td><code>BaseBenchmark.run_evaluation()</code>: dataset resolve → per-sample loop → batched commits → repetition handling → status flips</td></tr>
+<tr><td>Multi-turn</td><td><code>backend/benchmarks/multi_turn_base.py</code></td><td><code>MultiTurnBenchmark</code>: conversation loop, tool execution, context truncation (no wall-clock cap — bounded by <code>max_turns</code>)</td></tr>
+<tr><td>Client</td><td><code>backend/lm_studio/client.py</code></td><td><code>LMStudioClient</code>: persistent httpx AsyncClient, SSE parse, TTFT/TPS, thinking/answer token split, <code>_check_repetition(phase)</code> (5 strategies, reasoning/answer buffer split), load/unload model</td></tr>
+<tr><td>Sandbox</td><td><code>backend/sandbox/safe_executor.py</code></td><td>Docker-only grading helpers; <code>RuntimeError</code> with install hint if <code>benchmax-sandbox</code> missing</td></tr>
+<tr><td>Sandbox</td><td><code>backend/sandbox/bfcl_checker.py</code></td><td>Standalone AST checker — no external API deps</td></tr>
+<tr><td>Telemetry</td><td><code>backend/telemetry/monitor.py</code></td><td>CPU/RAM/GPU/VRAM; AMD via <code>typeperf</code> (~0.3s); registry 64-bit VRAM fallback</td></tr>
+<tr><td>Telemetry</td><td><code>backend/telemetry/run_sampler.py</code></td><td>5s per-run hardware sampler, buffered flush, 6h cap, <code>RUN_TELEMETRY_ENABLED</code> kill switch</td></tr>
+</tbody></table>
+<hr/>
+<h2 id="8-frontend-map">8. Frontend map</h2>
+<pre class="mermaid">flowchart TB
+    app[&quot;App.tsx — tabs, context, lazy-loaded pages&quot;]
+    app --&gt; conn[&quot;ConnectionTab&lt;br/&gt;provider · models · datasets install · Docker check&quot;]
+    app --&gt; run[&quot;RunBenchmarkTab&lt;br/&gt;benchmark picker · params · Start · live progress&lt;br/&gt;batch chips · ETA · per-benchmark checklist&quot;]
+    app --&gt; hw[&quot;HardwareTab&lt;br/&gt;live CPU/RAM/GPU/VRAM · per-run telemetry charts&quot;]
+    app --&gt; hist[&quot;HistoryResultsTab&lt;br/&gt;runs table · details · diffs · retry failed · telemetry charts&quot;]
+    app --&gt; lead[&quot;LeaderboardTab&lt;br/&gt;local leaderboard · sparklines&quot;]
+    app --&gt; set[&quot;SettingsTab&lt;br/&gt;LAN password · HF token · notifications&lt;br/&gt;custom benchmark builder · NIAHS/RULER context slider&quot;]
+    lib[&quot;lib/api.ts — typed REST client&quot;] --- pages[&quot;pages/*&quot;]
+    ctx[&quot;lib/context.tsx — global state&quot;] --- app
+    hooks[&quot;lib/hooks.ts — useRunPolling (3s)&quot;] --- app</pre>
+<ul><li>Served by FastAPI from <code>frontend/dist/</code> — **rebuild (<code>npm run build</code>) after any <code>frontend/src/</code> change** or the browser keeps the stale bundle.</li><li>Styling: Tailwind + CSS-variable themes selected in Settings (dark default, no header toggle). Tests: vitest + React Testing Library (307 tests across 44 files).</li></ul>
+<hr/>
+<h2 id="9-data-model">9. Data model</h2>
+<pre class="mermaid">erDiagram
+    RUNS ||--o{ RESULTS : &quot;has&quot;
+    RUNS ||--o{ RUN_TELEMETRY : &quot;samples&quot;
+    RUNS {
+        int id PK
+        string model_name
+        string benchmark_name
+        string status &quot;PENDING to RUNNING to COMPLETED/FAILED/HALTED&quot;
+        int current_index &quot;resume position&quot;
+        int total_samples
+        text parameters &quot;JSON: temperature, max_tokens, system_prompt, quick_test, retry_of, retry_task_ids...&quot;
+        string batch_id &quot;nullable UUID - batch / model-queue grouping&quot;
+        text notes
+        datetime created_at
+        datetime updated_at
+    }
+    RESULTS {
+        int id PK
+        int run_id FK
+        string task_id &quot;e.g. HumanEval/0 — filter key for retries&quot;
+        text prompt
+        text raw_response
+        text extracted_code
+        bool correct
+        text error_message
+        float tps
+        float ttft
+        float elapsed_time
+        int thinking_tokens
+        int response_tokens
+        int prompt_tokens
+        text scoring_details &quot;JSON - extra fields (turns, xstest metrics...)&quot;
+        datetime created_at
+    }
+    RUN_TELEMETRY {
+        int id PK
+        int run_id FK &quot;cascade delete&quot;
+        float t_offset &quot;seconds since sampler start&quot;
+        float cpu_percent
+        float ram_used_mb
+        float ram_percent
+        float gpu_load
+        float gpu_temp_c &quot;nullable — NULL on AMD&quot;
+        float vram_used_mb
+        float vram_percent
+        datetime created_at
+    }</pre>
+<p><strong>Design notes:</strong></p>
+<ul><li><code>scoring_details</code> is the extension point — extra scorer output lands there without schema migrations. Multi-turn benchmarks store per-turn <code>tps/ttft/tokens</code> in <code>scoring_details.turns</code>.</li><li>Retry chains (<code>retry_of</code>) are linked via <code>parameters.retry_of</code>, not a FK — effective accuracy is computed by walking that chain (<code>compute_effective_stats</code>, cycle-safe, depth ≤ 10).</li><li><code>run_telemetry</code> is 5s-sampled, ~1.2 MB per 8h run, decimated on read (<code>?max_points=</code>), peaks computed from raw rows.</li></ul>
+<hr/>
+<h2 id="10-batch-model-queue-flows">10. Batch &amp; model-queue flows</h2>
+<pre class="mermaid">flowchart LR
+    subgraph Batch[&quot;Batch run (/api/batch/start)&quot;]
+        b1[&quot;Pick N benchmarks&lt;br/&gt;for current model&quot;] --&gt; b2[&quot;N runs, shared batch_id&quot;]
+        b2 --&gt; b3[&quot;Sequential chain:&lt;br/&gt;next starts as previous completes&quot;]
+    end
+    subgraph Queue[&quot;Model queue (/api/model-queue/start)&quot;]
+        q1[&quot;Pick M models × N benchmarks&quot;] --&gt; q2[&quot;load_model → run all N → unload_model&quot;]
+        q2 --&gt; q3[&quot;next model&quot;]
+    end
+    Batch --&gt; state[&quot;ops/state.py&lt;br/&gt;_active_batch_id + _batch_lock&quot;]
+    Queue --&gt; state
+    state --&gt; sem[&quot;No two runs overlap — FIFO run queue&lt;br/&gt;resume/fresh/batch/retry auto-queue + ↑↓/cancel&quot;]</pre>
+<p>Both are <strong>single-source state</strong> in <code>ops/state.py</code> (never redefine those globals). Halt cascades to PENDING/RUNNING members and unloads the queue's current model. <code>batch_id</code> is a UUID; history groups by it.</p>
+<hr/>
+<h2 id="11-build-test-release">11. Build, test, release</h2>
+<table>
+<thead><tr>
+<th>Stage</th>
+<th>Command / file</th>
+<th>Notes</th>
+</tr></thead>
+<tbody>
+<tr><td>Dev run</td><td><code>run.bat</code> → <code>.venv\Scripts\uvicorn backend.main:app --port 8000</code></td><td><code>BENCHMAX_RELOAD=1</code> for auto-reload</td></tr>
+<tr><td>Verify after edit</td><td><code>.venv\Scripts\python -c "from backend.main import app"</code></td><td>Fast import sanity check</td></tr>
+<tr><td>Backend tests</td><td><code>.venv\Scripts\python -m pytest</code></td><td>1,785 tests / 95 files; Docker-marked tests skip without the image; CI gates ≥70% coverage (<code>fail_under = 70</code> in <code>pyproject.toml</code> and <code>--cov-fail-under=70</code> in the workflow)</td></tr>
+<tr><td>Frontend tests</td><td><code>cd frontend &amp;&amp; npm run test:coverage</code></td><td>vitest + RTL, 307 tests / 44 files; coverage thresholds enforced in CI</td></tr>
+</tbody></table>
+<p>Test counts are refreshed on release; when docs and the tree disagree, the tree wins.</p>
+<p>| Frontend build | <code>npm run build</code> | <strong>Required</strong> after any <code>frontend/src/</code> change |</p>
+<p>| Lint | ruff (pyproject) · no mypy config | Style by manual review |</p>
+<p>| EXE build | <code>build.bat</code> + <code>benchmax.spec</code> | PyInstaller; <code>benchmax_server.py</code> entry |</p>
+<p>| CI | <code>.github/workflows/ci.yml</code> | backend + frontend tests on push/PR |</p>
+<p>| Release | <code>git tag vX.Y.Z &amp;&amp; git push --tags</code> | <code>release.yml</code> runner builds <code>dist/BenchMax.exe</code> and attaches it to the GitHub Release (notes = <code>docs/releases/vX.Y.Z.md</code>) |</p>
+<p>| Site | <code>site/</code> (Next.js) | Marketing/docs site, deployed separately (<code>next build</code>) |</p>
+<p><strong>Venv containment rule:</strong> all Python goes through <code>.venv\Scripts\python</code> — never system Python.</p>
+<hr/>
+<h2 id="12-repo-layout">12. Repo layout</h2>
+<pre class="code"><code>BenchMax/                       ← repository root
+├── run.bat · cli.py · mcp_server.py · benchmax_server.py · build.bat · benchmax.spec
+├── backend/                       ← FastAPI app (see §7)
+├── frontend/                      ← React SPA (src/ → dist/ is what FastAPI serves)
+├── data/                          ← 39+ benchmark datasets (*_full.json / *_mini.json)
+│   └── bfcl/ · safety/ · mmmu_pro_images/ · taubench_* · niahs_corpus.json 
+├── records/                       ← benchmax.db (auto-created) · custom_benchmarks/*.json
+├── tests/                         ← pytest suite (95 files)
+├── scripts/                       ← fetch_*.py dataset installers (one-time, need HF token for gated sets); aider_native.py runs/builds the native Aider harness
+├── docs/                          ← API.md · BENCHMARKS.md · CONFIGURATION.md · TROUBLESHOOTING.md · AGENT_GUIDE.md · releases/
+├── tickets/                       ← [FIXED] tickets (closed) · open backlog otherwise
+├── archive/                       ← historical docs + benchmark research notes
+├── site/                          ← Next.js website (separate deploy)
+└── .github/workflows/             ← ci.yml · release.yml</code></pre>
+<hr/>
+<h2 id="13-sharp-edges-invariants-read-before-editing">13. Sharp edges &amp; invariants (read before editing)</h2>
+<ol><li><strong>Single process only.</strong> Never serve with <code>--workers &gt; 1</code> — batch/queue/telemetry state lives in-process.</li><li>**<code>ops/state.py</code> is the only home** for run/batch/queue globals. <code>operations.py</code> re-exports; redefining forks state.</li><li><strong>Docker-only grading</strong> for the 6 code benchmarks (Aider Polyglot (Native) uses its own <code>benchmax-aider-bench</code> image). No silent host-exec fallback — <code>RuntimeError</code> with an install hint is the designed behavior.</li><li><strong>Retry-failed = in-place re-score</strong> (same run row; stale failed rows purged at pass start, cumulative <code>retry_count</code> in parameters; legacy child runs still merge through the chain); runtime-generated benchmarks (NIAHS/RULER) → HTTP 409.</li><li>**<code>api.py</code> stays thin.** Typed errors from <code>ops/errors.py</code> → HTTP codes at the boundary. No business logic in handlers.</li><li>**<code>/api/v1/*</code> is a frozen snapshot of <code>/api/*</code>** - <code>api.py</code> copies the route list once at import time, so a new endpoint appears only under <code>/api</code> (never silently in v1); both prefixes share the same route objects, so a fix to an existing handler applies to both. Breaking changes go under <code>/api/v2</code>.</li><li><strong>SPA is a build artifact.</strong> Backend edits are live on restart; frontend edits need <code>npm run build</code>.</li><li><strong>Strict chat templates need user-first history.</strong> Never send leading assistant messages (Tau3 strips them; GAIA seeds the question as user).</li><li>**<code>scoring_details</code>, not new columns** — extend result metadata there.</li><li><strong>Anti-loop detection is load-bearing.</strong> Shipped v5 (f24 + deferred abort): three phase buffers (reasoning/answer/tool), 2/2 confirmation, 20-char cadence, A (whitespace-normalized tail-substring; reasoning min 1) and C (150-char fragment ×2) active; B is reasoning-only and disabled, D and P are disabled globally. A confirmed abort reads a short tail first and is cancelled if the model actually completes its answer. Any threshold change must be replayed through Loop Lab (<code>looplab/</code>) before shipping.</li><li>**Local tool config lives in <code>pyproject.toml</code>** (pytest markers, coverage gate, ruff E/F) but there is no mypy config — CI runs <code>ruff check backend/ --select E,F --ignore E501,E741</code> plus the frontend typecheck; review discipline is still the safety net.</li><li><strong>Token counting is approximate</strong> (ratio-based / 4-chars-per-token) — don't build exact-accounting features on it.</li></ol>
+<hr/>
+<h2 id="14-glossary">14. Glossary</h2>
+<table>
+<thead><tr>
+<th>Term</th>
+<th>Meaning</th>
+</tr></thead>
+<tbody>
+<tr><td><strong>Run</strong></td><td>One execution of one benchmark on one model. The unit of persistence (<code>runs</code> table).</td></tr>
+<tr><td><strong>Sample / task</strong></td><td>One scored item inside a run (<code>results</code> row, keyed by <code>task_id</code>).</td></tr>
+<tr><td><strong>Run plan</strong></td><td>The Run tab's single composer: an ordered list of models × an ordered list of benchmarks. The selection decides the execution shape; there is no mode selector.</td></tr>
+<tr><td><strong>Batch</strong></td><td>N runs started together for one model; grouped by <code>batch_id</code>. Derived when one model and multiple benchmarks are selected in the Run plan.</td></tr>
+<tr><td><strong>Model queue</strong></td><td>M models × N benchmarks, load→run→unload per model, unattended. Derived when multiple models are selected (or "Load models before running" is checked) in the Run plan.</td></tr>
+<tr><td><strong>Quick Test</strong></td><td>5-sample mini datasets for smoke-testing benchmarks.</td></tr>
+<tr><td><strong>BMS</strong></td><td>BenchMax Score — composite 0–100 from the Personal benchmark's 5 dimensions.</td></tr>
+<tr><td><strong>Effective accuracy</strong></td><td>Retry-chain-merged accuracy (latest result per <code>task_id</code> wins). Computed, never stored.</td></tr>
+<tr><td><strong>Runtime-generated</strong></td><td>Samples materialized at run time (NIAHS/RULER); unreproducible ⇒ not retryable.</td></tr>
+<tr><td><strong>TTFT / TPS</strong></td><td>Time to first token / tokens per second — the latency/speed telemetry BenchMax records everywhere.</td></tr>
+<tr><td>**<code>benchmax-sandbox</code>**</td><td>The Docker image (Python 3.11 + Node 22 + GCC + Java 17 + Go 1.22 + Rust 1.100.1) grading all code benchmarks with <code>--cap-drop ALL</code>. All grading is <code>--network none</code> except BigCodeBench (internal network + filtering proxy limited to public internet) and Aider Polyglot (Native) (internal network + sidecar limited to the model endpoint). Aider Polyglot's 3 crates.io Rust samples use the same public-only proxy.</td></tr>
+<tr><td><strong>Custom benchmark</strong></td><td>User-authored JSON benchmark in <code>records/custom_benchmarks/</code> — no code required.</td></tr>
+</tbody></table>
+<hr/>
+<h2 id="15-reading-order-for-a-cold-start-ai-engineer">15. Reading order for a cold-start AI / engineer</h2>
+<ol><li>This file — the map. Then <code>docs/API.md</code> when you need exact request/response shapes</li><li><code>backend/main.py</code> → <code>backend/api.py</code> → <code>backend/operations.py</code> → <code>backend/ops/state.py</code> — the spine</li><li><code>backend/benchmarks/base.py</code> — the run loop everything flows through</li><li><code>backend/lm_studio/client.py</code> — how inference actually happens (SSE, anti-loop)</li><li><code>backend/benchmarks/humaneval.py</code> (simple host+Docker) and <code>backend/benchmarks/taubench_airline.py</code> (complex multi-turn) — the two archetypes</li><li><code>frontend/src/lib/hooks.ts</code> + <code>pages/RunBenchmarkTab.tsx</code> — how the UI watches a run</li><li><code>tests/test_arch_fixes.py</code> — pins the architectural invariants (§13)</li></ol>
+<hr/>
+<p><em>Generated 2026-11-16 · counts re-verified 2026-12-17 (1,785 backend tests / 95 files, 307 frontend tests / 44 files; 90 api.py handlers / 92 incl. health/shutdown; 76 unique paths in api.py / 78 incl. health/shutdown; 65 CLI commands; 31 MCP tools; 6 frontend tabs). Counts are refreshed on release; when code and this file disagree, the code wins — then update this file.</em></p>
+</main>
+<script src="mermaid.min.js"></script>
+<script>
+if (window.mermaid) {
+  mermaid.initialize({ startOnLoad: true,
+    theme: matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "default" });
+}
+</script>
+</body>
+</html>
