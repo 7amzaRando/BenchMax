@@ -31,6 +31,30 @@ class TestInit:
         assert "Authorization" not in c._headers
 
 
+class TestPinnedGenerationClient:
+    def test_get_client_uses_dns_pinned_transport(self, monkeypatch):
+        """Generation requests must not re-resolve the host after validation."""
+        import asyncio
+        import httpx
+        import backend.ops.providers as prov
+
+        calls = {}
+
+        def fake_pinned(url, **kwargs):
+            calls["url"] = url
+            calls["kwargs"] = kwargs
+            return httpx.AsyncClient(
+                transport=httpx.MockTransport(lambda r: httpx.Response(200)))
+
+        monkeypatch.setattr(prov, "_pinned_async_client", fake_pinned)
+        c = LMStudioClient(base_url="http://127.0.0.1:1234/v1")
+
+        c._get_client()   # sync factory; the request itself is awaited
+        assert calls["url"] == "http://127.0.0.1:1234/v1"
+        assert calls["kwargs"]["allow_loopback"] is True
+        asyncio.run(c.aclose())
+
+
 class TestRepetition:
     def test_short_buffer_never_flags(self):
         c = _client_with_buffer("abc " * 50)  # 200 chars < 400 minimum

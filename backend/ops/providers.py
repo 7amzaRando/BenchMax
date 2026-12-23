@@ -35,8 +35,15 @@ logger = logging.getLogger(__name__)
 # stay the original hostname, so virtual-hosting and TLS cert verification
 # keep working. IMPORTANT: the URL/authority seen by callers is unchanged.
 def _is_public_address(addr) -> bool:
-    return not (addr.is_private or addr.is_loopback or addr.is_link_local
-                or addr.is_reserved or addr.is_multicast or addr.is_unspecified)
+    """Public = globally routable unicast (is_global).
+
+    Checking only is_private let non-global-but-not-private ranges through:
+    CGNAT 100.64.0.0/10 (which includes Tailscale and Alibaba's metadata
+    address 100.100.100.200). Conversely is_reserved wrongly rejected NAT64
+    (64:ff9b::/96), which is_global accepts because it is legitimate egress
+    for IPv6-only clients.
+    """
+    return bool(addr.is_global)
 
 
 def _resolve_validated_target(url: str, *, allow_loopback: bool = False) -> tuple[str, str]:

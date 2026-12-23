@@ -37,9 +37,12 @@ logger = logging.getLogger("benchmax.net_sidecar")
 
 
 def is_public_address(addr) -> bool:
-    """Same policy as the app's SSRF guard (backend/ops/providers.py)."""
-    return not (addr.is_private or addr.is_loopback or addr.is_link_local
-                or addr.is_reserved or addr.is_multicast or addr.is_unspecified)
+    """Same policy as the app's SSRF guard (backend/ops/providers.py).
+
+    is_global (not just not-is_private): CGNAT 100.64/10 covers Tailscale and
+    cloud metadata endpoints, and NAT64 64:ff9b::/96 must stay reachable.
+    """
+    return bool(addr.is_global)
 
 
 def resolve_public(host: str, port: int) -> Optional[Tuple[int, tuple]]:

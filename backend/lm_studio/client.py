@@ -279,7 +279,14 @@ class LMStudioClient(RepetitionDetectorMixin):
                 stale.append(client)
                 client = None
             if client is None:
-                client = httpx.AsyncClient(timeout=None, headers=self._headers)
+                # Same DNS-pinned transport as the connect/probe path: the URL
+                # was validated once, but httpx re-resolves at connect time, so
+                # a rebinding answer could redirect api_key-bearing requests.
+                # Lazy import keeps the ops<->lm_studio dependency one-way.
+                from backend.ops.providers import _pinned_async_client
+                client = _pinned_async_client(
+                    self.base_url, allow_loopback=True,
+                    timeout=None, headers=self._headers)
                 self._all_clients.append((client, running_loop))
                 # Bound the audit registry: once closed, old pools are pure
                 # bookkeeping and can be dropped (never drop an open pool).
