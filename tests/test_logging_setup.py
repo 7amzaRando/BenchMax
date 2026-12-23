@@ -93,6 +93,25 @@ class TestConfigureLogging:
             root.handlers = saved_handlers
             root.setLevel(saved_level)
 
+    def test_creates_missing_nested_log_dir(self, tmp_path, monkeypatch):
+        """Frozen first launch: %LOCALAPPDATA%\\BenchMax may not exist yet."""
+        root = logging.getLogger()
+        saved_handlers, saved_level = root.handlers[:], root.level
+        nested_root = tmp_path / "missing_parent" / "BenchMax"
+        monkeypatch.setattr(ls, "ROOT", nested_root)
+        monkeypatch.delenv("BENCHMAX_LOG_FILE", raising=False)
+        monkeypatch.delenv("BENCHMAX_JSON_LOGS", raising=False)
+        try:
+            assert not nested_root.exists()
+            ls.configure_logging()
+            assert (nested_root / "records").is_dir()
+            assert (nested_root / "records" / "benchmax.log").is_file()
+        finally:
+            for h in root.handlers[:]:
+                h.close()
+            root.handlers = saved_handlers
+            root.setLevel(saved_level)
+
     def test_invalid_level_falls_back_to_info(self, tmp_path, monkeypatch):
         root = logging.getLogger()
         saved_handlers, saved_level = root.handlers[:], root.level

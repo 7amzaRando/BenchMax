@@ -81,7 +81,9 @@ def configure_logging():
     log_file = os.environ.get("BENCHMAX_LOG_FILE", "")
     if not log_file:
         log_dir = ROOT / "records"
-        log_dir.mkdir(exist_ok=True)
+        # parents=True: on frozen builds ROOT is %LOCALAPPDATA%\BenchMax, which
+        # does not exist yet on a clean machine's first launch.
+        log_dir.mkdir(parents=True, exist_ok=True)
         log_file = str(log_dir / "benchmax.log")
 
     file_handler = logging.handlers.RotatingFileHandler(
