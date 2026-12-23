@@ -31,7 +31,12 @@ export interface HistoryEntry {
 }
 
 export function loadHistory(limit?: number) {
-  // `limit` is the server-side pagination param (0/absent = all, cap 500/page)
+  // The server caps a bare request at one 500-row page. `limit=0` is the
+  // explicit "load everything" request (History → Load all), which must use
+  // the all=true escape hatch; absent/positive limits stay bounded pages.
+  if (limit === 0) {
+    return fetchJson<{ runs: HistoryEntry[]; total?: number }>(`/runs?all=true`);
+  }
   if (limit && limit > 0) {
     return fetchJson<{ runs: HistoryEntry[]; total?: number }>(`/runs?limit=${encodeURIComponent(limit)}`);
   }
