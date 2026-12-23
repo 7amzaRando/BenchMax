@@ -347,10 +347,19 @@ def _validate_definition_inner(doc) -> tuple[dict, list[str]]:
             else:
                 seen_task_ids[tid] = i
         norm_samples.append(norm)
-    # Auto-assign missing task_ids as <slug>/<index> (positional over normalized samples).
+    # Auto-assign missing task_ids as <slug>/<index> (positional over normalized
+    # samples), skipping any that would collide with an explicit id — a
+    # duplicate would abort the whole run at the (run_id, task_id) UNIQUE index.
+    used_ids = set(seen_task_ids)
     for i, norm in enumerate(norm_samples):
         if not norm.get("task_id"):
-            norm["task_id"] = f"{slug or 'custom'}/{i}"
+            n = i
+            tid = f"{slug or 'custom'}/{n}"
+            while tid in used_ids:
+                n += 1
+                tid = f"{slug or 'custom'}/{n}"
+            norm["task_id"] = tid
+            used_ids.add(tid)
 
     normalized: dict = {
         "schema_version": 1,

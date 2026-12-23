@@ -25,6 +25,25 @@ from backend.ops.run_options import RunOptions
 logger = logging.getLogger(__name__)
 
 
+def _park_siblings(db, entry: dict) -> bool:
+    """Move a dropped queue entry's never-started batch siblings to PAUSED.
+
+    An entry may own the rest of its batch (remaining_ids); discarding the
+    entry without parking them leaves invisible PENDING zombies with no
+    thread and no queue intent. Returns True when a row changed.
+    """
+    ids = [int(i) for i in (entry.get("remaining_ids") or [])
+           if isinstance(i, int)]
+    if not ids:
+        return False
+    changed = False
+    for sib in db.query(Run).filter(Run.id.in_(ids)).all():
+        if sib.status == "PENDING":
+            sib.status = "PAUSED"
+            changed = True
+    return changed
+
+
 def _enqueue_request(request: _RunRequest, run_id: int) -> int:
     """Enqueue one request; returns the count of runs queued ahead of it."""
     return facade("_enqueue_resume")(request.to_entry(run_id), kind=request.kind)
@@ -116,6 +135,10 @@ def _drain_resume_queue() -> list[int]:
                             "Queued resume for run %s dropped — status is %s.",
                             candidate.get("run_id"), run.status if run else "missing",
                         )
+                        # Dropping the entry abandons its batch intent; park
+                        # the siblings instead of leaving them PENDING forever.
+                        if _park_siblings(db, candidate):
+                            db.commit()
             if entry is None:
                 break
             run_id = entry["run_id"]
@@ -130,6 +153,9 @@ def _drain_resume_queue() -> list[int]:
                     run = db.query(Run).filter(Run.id == run_id).first()
                     if run and run.status == "PENDING":
                         run.status = "PAUSED"
+                        # The entry owned the rest of its batch: park the
+                        # siblings too, or they stay invisible PENDING zombies.
+                        _park_siblings(db, entry)
                         db.commit()
                 logger.warning(
                     "Queued run %s restored without an API key for %s — leaving it PAUSED.",

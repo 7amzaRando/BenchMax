@@ -502,12 +502,22 @@ def _cleanup_queue(cfg: _QueueConfig, client) -> None:
             if idx < len(models):
                 model_to_unload = models[idx]
         if model_to_unload:
+            halt_client = None
             try:
                 halt_client = _make_client(cfg.options.api_url, cfg.options.api_key)
                 _run_async(halt_client.unload_model(model_to_unload))
                 logger.info(f"Halt cleanup: unloaded model {model_to_unload}")
             except Exception as e:
                 logger.warning(f"Halt cleanup: unload of {model_to_unload} failed: {e}")
+            finally:
+                # The event loop is closed after _run_async; an unclosed pool
+                # would be GC'd against a dead loop ("Event loop is closed").
+                if halt_client is not None:
+                    try:
+                        _run_async(halt_client.aclose())
+                    except Exception:
+                        logger.debug("Halt cleanup: closing the unload client failed",
+                                     exc_info=True)
         with _model_queue_lock:
             _model_queue_state["status"] = "idle"
             _model_queue_state["queue_id"] = None
