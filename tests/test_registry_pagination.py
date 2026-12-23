@@ -124,6 +124,29 @@ async def test_history_bad_params_400(client, query):
 
 
 @pytest.mark.asyncio
+async def test_history_rows_carry_scoring_revision(client):
+    """Old runs must not look comparable to runs graded with current semantics."""
+    from backend.observability import SCORER_REV
+    [rid] = _seed_runs(1)
+    with get_db() as db:
+        run = db.query(Run).filter(Run.id == rid).first()
+        run.set_meta({"scorer_rev": "2000-01-01.1"})
+        db.commit()
+    row = (await client.get("/api/runs")).json()["runs"][0]
+    assert row["Scoring Rev"] == "2000-01-01.1"
+    assert row["Scoring Stale"] is True
+
+    # A rescore supersedes the original revision, so the run is current again.
+    with get_db() as db:
+        run = db.query(Run).filter(Run.id == rid).first()
+        run.set_meta({"last_rescore_scorer_rev": SCORER_REV})
+        db.commit()
+    row = (await client.get("/api/runs")).json()["runs"][0]
+    assert row["Scoring Rev"] == SCORER_REV
+    assert row["Scoring Stale"] is False
+
+
+@pytest.mark.asyncio
 async def test_run_details_default_unchanged(client):
     [rid] = _seed_runs(1, samples=3)
     resp = await client.get(f"/api/runs/{rid}")

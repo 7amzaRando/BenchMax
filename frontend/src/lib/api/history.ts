@@ -28,6 +28,8 @@ export interface HistoryEntry {
   'Anti-loop Time Saved S'?: number;
   Notes?: string;
   Created: string;
+  'Scoring Rev'?: string;
+  'Scoring Stale'?: boolean;
 }
 
 export function loadHistory(limit?: number) {

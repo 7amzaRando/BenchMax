@@ -338,6 +338,25 @@ class TestScoreFreeForm:
 
 # ── get_scorer ─────────────────────────────────────────────────────
 
+class TestScoringProvenance:
+    def test_single_source_and_format(self):
+        import re
+        from backend.benchmarks.scoring import SCORING_REV
+        from backend.observability import SCORER_REV
+        assert SCORER_REV == SCORING_REV
+        assert re.fullmatch(r"\d{4}-\d{2}-\d{2}\.\d+", SCORING_REV)
+
+    def test_result_records_stamp(self):
+        import json
+        from backend.benchmarks.base import BaseBenchmark
+        from backend.benchmarks.scoring import SCORING_REV
+        rec = BaseBenchmark._result_to_record(
+            1, {"task_id": "t/0"}, 0,
+            {"prompt": "q", "raw_response": "r", "correct": False,
+             "scoring_details": {"category": "x"}})
+        assert json.loads(rec.scoring_details)["scorer_rev"] == SCORING_REV
+
+
 class TestGetScorer:
     def test_mcq(self):
         assert get_scorer("mcq") is score_mcq

@@ -8,6 +8,11 @@ logger = logging.getLogger(__name__)
 
 NO_ANSWER_ERROR = "No answer — model output was cut off mid-thinking"
 
+# Scoring-semantics revision (single source; observability.SCORER_REV aliases
+# it). Bump whenever a scorer's meaning changes so old runs are not silently
+# compared with new ones. Format: YYYY-MM-DD.N.
+SCORING_REV = "2026-12-23.1"
+
 
 def answer_text(gen: Dict[str, Any]) -> Tuple[str, bool]:
     """Return (answer_text, no_answer) for a generation result.

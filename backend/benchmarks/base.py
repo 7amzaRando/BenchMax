@@ -1037,6 +1037,11 @@ class BaseBenchmark(ABC):
         if isinstance(sd, str):
             scoring_details = sd  # already serialized by the benchmark
         else:
+            if isinstance(sd, dict):
+                # Provenance: which scoring semantics produced this row. A
+                # rescore rewrites the row through this path, so the stamp
+                # always reflects the grader that actually ran.
+                sd.setdefault("scorer_rev", SCORER_REV)
             # NaN/Inf are not valid JSON and would poison exports (they bypass
             # the API layer's sanitizer).
             scoring_details = json.dumps(json_safe(sd)) if sd else None

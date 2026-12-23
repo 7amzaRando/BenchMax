@@ -21,6 +21,7 @@ from sqlalchemy.orm import joinedload, load_only as sa_load_only
 
 from backend.config import AGGREGATE_TASK_IDS
 from backend.database import Run, Result, get_db
+from backend.observability import SCORER_REV
 from backend.ops.json_fields import parse_json_dict
 
 from backend.ops.state import (  # noqa: E402
@@ -235,6 +236,9 @@ def load_history(offset: int = 0, limit: int = 0,
 
             params_dict = r.get_parameters()
             run_meta = r.get_meta()
+            # Effective scoring revision: a rescore supersedes the original.
+            scoring_rev = (run_meta.get("last_rescore_scorer_rev")
+                           or run_meta.get("scorer_rev") or "")
             ctx_len_val = params_dict.get("context_length")
             # Fallback for old NIAHS runs created before context_length was stored
             if ctx_len_val is None and r.benchmark_name == "NIAHS":
@@ -297,6 +301,8 @@ def load_history(offset: int = 0, limit: int = 0,
                 "Error Class": r.error_class or "",
                 "Dataset SHA256": run_meta.get("dataset_sha256") or "",
                 "App Version": run_meta.get("app_version") or "",
+                "Scoring Rev": scoring_rev,
+                "Scoring Stale": bool(scoring_rev and scoring_rev != SCORER_REV),
                 "API URL": params_dict.get("api_url", ""),
                 "Duration": duration_str,
                 "Batch": r.batch_id or "",
