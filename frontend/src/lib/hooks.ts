@@ -91,6 +91,8 @@ export function useRunPolling() {
   const notifiedBatchesRef = useRef(new Set<string>())
   /** Set by the SSE loop; the id-change effect calls it to reconnect promptly. */
   const reconnectRef = useRef<(() => void) | null>(null)
+  /** Set by the main effect; runPollMs changes retime the REST fallback. */
+  const restartPollRef = useRef<(() => void) | null>(null)
 
   useEffect(() => {
     mountedRef.current = true
@@ -100,11 +102,17 @@ export function useRunPolling() {
   useEffect(() => {
     activeRunIdRef.current = activeRunId
     activeBatchIdRef.current = activeBatchId
-    runPollMsRef.current = Math.min(10000, Math.max(1000, runPollMs || 3000))
     notifyOnRunCompleteRef.current = notifyOnRunComplete
     telemetryPausedRef.current = telemetryPaused
     toastRef.current = toast
   })
+
+  useEffect(() => {
+    runPollMsRef.current = Math.min(10000, Math.max(1000, runPollMs || 3000))
+    // Retime a running REST fallback interval immediately (the setting says
+    // "applies instantly", but the interval captured its period at creation).
+    restartPollRef.current?.()
+  }, [runPollMs])
 
   useEffect(() => {
     // SSE payloads carry the same telemetry dict as GET /api/telemetry, so the
@@ -300,6 +308,13 @@ export function useRunPolling() {
       }, runPollMsRef.current)
     }
 
+    restartPollRef.current = () => {
+      if (!pollInterval) return
+      clearInterval(pollInterval)
+      pollInterval = null
+      startPollFallback()
+    }
+
     function startSSE() {
       if (sseDisabled) return
       if (Date.now() < sseCooldownUntil) return
@@ -409,6 +424,7 @@ export function useRunPolling() {
 
     return () => {
       reconnectRef.current = null
+      restartPollRef.current = null
       document.removeEventListener('visibilitychange', onVis)
       clearWatchdog()
       if (es) es.close()
@@ -507,11 +523,14 @@ export function useHardwarePolling() {
     // a second HTTP poller here would double every chart point.
     if (sseActive) return
     let lastWarn = 0
+    // An in-flight REST tick must not land after SSE takes over: it would
+    // append a stale duplicate point next to the stream's first tick.
+    let cancelled = false
     const tick = async () => {
       if (!mountedRef.current || pausedRef.current) return
       try {
         const t = await api.getTelemetry()
-        if (!mountedRef.current || pausedRef.current) return
+        if (cancelled || !mountedRef.current || pausedRef.current) return
         dispatch({ type: 'APPEND_HARDWARE_TICK', payload: hardwareTickFromMetrics(t) })
       } catch (err) {
         // Telemetry failing silently hides a broken backend — warn, but at
@@ -524,7 +543,7 @@ export function useHardwarePolling() {
     }
     tick()
     const id = setInterval(tick, hardwarePollMs)
-    return () => clearInterval(id)
+    return () => { cancelled = true; clearInterval(id) }
   }, [dispatch, hardwarePollMs, sseActive])
 }
 

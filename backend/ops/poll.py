@@ -138,6 +138,8 @@ def build_poll_payload(result: dict):
             "token_stats": result["token_stats"],
             "eta": result.get("run_eta_str", ""),
             "eta_seconds": result.get("run_eta_seconds"),
+            "current": result.get("current"),
+            "total": result.get("total"),
             "no_answer": result.get("no_answer", 0),
             "reasoning_notice": result.get("reasoning_notice"),
         },
@@ -237,6 +239,9 @@ def poll(active_run_id: int | None = None) -> dict:
             "avg_ttft": rp["avg_ttft"], "accuracy": rp["accuracy"],
             "token_stats": rp["token_stats"], "run_eta_str": rp.get("eta", ""),
             "run_eta_seconds": rp.get("eta_seconds"),
+            # Structured sample counts for the global run strip (it used to
+            # read rp.current/rp.total, which were never forwarded).
+            "current": rp.get("current"), "total": rp.get("total"),
         })
         run_prog["anti_loop"] = _anti_loop_for_poll(run, db)
         # Reasoning-budget signal: many samples with no final answer usually

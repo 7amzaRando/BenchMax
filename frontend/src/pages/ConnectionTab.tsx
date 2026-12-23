@@ -130,6 +130,9 @@ export default function ConnectionTab() {
   }
 
   const currentProvider = PROVIDERS.find(p => p.url === connection.apiUrl)
+  // POST /api/shutdown is refused for non-loopback callers without the admin
+  // token, and the UI has no token field: only offer it on the server machine.
+  const isLoopback = ['localhost', '127.0.0.1', '::1', '[::1]'].includes(window.location.hostname)
   const filteredDatasets = datasets.filter(d => !datasetFilter.trim() || d.Benchmark.toLowerCase().includes(datasetFilter.toLowerCase()))
 
   return (
@@ -369,10 +372,14 @@ export default function ConnectionTab() {
       <Card>
         <CardHeader>
           <CardTitle>Server</CardTitle>
-          <CardDescription>Shutdown is token-protected. The token is printed in the server logs at startup.</CardDescription>
+          <CardDescription>
+            {isLoopback
+              ? 'Shutdown is token-protected. The token is printed in the server logs at startup.'
+              : 'Shutdown is only available from the server machine (localhost).'}
+          </CardDescription>
         </CardHeader>
         <CardContent className="flex flex-wrap items-center gap-3">
-          <Button variant="destructive" size="sm" onClick={() => setShowExitConfirm(true)}>Shut down server</Button>
+          {isLoopback && <Button variant="destructive" size="sm" onClick={() => setShowExitConfirm(true)}>Shut down server</Button>}
           {exitMsg && <span className="text-xs px-3 py-2 rounded-lg border bg-muted text-muted-foreground max-w-[560px]">{exitMsg}</span>}
 
           <ConfirmDialog open={showExitConfirm} onOpenChange={setShowExitConfirm} title="Shut down server?" description="This stops BenchMax. Any running benchmark will be interrupted. You will need to restart it manually." onConfirm={handleExit} />

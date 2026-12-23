@@ -71,6 +71,9 @@ export function useRunDetails(setLoadError: SetLoadError) {
   async function loadDetails(runId: number, loadAll = false) {
     loadDetailsRunIdRef.current = runId
     setRetryMenuOpen(false)
+    // Reset the selected task too: keeping it across a run switch let "Generate
+    // diff" target a task the new run does not have.
+    setSelectedTask('')
     setSelectedRunId(runId); setDiffHtml(''); setDiffAttempted(false); setRunDetails(null); setLoadError(null); setDepthResults([]); setSampleCategoryFilter('__all'); setSampleSort(null)
     setDetailsLoading(true)
     try {
