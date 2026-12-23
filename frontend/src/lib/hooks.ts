@@ -241,6 +241,7 @@ export function useRunPolling() {
 
     let es: EventSource | null = null
     let pollInterval: ReturnType<typeof setInterval> | null = null
+    let pollInFlight = false
     let watchdog: ReturnType<typeof setTimeout> | null = null
     let useSSE = typeof EventSource !== 'undefined'
     let lastRunId: number | null = activeRunIdRef.current
@@ -280,7 +281,11 @@ export function useRunPolling() {
     function startPollFallback() {
       if (pollInterval) return
       pollInterval = setInterval(async () => {
-        if (!mountedRef.current) return
+        // In-flight guard: a slow poll (DB aggregates + telemetry) could
+        // otherwise overlap, and an older response landing last reverts
+        // status/progress to stale values.
+        if (!mountedRef.current || pollInFlight) return
+        pollInFlight = true
         const curRunId = activeRunIdRef.current
         // No early return when idle: the id-less poll carries active_runs
         // so this client can discover CLI/MCP-started runs.
@@ -289,6 +294,8 @@ export function useRunPolling() {
           handlePollData(data, 'http')
         } catch (err) {
           console.warn('Poll failed:', err)
+        } finally {
+          pollInFlight = false
         }
       }, runPollMsRef.current)
     }
@@ -375,6 +382,10 @@ export function useRunPolling() {
         clearWatchdog()
         dispatch({ type: 'SET_SSE_ACTIVE', payload: false })
         if (pollInterval) { clearInterval(pollInterval); pollInterval = null }
+        // Completion notifications are only fired from poll data: if the
+        // user asked to be notified, keep a light poll alive while hidden
+        // instead of silently never notifying.
+        if (notifyOnRunCompleteRef.current) startPollFallback()
       } else if (useSSE) {
         if (pollInterval) { clearInterval(pollInterval); pollInterval = null }
         startSSE()

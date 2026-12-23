@@ -43,7 +43,11 @@ export default function ConnectionTab() {
   const [datasetFilter, setDatasetFilter] = useState('')
   const mountedRef = useRef(true)
 
-  useEffect(() => { return () => { mountedRef.current = false } }, [])
+  useEffect(() => {
+    // StrictMode remount: re-arm on setup or the Connect button spins forever.
+    mountedRef.current = true
+    return () => { mountedRef.current = false }
+  }, [])
 
   // Probe Docker once on mount so the card (and the Run tab's chip) reflects reality without a manual Refresh.
   useEffect(() => { api.getDockerStatus().then(s => { if (mountedRef.current) setDockerStatus(s) }).catch(() => {}) }, [])
