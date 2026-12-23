@@ -148,8 +148,9 @@ async def _iter_sse_lines(response, stats: Optional[Dict[str, Any]] = None):
             while b"\n" in buf:
                 line, buf = buf.split(b"\n", 1)
                 line = line.rstrip(b"\r").decode("utf-8", "ignore").strip()
-                if line:
-                    yield line
+                # Empty lines are kept: they are the SSE event boundary the
+                # multi-line `data:` accumulator resets on.
+                yield line
         tail = buf.rstrip(b"\r").decode("utf-8", "ignore").strip()
         if tail:
             yield tail
@@ -632,6 +633,10 @@ class LMStudioClient(RepetitionDetectorMixin):
                     aborted = False
                     done = False
                     post_done_lines = 0
+                    # SSE allows one event's payload to span several data:
+                    # lines (joined with "\n"). Holds an unparseable fragment
+                    # until the next data line or the event boundary.
+                    partial_data = ""
                     async with aclosing(_iter_sse_lines(response, stream_stats)) as _lines:
                         async for line in _lines:
                             if done:
@@ -648,16 +653,17 @@ class LMStudioClient(RepetitionDetectorMixin):
                                     break
                                 continue
                             if not line.strip():
+                                partial_data = ""  # event boundary
                                 continue
                             # SSE makes the space after the colon optional.
-                            # Multi-line data events are not supported: LM Studio
-                            # (like the OpenAI stream contract) sends one JSON
-                            # payload per data line.
                             if not line.startswith("data:"):
                                 continue
                             data_str = line[5:]
                             if data_str.startswith(" "):
                                 data_str = data_str[1:]
+                            if partial_data:
+                                data_str = partial_data + "\n" + data_str
+                                partial_data = ""
                             if data_str.strip() == "[DONE]":
                                 done = True
                                 # Close deterministically while the loop is
@@ -677,6 +683,10 @@ class LMStudioClient(RepetitionDetectorMixin):
                             try:
                                 chunk_json = json.loads(data_str)
                             except Exception as parse_err:
+                                # Could be the first line of a multi-line data
+                                # event: keep it and retry joined with the next
+                                # line (bounded so garbage cannot grow forever).
+                                partial_data = data_str[:10000]
                                 logger.debug(f"Chunk parsing warning: {parse_err}")
                                 continue
                             if not response_id and chunk_json.get("id"):

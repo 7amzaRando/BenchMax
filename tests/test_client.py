@@ -591,6 +591,21 @@ class TestGenerateCompletion:
         assert out["response_tokens"] == 4
         assert out["elapsed_time"] >= 0.0
 
+    def test_multiline_data_event_assembles(self):
+        """One SSE event split over several data: lines is legal and must parse."""
+        lines = ['data: {"choices": [{"delta":',
+                 'data:  {"content": "hi"}}]}',
+                 "data: [DONE]"]
+        c, _ = self._client(lines)
+        out = _run(c.generate_completion("Say hi", model_name="m"))
+        assert out["answer_content"] == "hi"
+
+    def test_data_prefix_without_space(self):
+        lines = ['data:{"choices": [{"delta": {"content": "ok"}}]}', "data:[DONE]"]
+        c, _ = self._client(lines)
+        out = _run(c.generate_completion("Say hi", model_name="m"))
+        assert out["answer_content"] == "ok"
+
     def test_halt_event_aborts_inflight_stream(self):
         lines = [_content_chunk("Hello "), _content_chunk("world"), "data: [DONE]"]
         c, _fake = self._client(lines)
