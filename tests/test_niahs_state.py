@@ -27,6 +27,11 @@ class TestNeedles:
             v = _random_needle()
             assert len(v) == 8 and v.isdigit()
 
+    def test_needle_must_be_digit_bounded(self):
+        from backend.benchmarks.niahs import _needle_found
+        assert _needle_found("12345678", "keys: 12345678")
+        assert not _needle_found("12345678", "keys: 123456789")
+
     def test_dataset_shape(self):
         bench = _niahs_bench()
         ds = bench.load_dataset()
@@ -163,3 +168,4 @@ class TestOpsState:
     def test_docker_daemon_check_bool(self):
         from backend.ops.state import _docker_daemon_running
         assert isinstance(_docker_daemon_running(), bool)
+

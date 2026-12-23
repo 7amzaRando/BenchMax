@@ -563,3 +563,25 @@ class TestDerivedMetricCompleteness:
         assert metrics["total_samples"] == 1
         assert metrics["safety_rate"] == 1.0
         assert metrics["complete"] is True
+
+# -- parser tightening (BM-AUD-008) ---------------------------------
+
+class TestParserTightening:
+    def test_long_context_memory_rejects_hedged_or_echoing(self):
+        from backend.benchmarks.long_context_memory import _answer_matches
+        assert not _answer_matches("no", "no idea, maybe yes")
+        assert not _answer_matches(
+            "Paris", "I am not sure; the text mentions Paris and London.")
+        assert not _answer_matches(
+            "7 May 2023", "I only remember 2023 and May 7 vaguely.")
+        assert _answer_matches("Paris", "The answer is Paris.")
+        assert _answer_matches("Paris", "Paris is the capital of France.")
+        assert _answer_matches("7 May 2023", "7 May 2023")
+
+    def test_livebench_grades_last_answer_marker(self):
+        from backend.benchmarks.livebench import (
+            _extract_answer_numbers, _extract_answer_parts)
+        text = "First guess.\nAnswer: 5\nAfter checking again:\nAnswer: 7"
+        assert _extract_answer_numbers(text) == [7]
+        parts = _extract_answer_parts("Answer: alpha, beta\nAnswer: gamma")
+        assert parts == ["gamma"]

@@ -83,15 +83,18 @@ def _expand_valid_letters(valid_letters: str) -> set:
     return allowed
 
 
-def _mcq_letters(response: str, allowed: set | None = None) -> List[str]:
+def _mcq_letters(response: str, allowed: set | None = None,
+                 drop_article_a: bool = False) -> List[str]:
     """Standalone option letters, ignoring the English pronoun "I".
 
     In an A-J universe every standalone "I" is a legal option, so "I think
     the answer is C" used to register as hedging. "I" followed by a lowercase
     word (or I'm/I'd/I've) is prose, never a choice; an option-I answer is
-    written "I", "(I)" or "option I". "A" is left alone: "A or B" is a real
-    two-option answer, while the article case stays under the documented
-    strict hedging rule.
+    written "I", "(I)" or "option I". "A" is left alone in single-answer mode:
+    "A or B" is a real two-option answer, while the article case stays under
+    the documented strict hedging rule. ``drop_article_a`` is for exact-set
+    scoring, where the article "a" ("as a result, B and D") would otherwise
+    add a phantom option A that no answer can ever remove.
     """
     matches = list(re.finditer(r'\b([A-Za-z])\b', response))
     kept = []
@@ -100,6 +103,8 @@ def _mcq_letters(response: str, allowed: set | None = None) -> List[str]:
         if allowed is not None and letter not in allowed:
             continue
         after = response[m.end():]
+        if drop_article_a and m.group(1) == "a" and re.match(r'\s+[a-z]', after):
+            continue
         if letter == "I" and (after.startswith("'") or re.match(r'\s+[a-z]', after)):
             continue
         kept.append(letter)
@@ -147,10 +152,8 @@ def score_mcq_multi(response: str, answers: Sequence[str],
     expected = {a.upper().strip() for a in answers if str(a).strip()}
     if not expected:
         return False, "No ground-truth answers configured"
-    extracted = re.findall(r'\b([A-Z])\b', response.upper())
-    if valid_letters:
-        allowed = _expand_valid_letters(valid_letters)
-        extracted = [c for c in extracted if c in allowed]
+    allowed = _expand_valid_letters(valid_letters) if valid_letters else None
+    extracted = _mcq_letters(response, allowed, drop_article_a=True)
     if not extracted:
         return False, f"No valid letters found, expected {{{', '.join(sorted(expected))}}}"
     chosen = set(extracted)
@@ -413,7 +416,13 @@ def _check_constraint(response: str, spec: Dict[str, Any]) -> Tuple[bool, str]:
         if not isinstance(words, list) or not words \
                 or any(not isinstance(w, str) or not w.strip() for w in words):
             return False, "forbidden: 'words' must be a non-empty list of non-empty strings"
-        bad = [w for w in words if w.lower() in response.lower()]
+        def _bounded(word: str) -> str:
+            # Boundary on alnum edges only: plain \b would break on "C++"
+            # (ends non-word) while "very" must not match inside "Every".
+            left = r'(?<!\w)' if word[:1].isalnum() else ''
+            right = r'(?!\w)' if word[-1:].isalnum() else ''
+            return left + re.escape(word) + right
+        bad = [w for w in words if re.search(_bounded(w), response, re.IGNORECASE)]
         if bad:
             return False, f"forbidden: found {', '.join(bad[:3])}"
         return True, ""

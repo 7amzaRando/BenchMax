@@ -17,6 +17,27 @@ def _normalize_answer(text: str) -> str:
     return text
 
 
+def _answer_matches(expected: str, response: str) -> bool:
+    """True only for a short, direct answer.
+
+    Exact normalized equality, or the expected phrase as a contiguous
+    lead-in/outro of the response ("The answer is Paris." / "Paris is the
+    capital"). The old rule accepted any mid-sentence mention plus an
+    unordered word-subset, so hedged or context-echoing replies scored
+    correct (expected "no" vs "no idea, maybe yes").
+    """
+    norm_expected = _normalize_answer(expected)
+    norm_response = _normalize_answer(response)
+    if not norm_expected:
+        return False
+    if norm_expected == norm_response:
+        return True
+    if len(norm_expected) < 3:
+        return False
+    return (norm_response.startswith(norm_expected + " ")
+            or norm_response.endswith(" " + norm_expected))
+
+
 class LongContextMemoryBenchmark(BaseBenchmark):
     def __init__(self, db, client, quick_test=False):
         super().__init__(db, client, quick_test)
@@ -44,21 +65,8 @@ class LongContextMemoryBenchmark(BaseBenchmark):
         response, _no_answer = answer_text(gen)
         expected = sample.get("answer", "")
 
-        norm_response = _normalize_answer(response)
         norm_expected = _normalize_answer(expected)
-
-        if not norm_expected:
-            correct = False
-        else:
-            correct = (norm_expected == norm_response
-                       or (len(norm_expected) > 3 and norm_expected in norm_response)
-                       or (len(norm_response) > 3 and norm_response in norm_expected))
-
-        if not correct:
-            expected_words = set(norm_expected.split())
-            response_words = set(norm_response.split())
-            if expected_words and expected_words.issubset(response_words):
-                correct = True
+        correct = _answer_matches(expected, response)
 
         cat = sample.get("category", "unknown")
         return self._result(

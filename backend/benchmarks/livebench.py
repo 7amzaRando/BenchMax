@@ -17,14 +17,24 @@ logger = logging.getLogger(__name__)
 _ERROR_TRUNCATE_CHARS = 1500
 _EXEC_ERROR_TRUNCATE_CHARS = 500
 
+def _last_answer_text(text: str) -> Optional[str]:
+    """Text after the LAST 'Answer:' marker (a restated answer wins).
+
+    The first marker used to win, so a model that restated an intermediate
+    value ("Answer: 5 ... Answer: 7") was graded on the superseded one.
+    """
+    matches = list(re.finditer(r"[Aa]nswer\s*:\s*(.*)", text))
+    return matches[-1].group(1) if matches else None
+
+
 def _extract_answer_numbers(text: str) -> Optional[List[int]]:
     """Extract the integer list from the model's final 'Answer:' line.
 
     Falls back to all integers in the response when no 'Answer:' line exists.
     """
-    m = re.search(r"[Aa]nswer\s*:\s*(.*)", text)
-    if m:
-        nums = [int(x) for x in re.findall(r"-?\d+", m.group(1))]
+    answer = _last_answer_text(text)
+    if answer is not None:
+        nums = [int(x) for x in re.findall(r"-?\d+", answer)]
         if nums:
             return nums
     nums = [int(x) for x in re.findall(r"-?\d+", text)]
@@ -43,9 +53,9 @@ def _extract_answer_parts(text: str) -> List[str]:
     Prefers the 'Answer:' line (first line after the marker); falls back to
     the last non-empty line so free-form outputs still grade.
     """
-    m = re.search(r"[Aa]nswer\s*:\s*(.+)", text)
-    if m:
-        first_line = m.group(1).split("\n")[0]
+    answer = _last_answer_text(text)
+    if answer is not None:
+        first_line = answer.split("\n")[0]
         parts = _split_list_answer(first_line)
         if parts:
             return parts

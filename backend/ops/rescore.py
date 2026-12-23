@@ -384,7 +384,8 @@ def _rescore_stored_truth(bench, row: dict, sample: dict, gen: dict) -> Optional
         needles = details.get("expected")
         if not isinstance(needles, dict) or not needles:
             return None
-        per_depth = {str(d): (v in answer) for d, v in needles.items() if isinstance(v, str)}
+        from backend.benchmarks.niahs import _needle_found
+        per_depth = {str(d): _needle_found(v, answer) for d, v in needles.items() if isinstance(v, str)}
         if not per_depth:
             return None
         correct = all(per_depth.values())

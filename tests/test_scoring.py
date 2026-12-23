@@ -111,6 +111,15 @@ class TestScoreMcqMulti:
         ok, _ = score_mcq_multi("", ["A"], "A-F")
         assert ok is False
 
+    def test_article_a_is_not_an_option(self):
+        # Regression: "as a result" used to add a phantom option A.
+        ok, err = score_mcq_multi("As a result, B and D are the ones to call.", ["B", "D"], "A-F")
+        assert ok is True, err
+
+    def test_real_extra_letter_still_fails(self):
+        ok, _ = score_mcq_multi("B, D, E", ["B", "D"], "A-F")
+        assert ok is False
+
 
 # ── score_code ─────────────────────────────────────────────────────
 
@@ -257,6 +266,16 @@ class TestScoreConstraints:
 
     def test_empty_constraints(self):
         ok, _ = score_constraints("anything", [])
+        assert ok is False
+
+    def test_forbidden_uses_word_boundaries(self):
+        # "very"/"sun" inside "Every morning is sunny." are not violations.
+        ok, err = score_constraints(
+            "Every morning is sunny.",
+            [{"rule": "forbidden", "words": ["very", "sun"]}])
+        assert ok is True, err
+        ok, _ = score_constraints(
+            "That is very sunny.", [{"rule": "forbidden", "words": ["very"]}])
         assert ok is False
 
 
