@@ -639,6 +639,73 @@ class TestRetryInPlaceFinalize:
             assert all(r.correct for r in rows)     # old failures replaced
 
 
+    def test_halted_pass_restores_original_index_before_resume(self):
+        """A halted retry must not leave a subset-relative current_index.
+
+        The next plain resume interprets current_index against the full
+        dataset and purges the tail (base._purge_resume_tail) — silently
+        deleting previously completed answers.
+        """
+        import threading
+        from backend.ops.lifecycle import retry_failed_samples
+        from backend.benchmarks.base import BaseBenchmark
+        import backend.database as dbmod
+
+        rid = _seed_parent(["t/1", "t/3"], ok_ids=["t/0", "t/2"])
+        halt_ev = threading.Event()
+        calls = {"n": 0}
+
+        class FakeBench(BaseBenchmark):
+            def load_dataset(self):
+                return list(TestRetryInPlaceFinalize._dataset(4))
+
+            async def evaluate_sample(self, sample, params, model_name):
+                calls["n"] += 1
+                if calls["n"] >= 2:
+                    halt_ev.set()   # user halts during the second re-score
+                return {"prompt": "q", "raw_response": "new-r", "extracted_code": "",
+                        "correct": True, "error_message": "",
+                        "elapsed_time": 0.1, "tps": 1.0, "ttft": 0.1,
+                        "thinking_tokens": 0, "response_tokens": 1}
+
+        with patch("backend.ops.lifecycle._start_benchmark_thread", return_value=None):
+            retry_failed_samples(rid)
+
+        with get_db() as db:
+            params = db.query(Run).filter(Run.id == rid).first().get_parameters()
+            assert params["original_current_index"] == 4
+
+        params["_halt_event"] = halt_ev
+        sess = dbmod.SessionLocal()
+        try:
+            asyncio.run(FakeBench(sess, MagicMock()).run_evaluation(rid, params))
+        finally:
+            sess.close()
+
+        with get_db() as db:
+            run = db.query(Run).filter(Run.id == rid).first()
+            assert run.status == "HALTED"
+            assert run.current_index == 4       # pre-retry position, not the pass position
+            assert "retry_in_place" not in run.get_parameters()
+
+        # A plain resume must not purge stored answers.
+        with get_db() as db:
+            run = db.query(Run).filter(Run.id == rid).first()
+            run.status = "PENDING"
+            db.commit()
+            before = {r.task_id for r in db.query(Result).filter(Result.run_id == rid).all()}
+
+        sess = dbmod.SessionLocal()
+        try:
+            assert FakeBench(sess, MagicMock())._open_run(rid, {}) is not None
+        finally:
+            sess.close()
+
+        with get_db() as db:
+            after = {r.task_id for r in db.query(Result).filter(Result.run_id == rid).all()}
+        assert before <= after            # nothing purged
+        assert {"t/0", "t/2"} <= after     # untouched successes survive
+
     def test_max_token_override_is_one_shot(self):
         from backend.ops.lifecycle import retry_failed_samples
         from backend.benchmarks.base import BaseBenchmark
@@ -1005,6 +1072,21 @@ class TestStartupSweep:
             run = db.query(Run).filter(Run.id == rid).first()
             assert run.status == "PAUSED"
             assert "interrupted mid-retry" in (run.notes or "")
+
+    def test_terminal_retry_with_leftover_markers_restores_original_index(self):
+        """Crash between the terminal-status commit and the retry restore:
+        the sweep must put current_index back on the full-dataset scale."""
+        rid = _make_run(status="HALTED", total_samples=4, current_index=1,
+                        params={"retry_in_place": True,
+                                "retry_task_ids": ["t/1", "t/3"],
+                                "original_total_samples": 4,
+                                "original_current_index": 4})
+        self._sweep()
+        with get_db() as db:
+            run = db.query(Run).filter(Run.id == rid).first()
+            assert run.current_index == 4
+            assert run.total_samples == 4
+            assert "retry_in_place" not in run.get_parameters()
 
     def test_plain_running_marked_failed(self):
         rid = _make_run(status="RUNNING", total_samples=10, current_index=7,

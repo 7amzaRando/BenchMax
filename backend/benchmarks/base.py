@@ -129,8 +129,9 @@ def _restore_retry_pass(run, index_mode: str = "leave") -> None:
 
     ``index_mode``: ``"complete"`` (pass finished — restore current_index to
     the original total, matching the fresh-run invariant rows == index),
-    ``"original"`` (open-time failure — restore the pre-retry position
-    verbatim), ``"leave"`` (FAILED/HALTED mid-pass — keep the pass position).
+    ``"original"`` (pass aborted or open-time failure — restore the pre-retry
+    position verbatim), ``"leave"`` (keep the pass position; retained for
+    callers that explicitly want the filtered-subset index).
     """
     params = run.get_parameters() or {}
     orig_total = params.pop("original_total_samples", None)
@@ -1369,8 +1370,11 @@ class BaseBenchmark(ABC):
             # terminal payload and poll() see the repaired row.
             if params.get("retry_in_place") and run.status in ("COMPLETED", "FAILED", "HALTED"):
                 try:
+                    # FAILED/HALTED must restore the ORIGINAL dataset index: the
+                    # pass index is relative to the filtered retry subset, and a
+                    # later plain resume would purge the full-dataset tail from it.
                     _restore_retry_pass(
-                        run, index_mode="complete" if run.status == "COMPLETED" else "leave")
+                        run, index_mode="complete" if run.status == "COMPLETED" else "original")
                     self.db.commit()
                 except Exception:
                     run_logger.error("retry-in-place finalization restore failed", exc_info=True)
