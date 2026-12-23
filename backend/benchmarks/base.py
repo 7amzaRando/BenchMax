@@ -1267,9 +1267,14 @@ class BaseBenchmark(ABC):
                             self.db.commit()
                             return
 
-                        rep_detected = not getattr(self.client, '_rep_disabled', False) and getattr(
-                            self.client, '_rep_hit_in_sample',
-                            getattr(self.client, '_repetition_detected', False))
+                        # Prefer the per-sample aggregate, but only when it is a
+                        # real bool: a MagicMock client auto-creates every
+                        # attribute (a truthy mock), which must not read as a
+                        # detected loop.
+                        rep_hit = getattr(self.client, '_rep_hit_in_sample', None)
+                        if not isinstance(rep_hit, bool):
+                            rep_hit = bool(getattr(self.client, '_repetition_detected', False))
+                        rep_detected = not getattr(self.client, '_rep_disabled', False) and rep_hit
                         if rep_detected:
                             self._store_repetition(run_id, run, sample, i, result_data,
                                                    run_logger, params)
