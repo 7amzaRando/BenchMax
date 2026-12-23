@@ -7,8 +7,9 @@ while the Markdown was v3.1.0). It is now a build artifact of the Markdown:
     python scripts/gen_project_map_html.py           # write the HTML
     python scripts/gen_project_map_html.py --check   # exit 1 on drift
 
-No external assets or scripts: the page is self-contained (embedded CSS) so it
-works offline like the rest of BenchMax.
+No external assets: the page embeds its CSS and loads the vendored
+``docs/mermaid.min.js`` (MIT) so the Mermaid diagrams render offline like the
+rest of BenchMax.
 """
 
 from __future__ import annotations
@@ -119,8 +120,12 @@ def render(markdown: str) -> str:
                 code.append(lines[i])
                 i += 1
             i += 1
-            cls = "mermaid-source" if lang == "mermaid" else "code"
-            body.append(f'<pre class="{cls}"><code>{html.escape(chr(10).join(code))}</code></pre>')
+            if lang == "mermaid":
+                # mermaid.js reads the element's textContent and replaces it
+                # with the rendered SVG (class="mermaid" is its selector).
+                body.append(f'<pre class="mermaid">{html.escape(chr(10).join(code))}</pre>')
+            else:
+                body.append(f'<pre class="code"><code>{html.escape(chr(10).join(code))}</code></pre>')
             continue
         if re.match(r"^#{1,6} ", line):
             close_quote()
@@ -209,7 +214,9 @@ code {{ background: var(--code-bg); padding: .12em .35em; border-radius: 4px;
 pre {{ background: var(--code-bg); border: 1px solid var(--border); border-radius: 8px;
   padding: 14px 16px; overflow-x: auto; }}
 pre code {{ background: none; padding: 0; font-size: .82rem; }}
-pre.mermaid-source {{ color: var(--muted); }}
+pre.mermaid {{ background: none; border: 0; padding: 0; text-align: center;
+  overflow-x: auto; }}
+pre.mermaid:not([data-processed]) {{ color: var(--muted); text-align: left; }}
 table {{ border-collapse: collapse; width: 100%; margin: 18px 0; font-size: .92rem; }}
 th, td {{ border: 1px solid var(--border); padding: 7px 10px; text-align: left;
   vertical-align: top; }}
@@ -226,7 +233,15 @@ nav.toc a {{ display: inline-block; margin: 2px 14px 2px 0; text-decoration: non
 <body><main>
 <nav class="toc"><strong>On this page:</strong><br/>{nav}</nav>
 {chr(10).join(body)}
-</main></body>
+</main>
+<script src="mermaid.min.js"></script>
+<script>
+if (window.mermaid) {{
+  mermaid.initialize({{ startOnLoad: true,
+    theme: matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "default" }});
+}}
+</script>
+</body>
 </html>
 """
 

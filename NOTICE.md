@@ -54,6 +54,9 @@ The full Apache-2.0 license text is preserved in `licenses/Apache-2.0.txt`.
   `backend/benchmarks/mast_sct.py`) — ARISE Network / MAST
   (ARISENetwork/mast), MIT; the open 174-item subset of the 750-item
   Script Concordance Test benchmark (SCT-Bench corpus, McCoy et al., NEJM AI 2025).
+- **Mermaid** (`docs/mermaid.min.js`) — Mermaid contributors (MIT), v13.0.0
+  unmodified minified browser build, vendored only to render the diagrams in
+  `docs/PROJECT_MAP.html`; not loaded by the BenchMax app itself.
 
 ## License unverified
 
