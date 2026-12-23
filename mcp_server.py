@@ -24,7 +24,22 @@ from mcp.server.fastmcp import FastMCP
 
 mcp = FastMCP("benchmax")
 
-BASE = os.environ.get("BENCHMAX_URL", "http://127.0.0.1:8000").rstrip("/")
+def _base_url() -> str:
+    """API base for this process: explicit override, else the server's bind.
+
+    run.bat and benchmax_server.py export BENCHMAX_HOST/PORT; a hardcoded
+    8000 made mounted /mcp tools call the wrong server on any other port.
+    """
+    explicit = (os.environ.get("BENCHMAX_URL") or "").strip()
+    if explicit:
+        return explicit.rstrip("/")
+    host = (os.environ.get("BENCHMAX_HOST") or "127.0.0.1").strip()
+    if host in ("0.0.0.0", "::", ""):
+        host = "127.0.0.1"
+    return f"http://{host}:{os.environ.get('BENCHMAX_PORT') or '8000'}"
+
+
+BASE = _base_url().rstrip("/")
 TOKEN = os.environ.get("BENCHMAX_TOKEN", "")
 
 

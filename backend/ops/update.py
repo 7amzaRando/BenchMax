@@ -154,6 +154,18 @@ def clear_version_cache() -> None:
 MCP_CLIENTS = ("claude", "opencode", "cursor", "vscode")
 
 
+def _app_root():
+    """Root for MCP config paths: repo root in source, the .exe's folder when frozen."""
+    import sys
+    from pathlib import Path
+    from backend import config
+    if getattr(sys, "frozen", False):
+        # Never _MEIPASS: it is a per-launch temp dir and mcp_server.py only
+        # exists inside the PYZ archive there.
+        return Path(config.EXE_DIR or config.ROOT)
+    return Path(__file__).resolve().parents[2]
+
+
 def _mcp_client_specs(appdata, home, project_root):
     """Config file + container key per app. Test paths are injectable."""
     from pathlib import Path
@@ -239,6 +251,7 @@ def install_mcp_configs(base, clients=("all",), remote=False, uninstall=False,
     import os
     import sys
     from pathlib import Path
+    frozen = bool(getattr(sys, "frozen", False))
     if isinstance(clients, str):
         clients = [clients]
     clients = [c.lower() for c in clients]
@@ -247,10 +260,17 @@ def install_mcp_configs(base, clients=("all",), remote=False, uninstall=False,
     unknown = [c for c in clients if c not in MCP_CLIENTS]
     if unknown:
         raise ValueError(f"Unknown MCP client(s): {', '.join(unknown)}. Use all|{'|'.join(MCP_CLIENTS)}.")
-    root = Path(__file__).resolve().parents[2]
+    root = _app_root()
     server_py = server_py or str(root / "mcp_server.py")
-    if not Path(server_py).exists():
+    if not frozen and not Path(server_py).exists():
         raise FileNotFoundError("mcp_server.py not found next to the BenchMax root.")
+    if frozen and not uninstall and "claude" in clients:
+        # No interpreter/file to run over stdio in a frozen build, and Claude
+        # Desktop has no reliable HTTP MCP support: skip instead of writing a
+        # command that cannot run.
+        logger.info("MCP: skipping Claude Desktop in the packaged build "
+                    "(HTTP MCP only).")
+        clients = [c for c in clients if c != "claude"]
     python_exe = python_exe or str(Path(sys.executable).resolve())
     home = home or str(Path.home())
     appdata = appdata if appdata is not None else os.environ.get("APPDATA", "")
@@ -260,7 +280,8 @@ def install_mcp_configs(base, clients=("all",), remote=False, uninstall=False,
     wrote = {}
     for client in clients:
         path, container = specs[client]
-        entry = mcp_config_entry(client, python_exe, server_py, base, remote)
+        # Frozen builds can only reach the mounted HTTP endpoint.
+        entry = mcp_config_entry(client, python_exe, server_py, base, remote or frozen)
         wrote[client] = _merge_mcp_config(path, container, "benchmax", entry, uninstall)
     return wrote
 
@@ -273,8 +294,8 @@ def get_mcp_info() -> dict:
     to showing the manual install command.
     """
     import sys
-    from pathlib import Path
-    root = Path(__file__).resolve().parents[2]
+    frozen = bool(getattr(sys, "frozen", False))
+    root = _app_root()
     try:
         from mcp_server import mcp as _mcp
         tools = sorted(_mcp._tool_manager._tools)
@@ -285,6 +306,8 @@ def get_mcp_info() -> dict:
         "mounted": mounted,
         "endpoint": "/mcp",
         "tools": tools,
-        "stdio_command": [sys.executable, str(root / "mcp_server.py")],
+        # A frozen build has no Python interpreter and no mcp_server.py file:
+        # an empty list tells the UI to show the HTTP endpoint instead.
+        "stdio_command": [] if frozen else [sys.executable, str(root / "mcp_server.py")],
         "install_command": "py cli.py install-mcp --client all",
     }
