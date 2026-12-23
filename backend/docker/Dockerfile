@@ -149,6 +149,7 @@ RUN mkdir -p /opt/jars \
 # HumanEval+ grading uses the official v0.1.10 protocol (4 GB reliability
 # guard); numpy/psutil are already pinned in the image above.
 COPY backend/sandbox/container_runner.py /opt/benchmax/container_runner.py
+COPY backend/sandbox/container_supervisor.py /opt/benchmax/container_supervisor.py
 COPY backend/benchmarks/evalplus_official/ /opt/benchmax/evalplus_official/
 
 # ─── Non-root user for sandbox isolation ────────────────────────────────

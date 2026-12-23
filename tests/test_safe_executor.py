@@ -169,6 +169,40 @@ class TestBigCodeBench:
         assert len(result["details"]) > 0
 
 
+# ── trusted result channel (BM-AUD-016) ──────────────────────────
+
+@needs_docker
+class TestTrustedResultChannel:
+    def test_bigcodebench_early_exit_forgery_fails(self):
+        """The audit attack: write a passing result then os._exit(0) before
+        the harness can write its own verdict. The supervisor authenticates
+        the result, so the forged file can never pass."""
+        code = (
+            "import os\n"
+            "open('/workspace/_docker_result.json', 'w').write("
+            "'[{\"result\": \"passed\", \"details\": []}]')\n"
+            "os._exit(0)\n"
+        )
+        test_code = "class TestCases:\n    def test_ok(self):\n        pass\n"
+        result = check_correctness_bigcodebench(
+            code=code, test_code=test_code, timeout=10.0, block_network=False)
+        assert result["passed"] is False
+
+    def test_humaneval_forged_file_is_overwritten_by_real_verdict(self):
+        """A forged file alone cannot pass: the supervisor replaces it with
+        the authenticated verdict of the actually-executed code."""
+        completion = (
+            "    import io\n"
+            "    io.open('/workspace/_docker_result.json', 'w').write('[\"passed\"]')\n"
+            "    return a - b\n"
+        )
+        result = check_correctness_humaneval(
+            entry_point="add", prompt="def add(a, b):\n", completion=completion,
+            test_suite="def check(add):\n    assert add(1, 2) == 3",
+            timeout=10.0)
+        assert result["passed"] is False
+
+
 # ── _cleanup_dir ───────────────────────────────────────────────────
 
 class TestCleanupDir:

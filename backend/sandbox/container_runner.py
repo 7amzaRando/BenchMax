@@ -989,5 +989,35 @@ def main():
         json.dump(result, f)
 
 
+def exec_main():
+    """Trusted child mode used by container_supervisor.py.
+
+    Reads the executor config from stdin (never from the candidate-writable
+    mount) and writes the verdict to the inherited pipe fd. The supervisor
+    authenticates this verdict; a candidate that exits early simply leaves
+    no verdict behind.
+    """
+    verdict_fd = int(sys.argv[2])
+    try:
+        config = json.loads(sys.stdin.buffer.read().decode("utf-8"))
+    except (ValueError, UnicodeDecodeError) as e:
+        config, result = {}, [f"failed: unreadable executor config: {e}"]
+    else:
+        func_name = config.get("func")
+        executor = EXECUTORS.get(func_name)
+        if executor is None:
+            result = [f"failed: unknown executor '{func_name}'"]
+        else:
+            try:
+                result = executor(config)
+            except Exception as e:
+                result = [f"failed: {e}"]
+    with os.fdopen(verdict_fd, "w") as f:
+        json.dump({"result": result}, f)
+
+
 if __name__ == "__main__":
-    main()
+    if len(sys.argv) >= 3 and sys.argv[1] == "--exec":
+        exec_main()
+    else:
+        main()
