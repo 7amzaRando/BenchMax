@@ -152,10 +152,11 @@ _NETWORK_EVENTS = frozenset({
 
 
 def _capability_hook(tmpdir, deny_import_roots, state):
-    allowed_write_roots = []
-    for root in (tmpdir, os.environ.get("TMPDIR"), "/tmp"):
-        if root:
-            allowed_write_roots.append(os.path.realpath(root))
+    # Only the sample workspace is writable. Do NOT blanket-allow /tmp or
+    # $TMPDIR: on Linux the workspace itself lives under /tmp, so allowing
+    # the whole temp root would let candidate code write anywhere in it
+    # (outside-workspace writes passed on Linux while Windows blocked them).
+    allowed_write_roots = [os.path.realpath(tmpdir)] if tmpdir else []
 
     def _is_write(mode, flags):
         if isinstance(mode, str) and any(c in mode for c in "wax+"):
