@@ -40,8 +40,9 @@ def test_mcp_route_mounted():
 
 
 def test_control_run_rejects_bad_action():
+    import asyncio
     from mcp_server import control_run
-    assert control_run("1", "explode")["error"].startswith("action must be")
+    assert asyncio.run(control_run("1", "explode"))["error"].startswith("action must be")
 
 
 def _mock_mcp_httpx(monkeypatch, handler):
@@ -65,15 +66,30 @@ def _mock_mcp_httpx(monkeypatch, handler):
         def get(self, path):
             return handler(httpx.Request("GET", mcp_server.BASE + path))
 
+    class _FakeAsyncClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+        async def request(self, method, path, json=None, params=None):
+            return handler(httpx.Request(method, mcp_server.BASE + path,
+                                         json=json, params=params))
+
     class _Shim:
         Client = _FakeClient
+        AsyncClient = _FakeAsyncClient
         ConnectError = httpx.ConnectError
         ConnectTimeout = httpx.ConnectTimeout
 
     monkeypatch.setattr(mcp_server, "httpx", _Shim)
 
 
-def test_api_reports_stopped_server_clearly(monkeypatch):
+async def test_api_reports_stopped_server_clearly(monkeypatch):
     import mcp_server
 
     def refuse(request):
@@ -81,7 +97,7 @@ def test_api_reports_stopped_server_clearly(monkeypatch):
 
     _mock_mcp_httpx(monkeypatch, refuse)
     with pytest.raises(RuntimeError, match="not running"):
-        mcp_server._api("GET", "/api/health")
+        await mcp_server._api("GET", "/api/health")
 
 
 def test_server_running_probe(monkeypatch):
@@ -244,3 +260,67 @@ async def test_mcp_install_endpoint(client, monkeypatch):
     monkeypatch.setattr(api_mod, "install_mcp_configs", boom)
     r = await client.post("/api/mcp/install", json={"clients": ["nope"]})
     assert r.status_code == 400
+
+
+async def test_mounted_mcp_tool_calls_do_not_deadlock(monkeypatch):
+    """Regression (mcp-self-call-deadlock): tool execution through the mounted
+    /mcp endpoint must return. The tools call the REST API over TCP on the
+    same event loop; a synchronous client blocked that loop until timeout.
+    Runs a real uvicorn server in this process/loop and calls tools over
+    Streamable HTTP, exactly like the frozen/source reproduction."""
+    import asyncio
+    import socket
+    from unittest.mock import AsyncMock
+
+    import uvicorn
+    from mcp import ClientSession
+    from mcp.client.streamable_http import streamable_http_client
+
+    import mcp_server
+    from backend.main import app
+
+    sock = socket.socket()
+    sock.bind(("127.0.0.1", 0))
+    port = sock.getsockname()[1]
+    sock.close()
+
+    base = f"http://127.0.0.1:{port}"
+    monkeypatch.setattr(mcp_server, "BASE", base)
+
+    server = uvicorn.Server(uvicorn.Config(
+        app, host="127.0.0.1", port=port, log_level="warning",
+        lifespan="on"))
+    task = asyncio.create_task(server.serve())
+    try:
+        for _ in range(100):
+            if server.started:
+                break
+            await asyncio.sleep(0.1)
+        assert server.started, "uvicorn test server did not start"
+
+        async def call_tool(session, name, args=None):
+            result = await asyncio.wait_for(
+                session.call_tool(name, args or {}), timeout=30)
+            assert not result.isError, f"{name} returned an error: {result.content}"
+            return json.loads(result.content[0].text)
+
+        async with streamable_http_client(f"{base}/mcp") as (read, write, _sid):
+            async with ClientSession(read, write) as session:
+                await session.initialize()
+                benchmarks = await call_tool(session, "list_benchmarks")
+                assert isinstance(benchmarks.get("benchmarks"), list)
+                assert benchmarks["benchmarks"], "expected a non-empty benchmark list"
+
+                # Mutating tool (mocked at the transport seam): still must
+                # round-trip through the mounted endpoint without hanging.
+                fake = AsyncMock(return_value={"run_id": 7, "message": "queued"})
+                monkeypatch.setattr(mcp_server, "_api", fake)
+                out = await call_tool(session, "run_benchmark", {
+                    "model": "m", "benchmark": "HumanEval"})
+                assert out == {"run_id": 7, "message": "queued"}
+                fake.assert_awaited_once()
+                assert fake.await_args.args[0] == "POST"
+                assert fake.await_args.args[1] == "/api/run/start"
+    finally:
+        server.should_exit = True
+        await asyncio.wait_for(task, timeout=15)

@@ -2,7 +2,7 @@
 
 **Severity:** High
 **Source:** Found while verifying the v3.2.2 release gates (frozen `.exe` + source run)
-**Status:** Open
+**Status:** Fixed (2026-12-23)
 
 ## Issue Description
 
@@ -46,3 +46,22 @@ unaffected.
 
 Not one of the 85 findings of the 2026-12-23 audit: the audit checked static wiring, not
 runtime self-calls.
+
+## SWE Comment (2026-12-23)
+
+- **What was wrong:** `mcp_server._api()` used synchronous httpx. The mounted
+  `/mcp` server shares the uvicorn event loop with the REST API it calls, so a
+  tool call blocked the loop that had to serve its own request until the 60 s
+  client timeout.
+- **What was tried/changed:** converted `_api` to `httpx.AsyncClient` and all
+  31 tools to `async def` awaiting it (`mcp_server.py`). Stdio mode is the
+  same code path over a real socket to the separate server process and is
+  unchanged in behavior (tools were already thin HTTP wrappers; only the
+  transport call is now awaited).
+- **Verification:** new `test_mounted_mcp_tool_calls_do_not_deadlock` starts a
+  real uvicorn server in-process and calls `list_benchmarks` plus a mocked
+  mutating tool (`run_benchmark`) through the mounted Streamable HTTP
+  endpoint; both return well within timeout. Updated the direct-call MCP
+  tests (async tools) and the retry-failed MCP test. Full MCP suite green.
+- **Residual:** none known for the mounted path. Frozen-build verification of
+  the mounted endpoint belongs to the BM-AUD-020c release smoke.

@@ -1,56 +1,43 @@
-"""Download CommonSenseQA dataset from HuggingFace (validation split, 1,221 samples)."""
-import json
+"""Fetch the CommonSenseQA dataset — thin CLI wrapper (BM-AUD-020a).
+
+All fetch logic lives in ``backend/datasets_fetch/commonsenseqa.py`` so the
+in-process installer (source and frozen builds) and this script share one
+implementation. Running this script writes outputs under the repo root,
+exactly as the original standalone fetch script did.
+"""
+
+import os
 import sys
+import threading
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
 try:
-    from datasets import load_dataset
-except ImportError:
-    # Never install packages into the running interpreter: that mutates the
-    # user's venv mid-run and can break the rest of the app. Tell them instead.
-    raise SystemExit(
-        "ERROR: the 'datasets' package is required for this fetch script.\n"
-        "Install it in the BenchMax venv, then re-run:\n"
-        "  .venv\\Scripts\\python -m pip install datasets"
-    )
+    from _hf_token import ensure_hf_token
 
-REPO_ROOT = Path(__file__).parents[1]
-DATA_DIR = REPO_ROOT / "data"
+    ensure_hf_token()
+except Exception:
+    pass
+
+from backend.config import ROOT  # noqa: E402
+from backend.datasets_fetch import ensure_loaded  # noqa: E402
 
 
-def download_commonsenseqa():
-    print("Downloading CommonSenseQA (validation split)...", flush=True)
-    ds = load_dataset("tau/commonsense_qa", split="validation", streaming=True)
-    samples = []
-    for i, item in enumerate(ds):
-        question = item.get("question", "")
-        choices = item.get("choices", {})
-        answer_key = item.get("answerKey", "")
-        texts = choices.get("text", [])
-        if not question or not texts or not answer_key:
-            continue
-        samples.append({
-            "task_id": f"commonsenseqa/{i}",
-            "question": question,
-            "options": texts,
-            "answer": answer_key,
-            "category": item.get("question_concept", "unknown"),
-        })
-        if len(samples) % 500 == 0:
-            print(f"  Processed {len(samples)} samples...", flush=True)
-
-    full_path = DATA_DIR / "commonsenseqa_full.json"
-    with open(full_path, "w", encoding="utf-8") as f:
-        json.dump(samples, f, indent=2, ensure_ascii=False)
-    print(f"Saved {len(samples)} samples to {full_path}", flush=True)
-
-    mini_path = DATA_DIR / "commonsenseqa_mini.json"
-    with open(mini_path, "w", encoding="utf-8") as f:
-        json.dump(samples[:5], f, indent=2, ensure_ascii=False)
-    print(f"Saved 5 samples to {mini_path}", flush=True)
-    return len(samples)
+def main():
+    fetcher = ensure_loaded()['CommonSenseQA']
+    try:
+        fetcher.fetch(
+            ROOT,
+            os.environ.get("HF_TOKEN", ""),
+            lambda msg: print(msg, flush=True),
+            threading.Event(),
+        )
+    except Exception as e:
+        print(f"ERROR: {e}", file=sys.stderr, flush=True)
+        raise SystemExit(1) from e
 
 
 if __name__ == "__main__":
-    count = download_commonsenseqa()
-    print(f"Done. Dataset has {count} problems.", flush=True)
+    main()

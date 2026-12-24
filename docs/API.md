@@ -1,6 +1,6 @@
 # BenchMax REST API
 
-<!-- BEGIN GENERATED:api-counts -->92 route handlers under `/api/` - 90 in `backend/api.py` plus `GET /api/health` and `POST /api/shutdown` in `backend/main.py` (78 unique paths). Interactive docs (Swagger UI) at **http://localhost:8000/docs** when the server is running. MCP lives at `POST /mcp` (Streamable HTTP, outside the `/api` router).<!-- END GENERATED:api-counts -->
+<!-- BEGIN GENERATED:api-counts -->94 route handlers under `/api/` - 92 in `backend/api.py` plus `GET /api/health` and `POST /api/shutdown` in `backend/main.py` (80 unique paths). Interactive docs (Swagger UI) at **http://localhost:8000/docs** when the server is running. MCP lives at `POST /mcp` (Streamable HTTP, outside the `/api` router).<!-- END GENERATED:api-counts -->
 
 **Versioning:** `/api/*` is the live, stable surface where new endpoints appear. `/api/v1/*` is a **frozen snapshot** of the route list taken when the server starts (`api.py` copies the router's routes at import time), so it keeps serving exactly what v1 clients pinned - e.g. `GET /api/v1/poll` - and a newly added endpoint is only under `/api`, never silently in v1. Both prefixes share the same route objects, so a fix to an existing handler applies to both. Breaking changes go under `/api/v2`.
 
@@ -178,8 +178,10 @@ Body: `{keep?, confirm?, dry_run?}`. Invalid `keep` → 400; VACUUM during an ac
 | Method | Endpoint | Description |
 |--------|----------|-------------|
 | `GET` | `/api/datasets` | Scan datasets, show install status |
-| `POST` | `/api/datasets/install/{name}` | Install a benchmark dataset |
-| `POST` | `/api/datasets/install-all` | Install all missing datasets |
+| `POST` | `/api/datasets/install/{name}` | Start an async install job for one benchmark dataset (202 `{job_id, status}`; 400 unknown/unavailable fetcher, 409 another install active) |
+| `POST` | `/api/datasets/install-all` | Start an async install-all job over every missing dataset, sequentially (202) |
+| `GET` | `/api/datasets/install-status` | Install job state: `{active, jobs}` with per-job progress + per-benchmark items |
+| `POST` | `/api/datasets/install/{job_id}/cancel` | Cancel a running install job (staging discarded, previous dataset untouched; 404 unknown job) |
 | `GET` | `/api/hf-token` | Get HuggingFace token (masked) |
 | `POST` | `/api/hf-token` | Set HuggingFace token |
 | `GET` | `/api/judge` | Optional LLM judge endpoint for XSTest/UncensorBench (key masked) |

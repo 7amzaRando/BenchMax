@@ -17,17 +17,51 @@ export function scanDatasets() {
   return fetchJson<{ datasets: DatasetEntry[] }>('/datasets');
 }
 
+export interface InstallJobItem {
+  benchmark: string;
+  status: string;
+  message: string;
+}
+
+export interface InstallJob {
+  job_id: string;
+  kind: string;
+  benchmarks: string[];
+  status: string;
+  progress: string;
+  message: string;
+  items: InstallJobItem[];
+  created_at: number;
+  started_at: number | null;
+  finished_at: number | null;
+}
+
+export interface InstallStatus {
+  active: InstallJob | null;
+  jobs: InstallJob[];
+}
+
 export function installDataset(name: string, hfToken: string = '') {
-  return fetchJson<{ status: string }>(`/datasets/install/${encodeURIComponent(name)}`, {
+  return fetchJson<{ job_id: string; status: string }>(`/datasets/install/${encodeURIComponent(name)}`, {
     method: 'POST',
     body: JSON.stringify({ hf_token: hfToken }),
   });
 }
 
 export function installAllDatasets(hfToken: string = '') {
-  return fetchJson<{ status: string }>('/datasets/install-all', {
+  return fetchJson<{ job_id: string; status: string }>('/datasets/install-all', {
     method: 'POST',
     body: JSON.stringify({ hf_token: hfToken }),
+  });
+}
+
+export function getInstallStatus() {
+  return fetchJson<InstallStatus>('/datasets/install-status');
+}
+
+export function cancelInstallJob(jobId: string) {
+  return fetchJson<{ job_id: string; status: string }>(`/datasets/install/${encodeURIComponent(jobId)}/cancel`, {
+    method: 'POST',
   });
 }
 

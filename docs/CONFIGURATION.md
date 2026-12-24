@@ -31,7 +31,7 @@ Without the frontend build, the API endpoints work but the browser UI will not l
 | `BENCHMAX_TELEMETRY_INTERVAL` | `5` | Seconds between run-telemetry samples; `0` disables sampling |
 | `BENCHMAX_TELEMETRY_MAX_SECONDS` | `21600` | Hard cap on sampler lifetime per run (6 h) so a stuck run cannot fill the disk |
 | `BENCHMAX_PAIR_BACKFILL` | `true` | At startup, score historical HumanEval runs with HumanEval+ by replaying their stored completions (no model calls; Docker required). Set to `false` to disable |
-| `BENCHMAX_DATASET_FETCH_TIMEOUT` | `3600` | Seconds allowed per dataset fetch script before the install is aborted (large downloads: LiveCodeBench, MMMU-Pro, BFCL, GAIA). Invalid/non-positive values fall back to the default |
+| `BENCHMAX_DATASET_FETCH_TIMEOUT` | `3600` | Seconds allowed per dataset fetch (in-process fetcher) before the install is aborted (large downloads: LiveCodeBench, MMMU-Pro, BFCL, GAIA). Invalid/non-positive values fall back to the default |
 
 ## Per-run hardware telemetry
 

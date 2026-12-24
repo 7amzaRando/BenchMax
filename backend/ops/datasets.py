@@ -14,10 +14,9 @@ X`` keeps working for ``backend/operations.py``, ``api.py``, ``gaia.py``,
 
 import asyncio
 import logging
-from pathlib import Path
 from typing import List
 
-from backend.config import ROOT, EXE_DIR, DATASETS
+from backend.config import DATASETS
 from backend.ops.state import _docker_daemon_running
 
 
@@ -108,15 +107,24 @@ def check_benchmark_readiness(benchmark_name: str, quick_test: bool = False) -> 
 
     # Datasets are only required for full runs; quick_test uses the bundled mini set.
     if not quick_test:
+        # An install job staging this benchmark means its files are in flux:
+        # report not-ready until the atomic replace lands (BM-AUD-020b).
+        from backend.ops.state import active_install_benchmarks
+        if benchmark_name in active_install_benchmarks():
+            issues.append({
+                "benchmark": benchmark_name,
+                "kind": "dataset",
+                "severity": "blocking",
+                "message": f"The {benchmark_name} dataset install is in progress.",
+                "action": "install_dataset",
+            })
+            return issues
         entry = DATASETS.get(benchmark_name)
         if entry:
             rel_path, _ = entry
             missing = []
             for f in _dataset_files(rel_path):
-                candidates = [ROOT / f, Path.cwd() / f]
-                if EXE_DIR:
-                    candidates.extend([EXE_DIR / f, EXE_DIR.parent / f])
-                if not any(p.exists() for p in candidates):
+                if _resolve_dataset_file(f) is None:
                     missing.append(f)
             if missing:
                 issues.append({
@@ -222,8 +230,15 @@ from backend.ops.dataset_install import (  # noqa: E402,F401
     _resolve_dataset_file,
     _check_json_structure,
     _validate_installed_dataset,
+    _validate_staged,
+    _atomic_replace,
+    sweep_stale_staging,
     install_dataset,
     install_all_missing,
+    start_install_job,
+    start_install_all_job,
+    get_install_status,
+    cancel_install_job,
     _load_hf_token,
     mask_secret,
     _save_hf_token,

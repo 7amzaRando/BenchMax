@@ -1,52 +1,43 @@
-"""Download BigCodeBench-Hard dataset from Hugging Face."""
-import json
-import sys
-from pathlib import Path
-REPO_ROOT = Path(__file__).parents[1]
-DATA_DIR = REPO_ROOT / "data"
+"""Fetch the BigCodeBench-Hard dataset — thin CLI wrapper (BM-AUD-020a).
 
-sys.path.insert(0, str(Path(__file__).parent))
-from _hf_token import ensure_hf_token
-ensure_hf_token()
+All fetch logic lives in ``backend/datasets_fetch/bigcodebench.py`` so the
+in-process installer (source and frozen builds) and this script share one
+implementation. Running this script writes outputs under the repo root,
+exactly as the original standalone fetch script did.
+"""
+
+import os
+import sys
+import threading
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 try:
-    from datasets import load_dataset
-except ImportError:
-    # Never install packages into the running interpreter: that mutates the
-    # user's venv mid-run and can break the rest of the app. Tell them instead.
-    raise SystemExit(
-        "ERROR: the 'datasets' package is required for this fetch script.\n"
-        "Install it in the BenchMax venv, then re-run:\n"
-        "  .venv\\Scripts\\python -m pip install datasets"
-    )
+    from _hf_token import ensure_hf_token
 
-def download_bigcodebench_hard():
-    print("Downloading BigCodeBench-Hard (v0.1.4)...")
-    ds = load_dataset("bigcode/bigcodebench-hard", split="v0.1.4")
+    ensure_hf_token()
+except Exception:
+    pass
 
-    samples = []
-    for i, row in enumerate(ds):
-        samples.append({
-            "task_id": f"BigCodeBench-Hard/{i}",
-            "prompt": row["instruct_prompt"],
-            "entry_point": row["entry_point"],
-            "canonical_solution": row["canonical_solution"],
-            "test": row["test"],
-            "required_packages": row.get("libs", []),
-        })
+from backend.config import ROOT  # noqa: E402
+from backend.datasets_fetch import ensure_loaded  # noqa: E402
 
-    full_path = DATA_DIR / "bigcodebench_hard_full.json"
-    with open(full_path, "w", encoding="utf-8") as f:
-        json.dump(samples, f, indent=2, ensure_ascii=False)
-    print(f"Saved {len(samples)} samples to {full_path}")
 
-    mini_path = DATA_DIR / "bigcodebench_hard_mini.json"
-    with open(mini_path, "w", encoding="utf-8") as f:
-        json.dump(samples[:5], f, indent=2, ensure_ascii=False)
-    print(f"Updated {mini_path} with 5 samples")
+def main():
+    fetcher = ensure_loaded()['BigCodeBench-Hard']
+    try:
+        fetcher.fetch(
+            ROOT,
+            os.environ.get("HF_TOKEN", ""),
+            lambda msg: print(msg, flush=True),
+            threading.Event(),
+        )
+    except Exception as e:
+        print(f"ERROR: {e}", file=sys.stderr, flush=True)
+        raise SystemExit(1) from e
 
-    return len(samples)
 
 if __name__ == "__main__":
-    count = download_bigcodebench_hard()
-    print(f"Done. Dataset has {count} problems.")
+    main()

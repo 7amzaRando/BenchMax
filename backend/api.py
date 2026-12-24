@@ -26,7 +26,7 @@ from backend.operations import (  # noqa: E402
     export_all_history, generate_diff,
     export_leaderboard, export_comparison, export_run_markdown,
     export_all_history_markdown,
-    install_dataset, install_all_missing,
+    start_install_job, start_install_all_job, get_install_status, cancel_install_job,
     poll,
     start_model_queue, get_model_queue_state, halt_model_queue, skip_current_model,
     resume_model_queue,
@@ -225,6 +225,8 @@ def _map_service_error(exc: Exception):
     NoValidIdsError → 400. Returns None when the exception is unmapped.
     """
     from backend.ops.errors import (
+        DatasetInstallError,
+        InstallJobNotFoundError,
         NoValidIdsError,
         NothingToExportError,
         RunNotFoundError,
@@ -233,11 +235,12 @@ def _map_service_error(exc: Exception):
         ScheduleStateError,
     )
 
-    if isinstance(exc, (RunNotFoundError, NothingToExportError, ScheduleNotFoundError)):
+    if isinstance(exc, (RunNotFoundError, NothingToExportError, ScheduleNotFoundError,
+                        InstallJobNotFoundError)):
         raise HTTPException(status_code=404, detail=str(exc))
     if isinstance(exc, (RunStateError, ScheduleStateError)):
         raise HTTPException(status_code=409, detail=str(exc))
-    if isinstance(exc, NoValidIdsError):
+    if isinstance(exc, (NoValidIdsError, DatasetInstallError)):
         raise HTTPException(status_code=400, detail=str(exc))
     return None
 
@@ -404,19 +407,36 @@ def api_scan_datasets():
     df = scan_datasets()
     return {"datasets": _df_to_dict(df)}
 
-@router.post("/datasets/install/{bench_name}")
+@router.post("/datasets/install/{bench_name}", status_code=202)
 @handle_api_errors
-async def api_install_dataset(bench_name: str, req: InstallRequest = Body(default=InstallRequest())):
-    """Download and install the full dataset for a given benchmark."""
-    status = await install_dataset(bench_name, req.hf_token)
-    return {"status": status}
+def api_install_dataset(bench_name: str, req: InstallRequest = Body(default=InstallRequest())):
+    """Start an async install job for one benchmark dataset (BM-AUD-020b).
 
-@router.post("/datasets/install-all")
+    Returns 202 {job_id, status}; poll GET /datasets/install-status for
+    progress, POST /datasets/install/{job_id}/cancel to cancel.
+    """
+    job = start_install_job(bench_name, req.hf_token)
+    return {"job_id": job["job_id"], "status": job["status"]}
+
+@router.post("/datasets/install-all", status_code=202)
 @handle_api_errors
-async def api_install_all(req: InstallRequest = Body(default=InstallRequest())):
-    """Install all missing datasets at once."""
-    result = await install_all_missing(req.hf_token)
-    return {"status": result}
+def api_install_all(req: InstallRequest = Body(default=InstallRequest())):
+    """Start an async install-all job over every missing dataset (sequential)."""
+    job = start_install_all_job(req.hf_token)
+    return {"job_id": job["job_id"], "status": job["status"]}
+
+@router.get("/datasets/install-status")
+@handle_api_errors
+def api_install_status():
+    """Install job state: the active job (with progress/items) + recent jobs."""
+    return get_install_status()
+
+@router.post("/datasets/install/{job_id}/cancel")
+@handle_api_errors
+def api_cancel_install(job_id: str):
+    """Cancel a running dataset install job (staging is discarded)."""
+    job = cancel_install_job(job_id)
+    return {"job_id": job["job_id"], "status": job["status"]}
 
 @router.get("/hf-token")
 @handle_api_errors

@@ -343,11 +343,14 @@ class TestExportBranches:
 
 class TestDatasetInstallPaths:
     def test_install_unknown_dataset_errors_without_network(self):
-        """Unknown benchmark name errors out before any subprocess/network call."""
+        """Unknown benchmark name errors out before any fetcher/network call.
+
+        The installer is in-process now (no subprocess seam exists to patch);
+        an unknown name must still fail fast with the entry error.
+        """
         from backend.ops import dataset_install as dsmod
-        with patch.object(dsmod.subprocess, "run",
-                          side_effect=AssertionError("must not hit subprocess")):
-            msg = asyncio.run(dsmod.install_dataset("NoSuchBench"))
+        assert not hasattr(dsmod, "subprocess")
+        msg = asyncio.run(dsmod.install_dataset("NoSuchBench"))
         assert "No dataset entry" in msg
 
     def test_hf_token_roundtrip(self, tmp_path):

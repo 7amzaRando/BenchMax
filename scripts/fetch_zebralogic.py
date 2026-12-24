@@ -1,79 +1,43 @@
-"""Download ZebraLogic (WildEval/ZebraLogic, grid_mode/test, 1,000 puzzles).
+"""Fetch the ZebraLogic dataset — thin CLI wrapper (BM-AUD-020a).
 
-CRITICAL: use WildEval/ZebraLogic only — the allenai/ZebraLogicBench mirror has
-its solutions masked with "___" and cannot be graded. The guard below refuses
-to write a masked dataset.
+All fetch logic lives in ``backend/datasets_fetch/zebralogic.py`` so the
+in-process installer (source and frozen builds) and this script share one
+implementation. Running this script writes outputs under the repo root,
+exactly as the original standalone fetch script did.
 """
-import json
+
+import os
 import sys
+import threading
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
 try:
-    from datasets import load_dataset
-except ImportError:
-    # Never install packages into the running interpreter: that mutates the
-    # user's venv mid-run and can break the rest of the app. Tell them instead.
-    raise SystemExit(
-        "ERROR: the 'datasets' package is required for this fetch script.\n"
-        "Install it in the BenchMax venv, then re-run:\n"
-        "  .venv\\Scripts\\python -m pip install datasets"
-    )
+    from _hf_token import ensure_hf_token
 
-REPO_ROOT = Path(__file__).parents[1]
-DATA_DIR = REPO_ROOT / "data"
-sys.path.insert(0, str(REPO_ROOT))
+    ensure_hf_token()
+except Exception:
+    pass
 
-from backend.benchmarks.zebralogic import build_official_prompt  # noqa: E402
+from backend.config import ROOT  # noqa: E402
+from backend.datasets_fetch import ensure_loaded  # noqa: E402
 
 
-def build_prompt(item) -> str:
-    return build_official_prompt(item["puzzle"], item["solution"])
-
-
-def download_zebralogic():
-    print("Downloading ZebraLogic (grid_mode, test split)...", flush=True)
-    ds = load_dataset("WildEval/ZebraLogic", "grid_mode", split="test")
-    samples = []
-    for item in ds:
-        solution = item["solution"]
-        # Fetch-script guard: never write a masked (allenai mirror) dataset.
-        cells = [c for row in solution["rows"] for c in row]
-        assert cells and all(c != "___" for c in cells), (
-            "Masked solutions detected — you are using allenai/ZebraLogicBench, "
-            "switch to WildEval/ZebraLogic"
+def main():
+    fetcher = ensure_loaded()['ZebraLogic']
+    try:
+        fetcher.fetch(
+            ROOT,
+            os.environ.get("HF_TOKEN", ""),
+            lambda msg: print(msg, flush=True),
+            threading.Event(),
         )
-        size = item["size"]  # e.g. "5*6" = houses*attributes
-        samples.append({
-            "task_id": f"zebralogic/{item['id']}",
-            "prompt": build_prompt(item),
-            "size": size,
-            "category": size.replace("*", "x"),
-            "solution": solution,
-            "puzzle_id": item["id"],
-        })
-
-    full_path = DATA_DIR / "zebralogic_full.json"
-    with open(full_path, "w", encoding="utf-8") as f:
-        json.dump(samples, f, indent=2, ensure_ascii=False)
-    print(f"Saved {len(samples)} samples to {full_path}", flush=True)
-
-    # Mini: one puzzle per headline bucket (2x2, 3x3, 4x4, 5x5, 6x6) so quick
-    # test is not degenerate.
-    mini = []
-    for bucket in ("2*2", "3*3", "4*4", "5*5", "6*6"):
-        for s in samples:
-            if s["size"] == bucket:
-                mini.append(s)
-                break
-        else:
-            raise AssertionError(f"No {bucket} puzzle found in dataset")
-    mini_path = DATA_DIR / "zebralogic_mini.json"
-    with open(mini_path, "w", encoding="utf-8") as f:
-        json.dump(mini, f, indent=2, ensure_ascii=False)
-    print(f"Saved {len(mini)} samples to {mini_path}", flush=True)
-    return len(samples)
+    except Exception as e:
+        print(f"ERROR: {e}", file=sys.stderr, flush=True)
+        raise SystemExit(1) from e
 
 
 if __name__ == "__main__":
-    count = download_zebralogic()
-    print(f"Done. Dataset has {count} puzzles.", flush=True)
+    main()

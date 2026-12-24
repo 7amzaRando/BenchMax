@@ -301,18 +301,35 @@ class TestSettingsRoutes:
 
     @pytest.mark.asyncio
     async def test_install_dataset(self, client):
-        with patch("backend.api.install_dataset",
-                   new=AsyncMock(return_value="Installed HumanEval.")) as installer:
+        with patch("backend.api.start_install_job",
+                   return_value={"job_id": "abc123", "status": "queued"}) as starter:
             resp = await client.post("/api/datasets/install/HumanEval", json={})
-        installer.assert_awaited_once_with("HumanEval", "")
-        assert resp.status_code == 200
-        assert resp.json() == {"status": "Installed HumanEval."}
+        starter.assert_called_once_with("HumanEval", "")
+        assert resp.status_code == 202
+        assert resp.json() == {"job_id": "abc123", "status": "queued"}
 
     @pytest.mark.asyncio
     async def test_install_all_datasets(self, client):
-        with patch("backend.api.install_all_missing",
-                   new=AsyncMock(return_value="Nothing missing.")) as installer:
+        with patch("backend.api.start_install_all_job",
+                   return_value={"job_id": "all123", "status": "queued"}) as starter:
             resp = await client.post("/api/datasets/install-all", json={})
-        installer.assert_awaited_once_with("")
+        starter.assert_called_once_with("")
+        assert resp.status_code == 202
+        assert resp.json() == {"job_id": "all123", "status": "queued"}
+
+    @pytest.mark.asyncio
+    async def test_install_status_and_cancel(self, client):
+        job = {"job_id": "abc123", "status": "running", "progress": "50%"}
+        with patch("backend.api.get_install_status",
+                   return_value={"active": job, "jobs": [job]}) as getter:
+            resp = await client.get("/api/datasets/install-status")
+        getter.assert_called_once_with()
         assert resp.status_code == 200
-        assert resp.json() == {"status": "Nothing missing."}
+        assert resp.json()["active"]["job_id"] == "abc123"
+
+        with patch("backend.api.cancel_install_job",
+                   return_value={"job_id": "abc123", "status": "running"}) as canceller:
+            resp = await client.post("/api/datasets/install/abc123/cancel")
+        canceller.assert_called_once_with("abc123")
+        assert resp.status_code == 200
+        assert resp.json() == {"job_id": "abc123", "status": "running"}

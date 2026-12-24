@@ -1,59 +1,43 @@
-"""Download the real MMLU-Pro dataset from Hugging Face."""
-import json
+"""Fetch the MMLU-Pro dataset — thin CLI wrapper (BM-AUD-020a).
+
+All fetch logic lives in ``backend/datasets_fetch/mmlu_pro.py`` so the
+in-process installer (source and frozen builds) and this script share one
+implementation. Running this script writes outputs under the repo root,
+exactly as the original standalone fetch script did.
+"""
+
+import os
 import sys
+import threading
 from pathlib import Path
 
-REPO_ROOT = Path(__file__).parents[1]
-DATA_DIR = REPO_ROOT / "data"
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-# Try to import datasets
 try:
-    from datasets import load_dataset
-except ImportError:
-    # Never install packages into the running interpreter: that mutates the
-    # user's venv mid-run and can break the rest of the app. Tell them instead.
-    raise SystemExit(
-        "ERROR: the 'datasets' package is required for this fetch script.\n"
-        "Install it in the BenchMax venv, then re-run:\n"
-        "  .venv\\Scripts\\python -m pip install datasets"
-    )
+    from _hf_token import ensure_hf_token
 
-sys.path.insert(0, str(Path(__file__).parent))
-from _hf_token import ensure_hf_token
-ensure_hf_token()
+    ensure_hf_token()
+except Exception:
+    pass
 
-def download_mmlu_pro():
-    """Downloads MMLU-Pro test split from Hugging Face."""
-    print("Downloading MMLU-Pro dataset from TIGER-Lab/MMLU-Pro (test split)...")
-    ds = load_dataset("TIGER-Lab/MMLU-Pro", split="test", trust_remote_code=True)
-    print(f"Loaded {len(ds)} samples")
+from backend.config import ROOT  # noqa: E402
+from backend.datasets_fetch import ensure_loaded  # noqa: E402
 
-    samples = []
-    for i, row in enumerate(ds):
-        options = row["options"]
-        # options is a list of strings
-        answer_letter = chr(65 + options.index(row["answer"])) if row["answer"] in options else row["answer"]
-        samples.append({
-            "task_id": f"mmlu_pro/{i}",
-            "question": row["question"],
-            "options": options,
-            "answer": answer_letter,
-            "category": row.get("category", "unknown"),
-        })
 
-    full_path = DATA_DIR / "mmlu_pro_full.json"
-    with open(full_path, "w", encoding="utf-8") as f:
-        json.dump(samples, f, indent=2, ensure_ascii=False)
-    print(f"Saved {len(samples)} samples to {full_path}")
+def main():
+    fetcher = ensure_loaded()['MMLU-Pro']
+    try:
+        fetcher.fetch(
+            ROOT,
+            os.environ.get("HF_TOKEN", ""),
+            lambda msg: print(msg, flush=True),
+            threading.Event(),
+        )
+    except Exception as e:
+        print(f"ERROR: {e}", file=sys.stderr, flush=True)
+        raise SystemExit(1) from e
 
-    # Update the mini file to point at more questions for dev testing
-    mini_path = DATA_DIR / "mmlu_pro_mini.json"
-    with open(mini_path, "w", encoding="utf-8") as f:
-        json.dump(samples[:10], f, indent=2, ensure_ascii=False)
-    print(f"Updated {mini_path} with {min(10, len(samples))} samples")
-
-    return len(samples)
 
 if __name__ == "__main__":
-    count = download_mmlu_pro()
-    print(f"Done. Dataset has {count} problems.")
+    main()

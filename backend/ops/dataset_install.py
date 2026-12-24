@@ -10,17 +10,22 @@ import asyncio
 import json
 import logging
 import os
-import subprocess
-import sys
+import re
+import shutil
+import threading
 import time
+import uuid
 from pathlib import Path
 
 import pandas as pd
 
-from backend.config import ROOT, EXE_DIR, BENCH_NAMES, DATASETS
+from backend.config import BENCH_NAMES, DATASETS
+from backend.datasets_fetch.common import FetchCancelled, check_cancel
+from backend.ops.errors import DatasetInstallError, InstallBusyError, InstallJobNotFoundError
 from backend.ops.secrets import (
     _protect_secret, _read_secret, _harden_secret_file, _migrate_legacy_secret,
 )
+from backend.paths import dataset_install_dir, dataset_search_dirs, records_dir
 
 
 logger = logging.getLogger(__name__)
@@ -29,7 +34,7 @@ _dataset_scan_cache: pd.DataFrame | None = None
 _dataset_scan_cache_time: float = 0.0
 _DATASET_SCAN_CACHE_TTL = 30.0  # seconds
 
-HF_TOKEN_FILE = ROOT / "records" / ".hf_token"
+HF_TOKEN_FILE = records_dir() / ".hf_token"
 
 
 def _dataset_files(rel_path) -> list:
@@ -87,10 +92,9 @@ def _scan_datasets() -> pd.DataFrame:
         total_bytes = 0
         found = True
         for f in files:
-            candidates = [ROOT / f, Path.cwd() / f]
-            if EXE_DIR:
-                candidates.extend([EXE_DIR / f, EXE_DIR.parent / f])
-            existing = next((p for p in candidates if p.exists()), None)
+            resolved = _resolve_dataset_file(f)
+            candidates = [resolved] if resolved is not None else []
+            existing = resolved
             if existing is None:
                 found = False
                 break
@@ -153,12 +157,34 @@ def _fetch_timeout() -> int:
     return value if value > 0 else _DEFAULT_FETCH_TIMEOUT
 
 
+def _candidate_paths(rel_file: str) -> list[Path]:
+    """Every location a dataset rel-path may live, via backend.paths only.
+
+    ``dataset_search_dirs()`` yields data directories (bundled, install,
+    launch, exe-adjacent); a rel-path like ``data/x.json`` resolves inside
+    each, and any other rel-path (``.aider-bench/...``) resolves against
+    each search dir's parent. ROOT is the install dir's parent in both
+    source and frozen layouts, so this covers the historical candidates
+    without hardcoding ROOT/cwd/_MEIPASS here (BM-AUD-020c).
+    """
+    rel = str(rel_file).replace("\\", "/")
+    candidates: list[Path] = []
+    seen: set[str] = set()
+    for search_dir in dataset_search_dirs():
+        variants = [search_dir.parent / rel]
+        if rel.startswith("data/"):
+            variants.append(search_dir / rel[len("data/"):])
+        for variant in variants:
+            key = str(variant)
+            if key not in seen:
+                seen.add(key)
+                candidates.append(variant)
+    return candidates
+
+
 def _resolve_dataset_file(rel_file: str) -> Path | None:
     """Locate one dataset file exactly like the scan/readiness logic does."""
-    candidates = [ROOT / rel_file, Path.cwd() / rel_file]
-    if EXE_DIR:
-        candidates.extend([EXE_DIR / rel_file, EXE_DIR.parent / rel_file])
-    return next((p for p in candidates if p.exists()), None)
+    return next((p for p in _candidate_paths(rel_file) if p.exists()), None)
 
 
 def _check_json_structure(path: Path) -> None:
@@ -182,6 +208,21 @@ def _check_json_structure(path: Path) -> None:
         raise ValueError("truncated (missing closing bracket)")
 
 
+def _validate_json_file(path: Path) -> str | None:
+    """Light post-install check on one concrete path; error message or None."""
+    if path.suffix.lower() != ".json" or not path.is_file():
+        return None
+    try:
+        if path.stat().st_size > _JSON_FULL_CHECK_MAX_BYTES:
+            _check_json_structure(path)
+        else:
+            with open(path, encoding="utf-8") as f:
+                json.load(f)
+    except Exception as e:
+        return f"{path.name} is not valid JSON ({type(e).__name__}: {e})"
+    return None
+
+
 def _validate_installed_dataset(rel_path) -> str | None:
     """Light post-install check; return an error message or None when OK.
 
@@ -193,109 +234,336 @@ def _validate_installed_dataset(rel_path) -> str | None:
         path = _resolve_dataset_file(rel_file)
         if path is None:
             return f"expected file was not written: {rel_file}"
-        if path.suffix.lower() != ".json":
-            continue
-        try:
-            if path.stat().st_size > _JSON_FULL_CHECK_MAX_BYTES:
-                _check_json_structure(path)
-            else:
-                with open(path, encoding="utf-8") as f:
-                    json.load(f)
-        except Exception as e:
-            return f"{rel_file} is not valid JSON ({type(e).__name__}: {e})"
+        problem = _validate_json_file(path)
+        if problem:
+            return f"{rel_file}: {problem}"
     return None
 
 
+def _validate_staged(staging: Path, outputs) -> str | None:
+    """Validate every declared output inside a staging tree before replace."""
+    for rel in outputs:
+        path = staging / rel
+        if not path.exists():
+            return f"expected file was not written: {rel}"
+        problem = _validate_json_file(path)
+        if problem:
+            return f"{rel}: {problem}"
+    return None
+
+
+def _staging_root() -> Path:
+    return dataset_install_dir() / ".staging"
+
+
+def sweep_stale_staging() -> int:
+    """Remove leftover staging dirs from interrupted installs (startup)."""
+    root = _staging_root()
+    if not root.is_dir():
+        return 0
+    removed = 0
+    for child in root.iterdir():
+        if child.is_dir():
+            shutil.rmtree(child, ignore_errors=True)
+            removed += 1
+    return removed
+
+
+def _atomic_replace(staging: Path, final_root: Path, outputs, job_id: str) -> None:
+    """Move staged outputs into place, restoring the old copy on any failure.
+
+    Existing destinations are first moved aside under ``staging/.backup``
+    (same volume, so the moves are renames); each staged output is then
+    ``os.replace``-d in. On failure every moved-aside original is restored
+    and any partially installed new output removed, leaving the previous
+    dataset byte-identical.
+    """
+    backup_root = staging / ".backup"
+    moved_aside: list[tuple[Path, Path]] = []  # (backup, destination)
+    installed: list[Path] = []
+    try:
+        for rel in outputs:
+            src = staging / rel
+            if not src.exists():
+                raise FileNotFoundError(f"staged output missing: {rel}")
+            dst = final_root / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            if dst.exists():
+                backup = backup_root / rel
+                backup.parent.mkdir(parents=True, exist_ok=True)
+                shutil.move(str(dst), str(backup))
+                moved_aside.append((backup, dst))
+            os.replace(src, dst)
+            installed.append(dst)
+    except BaseException:
+        for dst in reversed(installed):
+            try:
+                if dst.is_dir():
+                    shutil.rmtree(dst, ignore_errors=True)
+                elif dst.exists():
+                    dst.unlink()
+            except OSError:
+                pass
+        for backup, dst in reversed(moved_aside):
+            try:
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.move(str(backup), str(dst))
+            except OSError:
+                logger.warning("failed to restore backed-up dataset %s", dst,
+                               exc_info=True)
+        raise
+    _ = job_id  # backup location already carries the job-scoped staging dir
+
+
+def _install_root() -> Path:
+    """Final destination root mirroring the fetcher target_dir (ROOT)."""
+    return dataset_install_dir().parent
+
+
+def _effective_hf_token(hf_token: str) -> str:
+    return hf_token or _load_hf_token() or os.environ.get("HF_TOKEN", "")
+
+
+def _fetcher_for(bench_name: str):
+    from backend.datasets_fetch import ensure_loaded, fetcher_availability
+
+    fetcher = ensure_loaded().get(bench_name)
+    if fetcher is None:
+        raise DatasetInstallError(
+            f"{bench_name} has no in-process dataset fetcher "
+            "(it is bundled or was never installable).")
+    availability = fetcher_availability(bench_name)
+    if not availability["available"]:
+        raise DatasetInstallError(availability["message"])
+    return fetcher
+
+
+def _install_one(bench_name: str, hf_token: str, progress, cancel: threading.Event,
+                 job_id: str) -> str:
+    """Fetch one dataset into staging, validate, atomically replace. Blocking."""
+    fetcher = _fetcher_for(bench_name)
+    timeout = _fetch_timeout()
+    timed_out = threading.Event()
+    item_cancel = threading.Event()
+
+    def _link_cancel():
+        while not item_cancel.is_set():
+            if cancel.is_set():
+                item_cancel.set()
+                return
+            item_cancel.wait(0.25)
+
+    linker = threading.Thread(target=_link_cancel, daemon=True,
+                              name=f"install-link-{bench_name}")
+    linker.start()
+    timer = threading.Timer(timeout, lambda: (timed_out.set(), item_cancel.set()))
+    timer.daemon = True
+    timer.start()
+
+    slug = re.sub(r"[^A-Za-z0-9]+", "-", bench_name).strip("-").lower() or "dataset"
+    staging = _staging_root() / f"{slug}-{job_id}"
+    staging.mkdir(parents=True, exist_ok=True)
+    try:
+        check_cancel(item_cancel)
+        try:
+            fetcher.fetch(staging, hf_token, progress, item_cancel)
+        except FetchCancelled:
+            if timed_out.is_set():
+                raise TimeoutError(
+                    f"Installation timed out for {bench_name} after {timeout}s. "
+                    "Re-run the install to finish it (set "
+                    "BENCHMAX_DATASET_FETCH_TIMEOUT to raise the limit).") from None
+            raise
+        if timed_out.is_set():
+            raise TimeoutError(
+                f"Installation timed out for {bench_name} after {timeout}s. "
+                "Re-run the install to finish it (set "
+                "BENCHMAX_DATASET_FETCH_TIMEOUT to raise the limit).")
+        check_cancel(item_cancel)
+        problem = _validate_staged(staging, fetcher.outputs)
+        if problem:
+            raise RuntimeError(
+                f"{bench_name} download finished but the dataset looks "
+                f"invalid: {problem}")
+        if cancel.is_set():
+            raise FetchCancelled("dataset install cancelled")
+        _atomic_replace(staging, _install_root(), fetcher.outputs, job_id)
+    finally:
+        timer.cancel()
+        item_cancel.set()
+        shutil.rmtree(staging, ignore_errors=True)
+    global _dataset_scan_cache, _dataset_scan_cache_time
+    _dataset_scan_cache = None
+    _dataset_scan_cache_time = 0.0
+    return f"{bench_name} installed successfully."
+
+
+def _dataset_installed(bench_name: str) -> bool:
+    entry = DATASETS.get(bench_name)
+    if not entry:
+        return True
+    return all(_resolve_dataset_file(f) is not None
+               for f in _dataset_files(entry[0]))
+
+
+def _run_install_job(job_id: str, benchmarks: list[str], hf_token: str) -> None:
+    from backend.ops.state import install_cancel_event, install_job_update
+
+    cancel = install_cancel_event(job_id, create=True)
+    install_job_update(job_id, status="running", started_at=time.time(),
+                       progress=f"Installing {benchmarks[0]}..." if benchmarks else "")
+    items: list[dict] = []
+    status = "completed"
+    try:
+        for index, name in enumerate(benchmarks):
+            if cancel.is_set():
+                status = "cancelled"
+                break
+            install_job_update(
+                job_id, progress=f"[{index + 1}/{len(benchmarks)}] Installing {name}...")
+
+            def _progress(msg, _name=name, _i=index, _n=len(benchmarks)):
+                install_job_update(
+                    job_id, progress=f"[{_i + 1}/{_n}] {_name}: {msg}")
+
+            try:
+                message = _install_one(name, hf_token, _progress, cancel, job_id)
+                items.append({"benchmark": name, "status": "installed",
+                              "message": message})
+            except FetchCancelled:
+                items.append({"benchmark": name, "status": "cancelled",
+                              "message": "cancelled"})
+                status = "cancelled"
+                break
+            except Exception as e:
+                items.append({"benchmark": name, "status": "failed",
+                              "message": f"{type(e).__name__}: {e}"})
+                if status == "completed":
+                    status = "failed"
+            install_job_update(job_id, items=list(items))
+    except Exception as e:  # runner-level failure; surface it on the job
+        logger.warning("install job %s failed outside a single item", job_id,
+                       exc_info=True)
+        status = "failed"
+        items.append({"benchmark": "", "status": "failed",
+                      "message": f"{type(e).__name__}: {e}"})
+    if cancel.is_set() and status == "completed":
+        status = "cancelled"
+    summary = "; ".join(
+        f"{i['benchmark']}: {i['status']}" for i in items if i["benchmark"]) \
+        or ("All datasets already installed." if not benchmarks else status)
+    install_job_update(job_id, status=status, items=list(items),
+                       finished_at=time.time(), message=summary,
+                       progress=summary)
+
+
+def _start_job(benchmarks: list[str], hf_token: str, *, kind: str) -> dict:
+    from backend.ops.state import (
+        install_cancel_event, install_job_try_claim)
+
+    job_id = uuid.uuid4().hex[:12]
+    job = {
+        "job_id": job_id, "kind": kind, "benchmarks": list(benchmarks),
+        "status": "queued", "progress": "", "message": "", "items": [],
+        "created_at": time.time(), "started_at": None, "finished_at": None,
+    }
+    install_cancel_event(job_id, create=True)
+    if not install_job_try_claim(job):
+        raise InstallBusyError(
+            "A dataset install is already in progress; wait for it to finish "
+            "or cancel it first.")
+    token = _effective_hf_token(hf_token)
+    thread = threading.Thread(
+        target=_run_install_job, args=(job_id, list(benchmarks), token),
+        daemon=True, name=f"dataset-install-{job_id}")
+    thread.start()
+    from backend.ops.state import install_job_get
+    return install_job_get(job_id) or job
+
+
+def start_install_job(bench_name: str, hf_token: str = "") -> dict:
+    """Start an async install job for one benchmark. Returns the job dict."""
+    entry = DATASETS.get(bench_name)
+    if not entry:
+        raise DatasetInstallError(f"No dataset entry for {bench_name}.")
+    if not entry[1]:
+        raise DatasetInstallError(
+            f"{bench_name} does not require installation (bundled).")
+    _fetcher_for(bench_name)  # registered + deps available, or a clear error
+    return _start_job([bench_name], hf_token, kind="single")
+
+
+def start_install_all_job(hf_token: str = "") -> dict:
+    """Start an async install-all job over every missing dataset (sequential)."""
+    from backend.datasets_fetch import ensure_loaded
+
+    ensure_loaded()
+    missing = [name for name in BENCH_NAMES
+               if name in DATASETS and DATASETS[name][1]
+               and not _dataset_installed(name)]
+    return _start_job(missing, hf_token, kind="all")
+
+
+def get_install_status() -> dict:
+    """{active, jobs} snapshot for the install-status endpoint/polling."""
+    from backend.ops.state import active_install_job, install_jobs_snapshot
+
+    return {"active": active_install_job(), "jobs": install_jobs_snapshot()}
+
+
+def cancel_install_job(job_id: str) -> dict:
+    """Signal a job's cancel event. Returns the job snapshot (404 if unknown)."""
+    from backend.ops.state import install_cancel_event, install_job_get, install_job_update
+
+    job = install_job_get(job_id)
+    if job is None:
+        raise InstallJobNotFoundError(job_id)
+    event = install_cancel_event(job_id)
+    if event is not None:
+        event.set()
+    if job.get("status") in ("queued", "running"):
+        install_job_update(job_id, progress="Cancelling...")
+    return install_job_get(job_id) or job
+
+
 async def install_dataset(bench_name: str, hf_token: str = "") -> str:
-    """Install a single benchmark dataset by running its fetch script.
+    """Compatibility wrapper: install one dataset synchronously, return status.
 
-    Args:
-        bench_name: Benchmark name (e.g. "HumanEval", "MMLU-Pro").
-        hf_token: Optional HuggingFace token for gated datasets.
-
-    Returns:
-        str: Status message with success/error details.
+    Kept for internal/legacy callers; the REST API uses the async job
+    surface (``start_install_job``) so installs report progress and can be
+    cancelled. Runs the same staging/atomic-replace path in a thread.
     """
     entry = DATASETS.get(bench_name)
     if not entry:
         return f"No dataset entry for {bench_name}."
-    _, script_rel = entry
-    if not script_rel:
+    if not entry[1]:
         return f"{bench_name} does not require installation (bundled)."
-    script = ROOT / script_rel
-    if not script.exists():
-        return f"Fetch script not found: {script}"
-
-    env = os.environ.copy()
-    if hf_token:
-        env["HF_TOKEN"] = hf_token
-    else:
-        saved_token = _load_hf_token()
-        if saved_token:
-            env["HF_TOKEN"] = saved_token
-
-    timeout = _fetch_timeout()
+    cancel = threading.Event()
     try:
-        result = await asyncio.to_thread(
-            subprocess.run,
-            [sys.executable, str(script)],
-            capture_output=True, text=True, timeout=timeout, env=env,
-        )
-        output = (result.stdout + "\n" + result.stderr).strip()
-        if result.returncode == 0:
-            problem = _validate_installed_dataset(entry[0])
-            if problem:
-                return (
-                    f"{bench_name} install reported success but the dataset looks "
-                    f"invalid: {problem}"
-                )
-            global _dataset_scan_cache, _dataset_scan_cache_time
-            _dataset_scan_cache = None
-            return f"{bench_name} installed successfully."
-        else:
-            return f"Installation failed:\n{output[:500]}"
-    except subprocess.TimeoutExpired:
-        return (
-            f"Installation timed out for {bench_name} after {timeout}s. The download "
-            "was interrupted and a partial file may have been written. Re-run the "
-            "install to finish it (set BENCHMAX_DATASET_FETCH_TIMEOUT to raise the limit)."
-        )
+        return await asyncio.to_thread(
+            _install_one, bench_name, _effective_hf_token(hf_token),
+            lambda msg: None, cancel, uuid.uuid4().hex[:12])
+    except DatasetInstallError as e:
+        return str(e)
+    except FetchCancelled:
+        return f"Installation cancelled for {bench_name}."
     except Exception as e:
-        return f"Error: {e}"
+        return f"Installation failed for {bench_name}: {e}"
 
 
 async def install_all_missing(hf_token: str = "") -> str:
-    """Install all benchmark datasets that are not yet present on disk.
-
-    Args:
-        hf_token: Optional HuggingFace token for gated datasets.
-
-    Returns:
-        str: Summary of which datasets were installed/skipped/failed.
-    """
+    """Compatibility wrapper: install every missing dataset sequentially."""
     results = []
     for name in BENCH_NAMES:
         entry = DATASETS.get(name)
-        if not entry:
-            continue
-        rel_path, script_rel = entry
-        files = _dataset_files(rel_path)
-        found = True
-        for f in files:
-            candidates = [ROOT / f, Path.cwd() / f]
-            if EXE_DIR:
-                candidates.extend([EXE_DIR / f, EXE_DIR.parent / f])
-            if not any(p.exists() for p in candidates):
-                found = False
-                break
-        if found:
+        if not entry or not entry[1] or _dataset_installed(name):
             continue
         status = await install_dataset(name, hf_token)
         results.append(f"{name}: {status}")
     global _dataset_scan_cache, _dataset_scan_cache_time
     _dataset_scan_cache = None
+    _dataset_scan_cache_time = 0.0
     return "\n".join(results) if results else "All datasets already installed."
-
 
 def _load_hf_token() -> str:
     if HF_TOKEN_FILE.exists():

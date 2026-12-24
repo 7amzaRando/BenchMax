@@ -46,20 +46,38 @@ def test_atomic_write_failure_keeps_original_and_cleans_up(tmp_path):
     assert not list(tmp_path.glob("*.tmp"))
 
 
-# ── install_dataset: timeout + post-install validation ──────────────────────
+# ── install_dataset: staging + atomic replace (BM-AUD-020b) ─────────────────
+#
+# The installer no longer shells out to fetch scripts: it runs the registered
+# in-process fetcher into a staging tree, validates the staged outputs, then
+# atomically replaces the final files. These tests pin that a failed,
+# invalid, missing or timed-out install leaves the previous dataset
+# byte-identical.
+
+from backend.datasets_fetch.common import check_cancel  # noqa: E402
+
+
+class _FakeFetcher:
+    def __init__(self, behavior):
+        self.behavior = behavior
+        self.outputs = ("data/fake_full.json", "data/fake_mini.json")
+
+    def fetch(self, target_dir, hf_token, progress, cancel):
+        self.behavior(target_dir, progress, cancel)
+
 
 @pytest.fixture
 def install_env(tmp_path, monkeypatch):
-    """Point install_dataset at a temp tree with a fake fetch script."""
-    script = tmp_path / "scripts" / "fetch_fake.py"
-    script.parent.mkdir()
-    script.write_text("print('ok')\n", encoding="utf-8")
+    """Point the installer at a temp tree with a fake registered fetcher."""
     data_file = tmp_path / "data" / "fake_full.json"
+    mini_file = tmp_path / "data" / "fake_mini.json"
     data_file.parent.mkdir()
+    data_file.write_text('[{"previous": true}]', encoding="utf-8")
+    mini_file.write_text('[{"previous_mini": true}]', encoding="utf-8")
 
-    monkeypatch.setattr(ds, "ROOT", tmp_path)
-    monkeypatch.setattr(ds, "EXE_DIR", None)
     monkeypatch.setattr(ds, "HF_TOKEN_FILE", tmp_path / ".hf_token")
+    monkeypatch.setattr(ds, "_staging_root", lambda: tmp_path / ".staging")
+    monkeypatch.setattr(ds, "_install_root", lambda: tmp_path)
     monkeypatch.setattr(
         ds, "DATASETS",
         {"FakeBench": ("data/fake_full.json", "scripts/fetch_fake.py")},
@@ -68,59 +86,80 @@ def install_env(tmp_path, monkeypatch):
     return data_file
 
 
-def _completed(returncode=0, stdout="ok", stderr=""):
-    return subprocess.CompletedProcess(
-        args=["script"], returncode=returncode, stdout=stdout, stderr=stderr
-    )
+def _use_fetcher(monkeypatch, behavior):
+    monkeypatch.setattr(ds, "_fetcher_for",
+                        lambda name: _FakeFetcher(behavior))
 
 
-def test_install_uses_configurable_timeout(install_env, monkeypatch):
-    install_env.write_text("[]", encoding="utf-8")
+def _write_outputs(target_dir, full='[{"new": true}]', mini='[{"m": 1}]'):
+    (target_dir / "data").mkdir(parents=True, exist_ok=True)
+    if full is not None:
+        (target_dir / "data" / "fake_full.json").write_text(full, encoding="utf-8")
+    if mini is not None:
+        (target_dir / "data" / "fake_mini.json").write_text(mini, encoding="utf-8")
+
+
+def test_install_success_replaces_atomically(install_env, monkeypatch):
     monkeypatch.setenv("BENCHMAX_DATASET_FETCH_TIMEOUT", "4321")
-    seen = {}
-
-    def fake_run(*args, **kwargs):
-        seen["timeout"] = kwargs.get("timeout")
-        return _completed()
-
-    monkeypatch.setattr(ds.subprocess, "run", fake_run)
+    _use_fetcher(monkeypatch, lambda td, p, c: _write_outputs(td))
 
     msg = asyncio.run(ds.install_dataset("FakeBench"))
 
     assert "installed successfully" in msg
-    assert seen["timeout"] == 4321
+    assert json.loads(install_env.read_text(encoding="utf-8")) == [{"new": True}]
+    assert json.loads((install_env.parent / "fake_mini.json").read_text(encoding="utf-8")) == [{"m": 1}]
+    assert not list((install_env.parents[1] / ".staging").glob("*"))
 
 
-def test_install_timeout_reports_interruption(install_env, monkeypatch):
-    def fake_run(*args, **kwargs):
-        raise subprocess.TimeoutExpired(cmd="script", timeout=kwargs.get("timeout"))
+def test_install_timeout_reports_interruption_and_keeps_old(install_env, monkeypatch):
+    monkeypatch.setenv("BENCHMAX_DATASET_FETCH_TIMEOUT", "1")
 
-    monkeypatch.setattr(ds.subprocess, "run", fake_run)
+    def slow(target_dir, progress, cancel):
+        # cooperative fetcher: polls cancel between chunks, like the real ones
+        for _ in range(100):
+            check_cancel(cancel)
+            cancel.wait(0.1)
+
+    _use_fetcher(monkeypatch, slow)
 
     msg = asyncio.run(ds.install_dataset("FakeBench"))
 
     assert "timed out" in msg
-    assert "interrupted" in msg
-    assert "partial file" in msg
+    assert install_env.read_text(encoding="utf-8") == '[{"previous": true}]'
 
 
-def test_install_rejects_invalid_json(install_env, monkeypatch):
-    install_env.write_text('[{"truncated": ', encoding="utf-8")
-    monkeypatch.setattr(ds.subprocess, "run", lambda *a, **k: _completed())
+def test_install_rejects_invalid_json_and_keeps_old(install_env, monkeypatch):
+    _use_fetcher(monkeypatch,
+                 lambda td, p, c: _write_outputs(td, full='[{"truncated": '))
 
     msg = asyncio.run(ds.install_dataset("FakeBench"))
 
     assert "invalid" in msg
     assert "installed successfully" not in msg
+    assert install_env.read_text(encoding="utf-8") == '[{"previous": true}]'
 
 
-def test_install_reports_missing_expected_file(install_env, monkeypatch):
-    monkeypatch.setattr(ds.subprocess, "run", lambda *a, **k: _completed())
+def test_install_reports_missing_expected_file_and_keeps_old(install_env, monkeypatch):
+    _use_fetcher(monkeypatch, lambda td, p, c: _write_outputs(td, full=None))
 
     msg = asyncio.run(ds.install_dataset("FakeBench"))
 
     assert "not written" in msg
     assert "installed successfully" not in msg
+    assert install_env.read_text(encoding="utf-8") == '[{"previous": true}]'
+
+
+def test_install_fetch_failure_keeps_old(install_env, monkeypatch):
+    def boom(target_dir, progress, cancel):
+        _write_outputs(target_dir)
+        raise RuntimeError("network exploded")
+
+    _use_fetcher(monkeypatch, boom)
+
+    msg = asyncio.run(ds.install_dataset("FakeBench"))
+
+    assert "failed" in msg.lower() or "exploded" in msg
+    assert install_env.read_text(encoding="utf-8") == '[{"previous": true}]'
 
 
 # ── legacy plaintext secrets migrate on read ────────────────────────────────
@@ -171,7 +210,7 @@ class _Proc:
     returncode = 0
 
 
-@pytest.mark.parametrize("module", [ds, secret_store])
+@pytest.mark.parametrize("module", [secret_store])
 def test_icacls_grant_is_unquoted(module, tmp_path, monkeypatch):
     if module.os.name != "nt":
         pytest.skip("icacls is Windows-only")

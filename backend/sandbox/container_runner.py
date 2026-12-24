@@ -119,6 +119,91 @@ def _reliability_guard():
     os.environ["OMP_NUM_THREADS"] = "1"
 
 
+# ── Capability audit hook (sandbox-import-isolation ticket) ─────
+#
+# The __import__ hooks below are defense in depth only: candidate code that
+# reaches importlib/sys.modules pivots straight past them (and LiveCodeBench
+# legitimately allows all of stdlib). What actually confines candidate code
+# is the Docker container (no network / filtered egress, read-only root,
+# --cap-drop ALL, no-new-privileges) plus the BM-AUD-016 supervisor split.
+#
+# On top of that, executors whose benchmarks never legitimately spawn
+# processes or touch the network (HumanEval, LiveCodeBench, CRUXEval) run
+# under a sys.addaudithook scope: audit hooks cannot be removed once added,
+# so importlib/os/sys pivots cannot shed it. While the scope is active it
+# denies process creation, socket/DNS/urllib egress, imports of the
+# benchmark's denied roots (LiveCodeBench: subprocess/multiprocessing/
+# ctypes/...), and file writes outside the workspace. The hook deactivates
+# when the executor returns, so host-side test runs are unaffected.
+# BigCodeBench is deliberately NOT scoped: official BigCodeBench semantics
+# grant full builtins/imports (tasks use subprocess/network) inside the
+# filtered-egress container. _execute_python is likewise unscoped by design
+# (arbitrary agent code; the container is its boundary).
+
+_PROCESS_EVENTS = frozenset({
+    "subprocess.Popen", "os.exec", "os.spawn", "os.system",
+    "os.fork", "os.forkpty", "pty.spawn",
+})
+_NETWORK_EVENTS = frozenset({
+    "socket.connect", "socket.sendto", "socket.sendmsg",
+    "socket.getaddrinfo", "socket.gethostbyname", "socket.gethostbyname_ex",
+    "urllib.Request",
+})
+
+
+def _capability_hook(tmpdir, deny_import_roots, state):
+    allowed_write_roots = []
+    for root in (tmpdir, os.environ.get("TMPDIR"), "/tmp"):
+        if root:
+            allowed_write_roots.append(os.path.realpath(root))
+
+    def _is_write(mode, flags):
+        if isinstance(mode, str) and any(c in mode for c in "wax+"):
+            return True
+        try:
+            return bool(flags & (os.O_WRONLY | os.O_RDWR | os.O_CREAT
+                                 | os.O_TRUNC | os.O_APPEND))
+        except Exception:
+            return False
+
+    def hook(event, args):
+        if not state["active"]:
+            return
+        if event in _PROCESS_EVENTS:
+            raise PermissionError(
+                f"process creation denied in sandbox ({event})")
+        if event in _NETWORK_EVENTS:
+            raise PermissionError(
+                f"network access denied in sandbox ({event})")
+        if event == "import" and deny_import_roots:
+            module = args[0] if args else ""
+            top = str(module).split(".")[0]
+            if top in deny_import_roots:
+                raise PermissionError(
+                    f"import of '{top}' denied in sandbox")
+        if event == "open" and len(args) >= 2:
+            path, mode = args[0], args[1]
+            flags = args[2] if len(args) > 2 else 0
+            if isinstance(path, (str, os.PathLike)) and _is_write(mode, flags):
+                real = os.path.realpath(str(path))
+                if not any(real == r or real.startswith(r + os.sep)
+                           for r in allowed_write_roots):
+                    raise PermissionError(
+                        f"write outside sandbox workspace denied: {path}")
+    return hook
+
+
+@contextlib.contextmanager
+def _capability_scope(tmpdir, deny_import_roots=frozenset()):
+    """Install the capability audit hook for one executor run (see above)."""
+    state = {"active": True}
+    sys.addaudithook(_capability_hook(tmpdir, deny_import_roots, state))
+    try:
+        yield
+    finally:
+        state["active"] = False
+
+
 # ── Import whitelists ─────────────────────────────────────────────
 
 # Capability modules (builtins/os/socket) are deliberately absent: importing
@@ -171,8 +256,10 @@ def _safe_lcb_import(name, globals=None, locals=None, fromlist=(), level=0):
     top = name.split(".")[0]
     # importlib is allowed (unittest.mock needs it). Known residual: candidate
     # code can reach denied modules through importlib.import_module or
-    # sys.modules; the container (no network, read-only root, caps dropped) is
-    # the actual isolation boundary, the hook is defense in depth.
+    # sys.modules — the executor's capability audit hook (above) denies the
+    # denied imports at the audit layer and blocks process/network egress
+    # regardless of pivot, and the container (no network, read-only root,
+    # caps dropped) remains the actual isolation boundary.
     if top in _LCB_IMPORT_DENY:
         raise ImportError(f"Import of '{name}' is not allowed in LiveCodeBench sandbox")
     if top not in sys.stdlib_module_names and top != "importlib":
@@ -251,6 +338,11 @@ def _sandboxed_open(tmpdir, original_open):
 # ── HumanEval executor ────────────────────────────────────────────
 
 def _execute_humaneval(config):
+    with _capability_scope(config.get("tmpdir") or os.getcwd()):
+        return _execute_humaneval_inner(config)
+
+
+def _execute_humaneval_inner(config):
     entry_point = config["entry_point"]
     prompt = config["prompt"]
     completion = config["completion"]
@@ -441,6 +533,11 @@ def _has_top_level_yield(code: str) -> bool:
 
 
 def _execute_livecodebench(config):
+    with _capability_scope(config.get("tmpdir") or os.getcwd(), _LCB_IMPORT_DENY):
+        return _execute_livecodebench_inner(config)
+
+
+def _execute_livecodebench_inner(config):
     code = config["code"]
     input_output = config["input_output"]
     timeout = config.get("timeout", 10.0)
@@ -881,6 +978,11 @@ def _run_cpp_test(sample, tmpdir):
 
 
 def _execute_cruxeval(config):
+    with _capability_scope(config.get("tmpdir") or os.getcwd()):
+        return _execute_cruxeval_inner(config)
+
+
+def _execute_cruxeval_inner(config):
     """CRUXEval input-generation check.
 
     Execs the problem's function `f` inside the container and asserts it

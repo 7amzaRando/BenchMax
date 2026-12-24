@@ -47,10 +47,14 @@ def _headers() -> dict:
     return {"Authorization": f"Bearer {TOKEN}"} if TOKEN else {}
 
 
-def _api(method: str, path: str, body: dict | None = None, params: dict | None = None) -> dict:
+async def _api(method: str, path: str, body: dict | None = None, params: dict | None = None) -> dict:
+    # Async on purpose (mcp-self-call-deadlock ticket): the mounted /mcp
+    # endpoint shares the BenchMax event loop, so a synchronous httpx call
+    # here blocked the very loop that had to serve the request and hung
+    # until timeout. Awaiting the socket keeps the loop free to answer.
     try:
-        with httpx.Client(base_url=BASE, timeout=60.0, headers=_headers()) as c:
-            r = c.request(method, path, json=body, params=params)
+        async with httpx.AsyncClient(base_url=BASE, timeout=60.0, headers=_headers()) as c:
+            r = await c.request(method, path, json=body, params=params)
             r.raise_for_status()
             data = r.json()
     except (httpx.ConnectError, httpx.ConnectTimeout) as e:
@@ -94,13 +98,13 @@ def _require_running_server() -> None:
 
 
 @mcp.tool()
-def list_benchmarks() -> dict:
+async def list_benchmarks() -> dict:
     """List all 36 built-in BenchMax benchmarks (plus any user-authored custom ones)."""
-    return _api("GET", "/api/benchmarks")
+    return await _api("GET", "/api/benchmarks")
 
 
 @mcp.tool()
-def run_benchmark(model: str, benchmark: str, quick_test: bool = True,
+async def run_benchmark(model: str, benchmark: str, quick_test: bool = True,
                   max_tokens: int = 2048, temperature: float | None = None,
                   stream_timeout: float | None = None, stream_retries: int | None = None,
                   notes: str = "", pause_on_no_answer: bool | None = None) -> dict:
@@ -117,11 +121,11 @@ def run_benchmark(model: str, benchmark: str, quick_test: bool = True,
         body["notes"] = notes
     if pause_on_no_answer is not None:
         body["pause_on_no_answer"] = pause_on_no_answer
-    return _api("POST", "/api/run/start", body)
+    return await _api("POST", "/api/run/start", body)
 
 
 @mcp.tool()
-def run_batch(model: str, benchmarks: list[str], quick_test: bool = True,
+async def run_batch(model: str, benchmarks: list[str], quick_test: bool = True,
               max_tokens: int = 2048, stream_timeout: float | None = None,
               stream_retries: int | None = None, notes: str = "",
               pause_on_no_answer: bool | None = None) -> dict:
@@ -136,28 +140,28 @@ def run_batch(model: str, benchmarks: list[str], quick_test: bool = True,
         body["notes"] = notes
     if pause_on_no_answer is not None:
         body["pause_on_no_answer"] = pause_on_no_answer
-    return _api("POST", "/api/batch/start", body)
+    return await _api("POST", "/api/batch/start", body)
 
 
 @mcp.tool()
-def get_status(run_id: int) -> dict:
+async def get_status(run_id: int) -> dict:
     """Check run progress: status, accuracy, samples done, TPS."""
-    return _api("GET", f"/api/run/{run_id}/status")
+    return await _api("GET", f"/api/run/{run_id}/status")
 
 
 @mcp.tool()
-def control_run(run_id: int, action: str) -> dict:
+async def control_run(run_id: int, action: str) -> dict:
     """Pause, resume, or halt a run. action is pause|resume|halt."""
     action = action.lower()
     if action not in ("pause", "resume", "halt"):
         return {"error": "action must be pause, resume, or halt"}
     if action == "resume":
-        return _api("POST", f"/api/run/{run_id}/resume", body={})
-    return _api("POST", f"/api/run/{run_id}/{action}")
+        return await _api("POST", f"/api/run/{run_id}/resume", body={})
+    return await _api("POST", f"/api/run/{run_id}/{action}")
 
 
 @mcp.tool()
-def retry_failed_samples(run_id: int, api_url: str = "", api_key: str = "",
+async def retry_failed_samples(run_id: int, api_url: str = "", api_key: str = "",
                          only_skipped: bool = False,
                          failure_types: list[str] | None = None,
                          max_completion_tokens: int | None = None) -> dict:
@@ -177,48 +181,48 @@ def retry_failed_samples(run_id: int, api_url: str = "", api_key: str = "",
         body["failure_types"] = failure_types
     if max_completion_tokens is not None:
         body["max_completion_tokens"] = max_completion_tokens
-    return _api("POST", f"/api/run/{run_id}/retry-failed", body=body)
+    return await _api("POST", f"/api/run/{run_id}/retry-failed", body=body)
 
 
 @mcp.tool()
-def resume_queue() -> dict:
+async def resume_queue() -> dict:
     """List runs queued to start, FIFO. Both resumed runs and fresh runs queue
     here — they start one at a time automatically when the active run finishes.
     The list stays empty on an idle server (a resume on idle starts immediately)."""
-    return _api("GET", "/api/resume-queue")
+    return await _api("GET", "/api/resume-queue")
 
 
 @mcp.tool()
-def cancel_resume(run_id: int) -> dict:
+async def cancel_resume(run_id: int) -> dict:
     """Cancel a queued run — remove it from the queue so it never auto-starts.
     The run goes back to a visible, resumable status (PAUSED if it never
     started) and can be resumed again at any time."""
-    return _api("POST", f"/api/run/{run_id}/cancel-resume")
+    return await _api("POST", f"/api/run/{run_id}/cancel-resume")
 
 
 @mcp.tool()
-def move_queued_resume(run_id: int, direction: str) -> dict:
+async def move_queued_resume(run_id: int, direction: str) -> dict:
     """Move a queued run up or down in the FIFO queue. direction is 'up'
     (starts sooner) or 'down' (starts later). The queue is adjustable live —
     the freshly-queued run jumps the line, or drops behind earlier runs."""
     direction = (direction or "").lower()
     if direction not in ("up", "down"):
         return {"error": "direction must be 'up' or 'down'"}
-    return _api("POST", f"/api/resume-queue/{run_id}/move", body={"direction": direction})
+    return await _api("POST", f"/api/resume-queue/{run_id}/move", body={"direction": direction})
 
 
 @mcp.tool()
-def get_results(run_id: int) -> dict:
+async def get_results(run_id: int) -> dict:
     """Full run results: summary stats plus per-sample pass/fail."""
-    return _api("GET", f"/api/runs/{run_id}")
+    return await _api("GET", f"/api/runs/{run_id}")
 
 
 @mcp.tool()
-def list_history(limit: int = 20, status: str = "") -> dict:
+async def list_history(limit: int = 20, status: str = "") -> dict:
     """List past runs, newest first. status (e.g. COMPLETED) filters client-side —
     the server has no status filter on /api/runs."""
     params: dict = {"limit": max(1, min(limit, 500))}
-    d = _api("GET", "/api/runs", params=params)
+    d = await _api("GET", "/api/runs", params=params)
     if status:
         want = status.upper()
         runs = d.get("runs")
@@ -229,120 +233,120 @@ def list_history(limit: int = 20, status: str = "") -> dict:
 
 
 @mcp.tool()
-def compare_runs(run_ids: str) -> dict:
+async def compare_runs(run_ids: str) -> dict:
     """Compare runs head-to-head. run_ids is comma-separated, e.g. '12,13'."""
-    return _api("GET", "/api/comparison", params={"run_ids": run_ids})
+    return await _api("GET", "/api/comparison", params={"run_ids": run_ids})
 
 
 @mcp.tool()
-def get_telemetry() -> dict:
+async def get_telemetry() -> dict:
     """Live CPU/RAM/GPU/VRAM stats for the benchmark host."""
-    return _api("GET", "/api/telemetry")
+    return await _api("GET", "/api/telemetry")
 
 
 @mcp.tool()
-def set_endpoint(url: str) -> dict:
+async def set_endpoint(url: str) -> dict:
     """Set the default LLM provider endpoint (e.g. http://127.0.0.1:1234/v1).
     Validated, probed, and saved; runs without an explicit api_url use it.
     Models live in the provider (LM Studio/Ollama) — there is no separate
     model registry, so this plus list_models is the full setup path."""
-    return _api("POST", "/api/provider", {"url": url})
+    return await _api("POST", "/api/provider", {"url": url})
 
 
 @mcp.tool()
-def get_endpoint() -> dict:
+async def get_endpoint() -> dict:
     """Show the saved default provider endpoint."""
-    return _api("GET", "/api/provider")
+    return await _api("GET", "/api/provider")
 
 
 @mcp.tool()
-def list_models(api_url: str = "") -> dict:
+async def list_models(api_url: str = "") -> dict:
     """Model IDs currently loaded at the provider (default endpoint unless
     api_url is given). Run these names via run_benchmark."""
     params = {"api_url": api_url} if api_url else None
-    return _api("GET", "/api/models", params=params)
+    return await _api("GET", "/api/models", params=params)
 
 
 @mcp.tool()
-def check_endpoint_health(api_url: str = "") -> dict:
+async def check_endpoint_health(api_url: str = "") -> dict:
     """Is the LLM backend serving? Times the provider and counts loaded
     models. Call before a big run instead of burning it on a dead backend."""
     params = {"api_url": api_url} if api_url else None
-    return _api("GET", "/api/provider/health", params=params)
+    return await _api("GET", "/api/provider/health", params=params)
 
 
 @mcp.tool()
-def register_webhook(url: str, events: str = "") -> dict:
+async def register_webhook(url: str, events: str = "") -> dict:
     """POST this URL (JSON) when runs finish. Pass a comma-separated list of
     events to also receive run.progress / run.started / run.paused etc.; the
     default is completion only (legacy behavior). Returns an id."""
     body: dict = {"url": url}
     if events:
         body["events"] = [e.strip() for e in events.split(",") if e.strip()]
-    return _api("POST", "/api/webhooks", body)
+    return await _api("POST", "/api/webhooks", body)
 
 
 @mcp.tool()
-def list_webhooks() -> dict:
+async def list_webhooks() -> dict:
     """List registered webhooks (URLs masked) with their event subscriptions."""
-    return _api("GET", "/api/webhooks")
+    return await _api("GET", "/api/webhooks")
 
 
 @mcp.tool()
-def list_webhook_events() -> dict:
+async def list_webhook_events() -> dict:
     """Catalog of event ids a webhook can subscribe to."""
-    return _api("GET", "/api/webhooks/events")
+    return await _api("GET", "/api/webhooks/events")
 
 
 @mcp.tool()
-def set_webhook_events(hook_id: str, events: str) -> dict:
+async def set_webhook_events(hook_id: str, events: str) -> dict:
     """Replace a webhook's subscriptions with a comma-separated event list."""
-    return _api("PATCH", f"/api/webhooks/{hook_id}",
+    return await _api("PATCH", f"/api/webhooks/{hook_id}",
                 body={"events": [e.strip() for e in events.split(",") if e.strip()]})
 
 
 @mcp.tool()
-def delete_webhook(hook_id: str) -> dict:
+async def delete_webhook(hook_id: str) -> dict:
     """Remove a webhook by id."""
-    return _api("DELETE", f"/api/webhooks/{hook_id}")
+    return await _api("DELETE", f"/api/webhooks/{hook_id}")
 
 
 # — Rescore / sample inspector —
 
 @mcp.tool()
-def rescore_preview(run_id: int) -> dict:
+async def rescore_preview(run_id: int) -> dict:
     """Check whether a finished run can be re-graded with current scorers."""
-    return _api("GET", f"/api/run/{run_id}/rescore-preview")
+    return await _api("GET", f"/api/run/{run_id}/rescore-preview")
 
 
 @mcp.tool()
-def rescore_run(run_id: int, dry_run: bool = False, include_skipped: bool = False) -> dict:
+async def rescore_run(run_id: int, dry_run: bool = False, include_skipped: bool = False) -> dict:
     """Re-grade a finished run's stored responses WITHOUT calling the model.
     dry_run=True reports the diff without writing. include_skipped also
     re-grades Docker-unavailable skips (stored answers that were never graded).
     Best after a scorer fix."""
-    return _api("POST", f"/api/run/{run_id}/rescore",
+    return await _api("POST", f"/api/run/{run_id}/rescore",
                 body={"dry_run": dry_run, "include_skipped": include_skipped})
 
 
 @mcp.tool()
-def sample_meta(run_id: int, sample_id: int) -> dict:
+async def sample_meta(run_id: int, sample_id: int) -> dict:
     """Full stored metadata for one sample: usage, ITL, token split, tool calls,
     anti-loop trigger, request messages, scoring details."""
-    return _api("GET", f"/api/runs/{run_id}/samples/{sample_id}/meta")
+    return await _api("GET", f"/api/runs/{run_id}/samples/{sample_id}/meta")
 
 
 # — Data maintenance —
 
 @mcp.tool()
-def maintenance_overview() -> dict:
+async def maintenance_overview() -> dict:
     """Read-only local storage footprint: DB, backups, exports, logs and
     HuggingFace cache. Safe to call at any time."""
-    return _api("GET", "/api/maintenance/overview")
+    return await _api("GET", "/api/maintenance/overview")
 
 
 @mcp.tool()
-def run_maintenance(action: str, dry_run: bool = False, confirm: bool = False,
+async def run_maintenance(action: str, dry_run: bool = False, confirm: bool = False,
                     keep: int | None = None) -> dict:
     """Preview or run one maintenance action: vacuum, prune_exports,
     prune_backups, hf_prune. Destructive actions need confirm=True;
@@ -350,38 +354,38 @@ def run_maintenance(action: str, dry_run: bool = False, confirm: bool = False,
     body = {"dry_run": dry_run, "confirm": confirm}
     if keep is not None:
         body["keep"] = keep
-    return _api("POST", f"/api/maintenance/{action}", body=body)
+    return await _api("POST", f"/api/maintenance/{action}", body=body)
 
 
 # — Scheduled runs —
 
 @mcp.tool()
-def list_schedules() -> dict:
+async def list_schedules() -> dict:
     """List cron-scheduled benchmark runs."""
-    return _api("GET", "/api/schedules")
+    return await _api("GET", "/api/schedules")
 
 
 @mcp.tool()
-def create_schedule(model: str, benchmark: str, cron: str,
+async def create_schedule(model: str, benchmark: str, cron: str,
                     name: str = "", tz: str = "UTC") -> dict:
     """Create a recurring run. cron is a 5-field expression, e.g. '0 9 * * 1-5'.
     API keys are never stored — scheduled runs use the local/default provider."""
-    return _api("POST", "/api/schedules", body={
+    return await _api("POST", "/api/schedules", body={
         "name": name or None, "model": model, "benchmark": benchmark,
         "cron": cron, "tz": tz,
     })
 
 
 @mcp.tool()
-def delete_schedule(schedule_id: int) -> dict:
+async def delete_schedule(schedule_id: int) -> dict:
     """Delete a scheduled run by id."""
-    return _api("DELETE", f"/api/schedules/{schedule_id}")
+    return await _api("DELETE", f"/api/schedules/{schedule_id}")
 
 
 @mcp.tool()
-def run_schedule_now(schedule_id: int) -> dict:
+async def run_schedule_now(schedule_id: int) -> dict:
     """Trigger a scheduled run immediately without changing its cron timing."""
-    return _api("POST", f"/api/schedules/{schedule_id}/run-now")
+    return await _api("POST", f"/api/schedules/{schedule_id}/run-now")
 
 
 if __name__ == "__main__":

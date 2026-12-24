@@ -74,3 +74,22 @@ class ScheduleStateError(BenchMaxError):
 
     def __init__(self, message: str) -> None:
         super().__init__(message)
+
+
+class DatasetInstallError(BenchMaxError, ValueError):
+    """Raised for an unknown/unavailable dataset install (maps to HTTP 400)."""
+
+    def __init__(self, message: str) -> None:
+        super().__init__(message)
+
+
+class InstallBusyError(RunStateError):
+    """Raised when an install job is already active (maps to HTTP 409)."""
+
+
+class InstallJobNotFoundError(BenchMaxError, ValueError):
+    """Raised when an install job id does not exist (maps to HTTP 404)."""
+
+    def __init__(self, job_id) -> None:
+        super().__init__(f"Install job {job_id} not found.")
+        self.job_id = job_id

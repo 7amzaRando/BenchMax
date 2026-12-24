@@ -32,7 +32,7 @@
 | **Stack** | Python 3.11 (FastAPI, SQLAlchemy, httpx) · React 19 + TypeScript + Vite + Recharts · SQLite (WAL) · Docker (`benchmax-sandbox`) for code grading |
 | **Shape** | Single-process web app mounted at `http://localhost:8000` — FastAPI serves the built SPA and the REST API on one port |
 | **Repo** | `github.com/7amzaRando/BenchMax`, branch `main` |
-| **Scale** | <!-- BEGIN GENERATED:project-map-scale -->39 built-in benchmarks (+ user-authored custom JSON benchmarks) · 90 REST handlers in `api.py` (92 incl. health/shutdown) · 76 unique paths in `api.py` (78 incl. health/shutdown) · 65 CLI commands · 31 MCP tools · 6 frontend tabs<!-- END GENERATED:project-map-scale --> |
+| **Scale** | <!-- BEGIN GENERATED:project-map-scale -->39 built-in benchmarks (+ user-authored custom JSON benchmarks) · 92 REST handlers in `api.py` (94 incl. health/shutdown) · 78 unique paths in `api.py` (80 incl. health/shutdown) · 65 CLI commands · 31 MCP tools · 6 frontend tabs<!-- END GENERATED:project-map-scale --> |
 | **What it is NOT** | Not a training framework, not a model server, not a cloud service. |
 
 ### The 30-second mental model

@@ -31,8 +31,10 @@ export default function ConnectionTab() {
   const hfTokenRef = useRef<string | null>(null)
   const [datasets, setDatasets] = useState<api.DatasetEntry[]>([])
   const [datasetsLoading, setDatasetsLoading] = useState(false)
-  const [installingAll, setInstallingAll] = useState(false)
-  const [installingSingle, setInstallingSingle] = useState<Set<string>>(new Set())
+  const [installJob, setInstallJob] = useState<api.InstallJob | null>(null)
+  const installJobRef = useRef<api.InstallJob | null>(null)
+  const installTerminalRef = useRef<string | null>(null)
+  const installActive = !!installJob && (installJob.status === 'queued' || installJob.status === 'running')
   const [hfToken, setHfToken] = useState('')
   const [hfTokenSet, setHfTokenSet] = useState(false)
   const [showExitConfirm, setShowExitConfirm] = useState(false)
@@ -86,14 +88,63 @@ export default function ConnectionTab() {
     finally { if (mountedRef.current) setDatasetsLoading(false) }
   }
 
-  async function handleInstallAll() {
-    setInstallingAll(true)
+  // Dataset installs run as server-side jobs (BM-AUD-020b): poll
+  // install-status while one is active, then rescan + toast once at the end.
+  useEffect(() => {
+    api.getInstallStatus().then(s => {
+      if (!mountedRef.current) return
+      const job = s.active ?? s.jobs?.[0] ?? null
+      installJobRef.current = job
+      setInstallJob(job)
+      if (job && job.finished_at) installTerminalRef.current = job.job_id
+    }).catch(() => {})
+  }, [])
+
+  useEffect(() => {
+    if (!installActive) return
+    let stopped = false
+    const tick = async () => {
+      try {
+        const s = await api.getInstallStatus()
+        if (stopped || !mountedRef.current) return
+        const job = s.active ?? s.jobs?.[0] ?? null
+        installJobRef.current = job
+        setInstallJob(job)
+        const terminal = !!job && job.status !== 'queued' && job.status !== 'running'
+        if (terminal && installTerminalRef.current !== job.job_id) {
+          installTerminalRef.current = job.job_id
+          await handleScanDatasets()
+          const failed = job.items?.some(i => i.status === 'failed')
+          toast({
+            title: job.status === 'cancelled' ? 'Install cancelled' : failed ? 'Install finished with errors' : 'Install complete',
+            description: job.message || job.progress || job.status,
+            variant: job.status === 'cancelled' || failed ? 'error' : 'success',
+          })
+        }
+      } catch { /* keep polling; the next tick retries */ }
+    }
+    const id = setInterval(tick, 2000)
+    return () => { stopped = true; clearInterval(id) }
+    // handleScanDatasets/toast are stable-enough closures for this poll loop
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [installActive, installJob?.job_id])
+
+  async function startInstall(kind: 'single' | 'all', benchmark?: string) {
     try {
-      const r = await api.installAllDatasets(hfTokenRef.current ?? hfToken)
-      await handleScanDatasets()
-      toast({ title: r.status === 'All datasets already installed.' ? 'All installed' : 'Install complete', description: r.status, variant: 'success' })
-    } catch (e) { toast({ title: 'Install failed', description: errorMessage(e, 'Could not install'), variant: 'error' }) }
-    finally { if (mountedRef.current) setInstallingAll(false) }
+      if (kind === 'all') await api.installAllDatasets(hfTokenRef.current ?? hfToken)
+      else await api.installDataset(benchmark!, hfTokenRef.current ?? hfToken)
+      const s = await api.getInstallStatus()
+      const job = s.active ?? s.jobs?.[0] ?? null
+      installJobRef.current = job
+      setInstallJob(job)
+    } catch (e) { toast({ title: 'Install failed', description: errorMessage(e, 'Could not start install'), variant: 'error' }) }
+  }
+
+  async function handleCancelInstall() {
+    const job = installJobRef.current
+    if (!job) return
+    try { await api.cancelInstallJob(job.job_id) }
+    catch (e) { toast({ title: 'Cancel failed', description: errorMessage(e, 'Could not cancel install'), variant: 'error' }) }
   }
 
   function onProviderChange(label: string) {
@@ -288,12 +339,22 @@ export default function ConnectionTab() {
             </div>
             <div className="flex gap-2">
               <Button variant="outline" size="sm" onClick={handleScanDatasets} loading={datasetsLoading} loadingText="Scanning…">Scan</Button>
-              <Button size="sm" onClick={handleInstallAll} loading={installingAll} loadingText="Installing…">Install all missing</Button>
+              <Button size="sm" onClick={() => startInstall('all')} loading={installActive} loadingText="Installing…">Install all missing</Button>
             </div>
           </div>
         </CardHeader>
         <CardContent className="space-y-3">
           <Input placeholder="Filter by benchmark name…" value={datasetFilter} onChange={e => setDatasetFilter(e.target.value)} className="max-w-[320px]" />
+          {installActive && installJob && (
+            <div className="flex flex-wrap items-center gap-3 rounded-lg border px-3 py-2 text-sm" role="status">
+              <span className="font-medium">Installing datasets…</span>
+              <span className="text-muted-foreground">{installJob.progress || installJob.status}</span>
+              <span className="text-muted-foreground">
+                {installJob.items?.filter(i => i.status === 'installed').length ?? 0}/{installJob.benchmarks.length} done
+              </span>
+              <Button variant="outline" size="xs" onClick={handleCancelInstall}>Cancel</Button>
+            </div>
+          )}
           {filteredDatasets.length > 0 ? (
             <div className="overflow-auto rounded-lg border">
               <table className="w-full text-sm">
@@ -330,25 +391,21 @@ export default function ConnectionTab() {
                             Installed
                           </span>
                         ) : (
-                          <Button
-                            variant="soft"
-                            size="xs"
-                            loading={installingSingle.has(d.Benchmark)}
-                            loadingText="…"
-                            disabled={installingAll}
-                            onClick={async () => {
-                              setInstallingSingle(s => new Set(s).add(d.Benchmark))
-                              try {
-                                const r = await api.installDataset(d.Benchmark, hfTokenRef.current ?? hfToken)
-                                await handleScanDatasets()
-                                const fail = r.status.includes('failed') || r.status.includes('Error') || r.status.includes('timed out')
-                                toast({ title: fail ? 'Install failed' : 'Installed', description: r.status, variant: fail ? 'error' : 'success' })
-                              } catch (e) { toast({ title: 'Install failed', description: errorMessage(e, `Could not install ${d.Benchmark}`), variant: 'error' }) }
-                              setInstallingSingle(s => { const n = new Set(s); n.delete(d.Benchmark); return n })
-                            }}
-                          >
-                            Install
-                          </Button>
+                          <span className="inline-flex items-center gap-1.5">
+                            <Button
+                              variant="soft"
+                              size="xs"
+                              loading={installActive && installJob.benchmarks.includes(d.Benchmark)}
+                              loadingText="Installing…"
+                              disabled={installActive}
+                              onClick={() => startInstall('single', d.Benchmark)}
+                            >
+                              Install
+                            </Button>
+                            {installActive && installJob.benchmarks.includes(d.Benchmark) && installJob.progress && (
+                              <span className="text-xs text-muted-foreground">{installJob.progress}</span>
+                            )}
+                          </span>
                         )}
                       </td>
                     </tr>

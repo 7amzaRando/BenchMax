@@ -171,7 +171,7 @@ Full list with sample counts, scoring methods and license notes: **[docs/BENCHMA
   ```
 - **MCP** - 31 tools for Claude, OpenCode, Cursor and VS Code; register with
   `py cli.py install-mcp`.
-- **REST API** - <!-- BEGIN GENERATED:api-handlers-total -->92<!-- END GENERATED:api-handlers-total --> handlers across <!-- BEGIN GENERATED:api-paths-total -->78<!-- END GENERATED:api-paths-total --> paths (<!-- BEGIN GENERATED:api-handlers -->90<!-- END GENERATED:api-handlers --> in `backend/api.py` plus health and shutdown),
+- **REST API** - <!-- BEGIN GENERATED:api-handlers-total -->94<!-- END GENERATED:api-handlers-total --> handlers across <!-- BEGIN GENERATED:api-paths-total -->80<!-- END GENERATED:api-paths-total --> paths (<!-- BEGIN GENERATED:api-handlers -->92<!-- END GENERATED:api-handlers --> in `backend/api.py` plus health and shutdown),
   mirrored under `/api/v1/*`, with Swagger UI at `/docs`.
 - **Webhooks** - subscribe to run events (completion, progress, start/pause/resume/halt/cancel/queue)
   and get a background POST when they fire.

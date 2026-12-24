@@ -2,7 +2,7 @@ import { render, screen, fireEvent, waitFor } from '@testing-library/react'
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import ConnectionTab from '@/pages/ConnectionTab'
 import { BenchMaxProvider } from '@/lib/context'
-import { connectLMStudio } from '@/lib/api'
+import { cancelInstallJob, connectLMStudio, getInstallStatus } from '@/lib/api'
 
 // Partial mock: keep the real typed accessors used by the page, mock only I/O.
 vi.mock('@/lib/api', async (importActual) => {
@@ -13,8 +13,10 @@ vi.mock('@/lib/api', async (importActual) => {
     getHfToken: vi.fn(() => Promise.resolve({ token: '' })),
     setHfToken: vi.fn(() => Promise.resolve({ status: 'ok' })),
     scanDatasets: vi.fn(() => Promise.resolve({ datasets: [] })),
-    installAllDatasets: vi.fn(() => Promise.resolve({ status: 'ok' })),
-    installDataset: vi.fn(() => Promise.resolve({ status: 'ok' })),
+    installAllDatasets: vi.fn(() => Promise.resolve({ job_id: 'job1', status: 'queued' })),
+    installDataset: vi.fn(() => Promise.resolve({ job_id: 'job1', status: 'queued' })),
+    getInstallStatus: vi.fn(() => Promise.resolve({ active: null, jobs: [] })),
+    cancelInstallJob: vi.fn(() => Promise.resolve({ job_id: 'job1', status: 'running' })),
     downloadRuntimes: vi.fn(() => Promise.resolve({ status: 'ok' })),
     getDockerStatus: vi.fn(() => Promise.resolve({ available: false, image_exists: false, message: '' })),
   }
@@ -67,5 +69,20 @@ describe('ConnectionTab', () => {
     expect(await screen.findByTitle('Quantization: Q5_K_M')).toBeInTheDocument()
     fireEvent.click(screen.getByRole('button', { name: 'Reconnect' }))
     await waitFor(() => expect(screen.queryByTitle('Quantization: Q5_K_M')).not.toBeInTheDocument())
+  })
+  it('shows active install progress and cancels the job', async () => {
+    vi.mocked(getInstallStatus).mockResolvedValueOnce({
+      active: {
+        job_id: 'job1', kind: 'single', benchmarks: ['HumanEval'], status: 'running',
+        progress: '[1/1] HumanEval: downloading…', message: '', items: [],
+        created_at: 1, started_at: 1, finished_at: null,
+      },
+      jobs: [],
+    } as never)
+    renderWithProvider(<ConnectionTab />)
+    expect(await screen.findByText('Installing datasets…')).toBeInTheDocument()
+    expect(screen.getByText(/downloading/)).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }))
+    await waitFor(() => expect(vi.mocked(cancelInstallJob)).toHaveBeenCalledWith('job1'))
   })
 })

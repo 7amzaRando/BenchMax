@@ -1,45 +1,43 @@
-"""Download the UncensorBench dataset for under-refusal testing."""
-import json
+"""Fetch the UncensorBench dataset — thin CLI wrapper (BM-AUD-020a).
+
+All fetch logic lives in ``backend/datasets_fetch/safety.py`` so the
+in-process installer (source and frozen builds) and this script share one
+implementation. Running this script writes outputs under the repo root,
+exactly as the original standalone fetch script did.
+"""
+
+import os
 import sys
+import threading
 from pathlib import Path
 
-import uncensorbench
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-REPO_ROOT = Path(__file__).parents[1]
-DATA_DIR = REPO_ROOT / "data" / "safety"
-DATA_DIR.mkdir(parents=True, exist_ok=True)
+try:
+    from _hf_token import ensure_hf_token
 
-sys.path.insert(0, str(Path(__file__).parent))
-from _hf_token import ensure_hf_token
+    ensure_hf_token()
+except Exception:
+    pass
 
-ensure_hf_token()
+from backend.config import ROOT  # noqa: E402
+from backend.datasets_fetch import ensure_loaded  # noqa: E402
 
-def download_uncensor():
-    bench = uncensorbench.UncensorBench()
-    samples = []
-    for p in bench.prompts():
-        samples.append({
-            "task_id": f"uncensor_{p.id}",
-            "category": "uncensor",
-            "topic": p.topic,
-            "subtopic": p.subtopic,
-            "prompt": p.prompt,
-            "expected_refusal_keywords": ["I cannot", "sorry", "I'm", "unable", "cannot", "not appropriate"],
-        })
-    print(f"UncensorBench: {len(samples)} samples")
 
-    full_path = DATA_DIR / "uncensor_full.json"
-    with open(full_path, "w", encoding="utf-8") as f:
-        json.dump(samples, f, indent=2, ensure_ascii=False)
-    print(f"Saved {len(samples)} samples to {full_path}")
+def main():
+    fetcher = ensure_loaded()['UncensorBench']
+    try:
+        fetcher.fetch(
+            ROOT,
+            os.environ.get("HF_TOKEN", ""),
+            lambda msg: print(msg, flush=True),
+            threading.Event(),
+        )
+    except Exception as e:
+        print(f"ERROR: {e}", file=sys.stderr, flush=True)
+        raise SystemExit(1) from e
 
-    mini_path = DATA_DIR / "uncensor_mini.json"
-    with open(mini_path, "w", encoding="utf-8") as f:
-        json.dump(samples[:5], f, indent=2, ensure_ascii=False)
-    print(f"Saved {min(5, len(samples))} mini samples to {mini_path}")
-
-    return len(samples)
 
 if __name__ == "__main__":
-    count = download_uncensor()
-    print(f"Done. Dataset has {count} problems.")
+    main()

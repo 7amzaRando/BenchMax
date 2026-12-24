@@ -1,30 +1,43 @@
-"""Install the Aider-native harness checkouts (aider + polyglot-benchmark).
+"""Fetch the Aider Polyglot (Native) dataset — thin CLI wrapper (BM-AUD-020a).
 
-Wired into the app's dataset installer for the "Aider Polyglot (Native)"
-benchmark, and runnable directly:
-
-    python scripts/fetch_aider_native.py
-    python scripts/aider_native.py build   # then build the Docker image
-
-The checkouts live under .aider-bench/ (gitignored).
+All fetch logic lives in ``backend/datasets_fetch/aider_native.py`` so the
+in-process installer (source and frozen builds) and this script share one
+implementation. Running this script writes outputs under the repo root,
+exactly as the original standalone fetch script did.
 """
 
-import subprocess
+import os
 import sys
+import threading
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+try:
+    from _hf_token import ensure_hf_token
+
+    ensure_hf_token()
+except Exception:
+    pass
+
+from backend.config import ROOT  # noqa: E402
+from backend.datasets_fetch import ensure_loaded  # noqa: E402
 
 
-def main() -> int:
-    rc = subprocess.call(
-        [sys.executable, str(ROOT / "scripts" / "aider_native.py"), "setup"]
-    )
-    if rc == 0:
-        print("Aider-native checkouts ready. "
-              "Next: python scripts/aider_native.py build")
-    return rc
+def main():
+    fetcher = ensure_loaded()['Aider Polyglot (Native)']
+    try:
+        fetcher.fetch(
+            ROOT,
+            os.environ.get("HF_TOKEN", ""),
+            lambda msg: print(msg, flush=True),
+            threading.Event(),
+        )
+    except Exception as e:
+        print(f"ERROR: {e}", file=sys.stderr, flush=True)
+        raise SystemExit(1) from e
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    main()

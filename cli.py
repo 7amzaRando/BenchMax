@@ -688,18 +688,41 @@ def cmd_datasets(args):
         _out(d)
 
 
+def _wait_install_job(client, job_id, *, interval=3.0):
+    """Poll install-status until the job reaches a terminal state."""
+    terminal = {"completed", "failed", "cancelled"}
+    last_progress = ""
+    while True:
+        d = _get(client, "/api/datasets/install-status")
+        jobs = (d.get("jobs") or []) if isinstance(d, dict) else []
+        job = next((j for j in jobs if j.get("job_id") == job_id), None)
+        if job is None:
+            return {"job_id": job_id, "status": "unknown"}
+        progress = job.get("progress") or ""
+        if progress and progress != last_progress:
+            print(progress)
+            last_progress = progress
+        if job.get("status") in terminal:
+            return job
+        time.sleep(interval)
+
+
 def cmd_install_dataset(args):
     body = {"hf_token": args.hf_token or ""}
     with _client(args.server) as c:
         print(f"Installing {args.name}...")
-        _out(_post(c, f"/api/datasets/install/{args.name}", body))
+        started = _post(c, f"/api/datasets/install/{args.name}", body)
+        job_id = started.get("job_id") if isinstance(started, dict) else None
+        _out(_wait_install_job(c, job_id) if job_id else started)
 
 
 def cmd_install_all(args):
     body = {"hf_token": args.hf_token or ""}
     with _client(args.server) as c:
         print("Installing all datasets...")
-        _out(_post(c, "/api/datasets/install-all", body))
+        started = _post(c, "/api/datasets/install-all", body)
+        job_id = started.get("job_id") if isinstance(started, dict) else None
+        _out(_wait_install_job(c, job_id) if job_id else started)
 
 
 def cmd_hf_token(args):

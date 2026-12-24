@@ -1033,14 +1033,15 @@ class TestClientWiring:
         assert args3.only_skipped is True
 
     def test_mcp_retry_accepts_failure_types(self):
-        from unittest.mock import patch
+        import asyncio
+        from unittest.mock import AsyncMock, patch
         import mcp_server
-        with patch("mcp_server._api", return_value={"run_id": 1}) as api_call:
-            mcp_server.retry_failed_samples(run_id=1, failure_types=["repetition"])
+        with patch("mcp_server._api", new=AsyncMock(return_value={"run_id": 1})) as api_call:
+            asyncio.run(mcp_server.retry_failed_samples(run_id=1, failure_types=["repetition"]))
         body = api_call.call_args.kwargs["body"]
         assert body["failure_types"] == ["repetition"]
-        with patch("mcp_server._api", return_value={"run_id": 1}) as api_call:
-            mcp_server.retry_failed_samples(run_id=1)
+        with patch("mcp_server._api", new=AsyncMock(return_value={"run_id": 1})) as api_call:
+            asyncio.run(mcp_server.retry_failed_samples(run_id=1))
         assert "failure_types" not in api_call.call_args.kwargs["body"]
 
     def test_mcp_expected_tools_includes_retry(self):

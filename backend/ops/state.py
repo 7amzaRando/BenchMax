@@ -386,3 +386,80 @@ def active_model_queue_id() -> str | None:
         if _model_queue_state.get("status") in _MODEL_QUEUE_LIVE_STATUSES:
             return _model_queue_state.get("queue_id")
     return None
+
+
+# --- Dataset install jobs (BM-AUD-020b) -------------------------------------
+# In-memory only, matching the single-process architecture: one install job
+# at a time (the installer serializes), each with its own cancel event.
+_install_jobs: Dict[str, Dict[str, Any]] = {}
+_install_jobs_lock = threading.Lock()
+_install_cancel_events: Dict[str, threading.Event] = {}
+
+INSTALL_JOB_ACTIVE_STATUSES = frozenset({"queued", "running"})
+
+
+def install_job_put(job: Dict[str, Any]) -> None:
+    with _install_jobs_lock:
+        _install_jobs[job["job_id"]] = dict(job)
+
+
+def install_job_try_claim(job: Dict[str, Any]) -> bool:
+    """Store ``job`` only when no install is currently active (one at a time)."""
+    with _install_jobs_lock:
+        if any(j.get("status") in INSTALL_JOB_ACTIVE_STATUSES
+               for j in _install_jobs.values()):
+            return False
+        _install_jobs[job["job_id"]] = dict(job)
+        return True
+
+
+def install_job_get(job_id: str) -> Dict[str, Any] | None:
+    with _install_jobs_lock:
+        job = _install_jobs.get(job_id)
+        return dict(job) if job is not None else None
+
+
+def install_jobs_snapshot(limit: int = 10) -> list[Dict[str, Any]]:
+    """Newest-first copies of recent install jobs."""
+    with _install_jobs_lock:
+        jobs = [dict(j) for j in _install_jobs.values()]
+    jobs.sort(key=lambda j: j.get("created_at", 0), reverse=True)
+    return jobs[:limit]
+
+
+def install_job_update(job_id: str, **fields: Any) -> Dict[str, Any] | None:
+    with _install_jobs_lock:
+        job = _install_jobs.get(job_id)
+        if job is None:
+            return None
+        job.update(fields)
+        return dict(job)
+
+
+def active_install_job() -> Dict[str, Any] | None:
+    """The currently queued/running install job, if any."""
+    with _install_jobs_lock:
+        for job in _install_jobs.values():
+            if job.get("status") in INSTALL_JOB_ACTIVE_STATUSES:
+                return dict(job)
+    return None
+
+
+def active_install_benchmarks() -> set[str]:
+    """Benchmark names with an install in flight (readiness gate)."""
+    job = active_install_job()
+    return set(job.get("benchmarks") or []) if job else set()
+
+
+def install_cancel_event(job_id: str, create: bool = False) -> threading.Event | None:
+    with _install_jobs_lock:
+        if create:
+            return _install_cancel_events.setdefault(job_id, threading.Event())
+        return _install_cancel_events.get(job_id)
+
+
+def clear_install_jobs() -> None:
+    """Test/reset helper: drop all job state and cancel events."""
+    with _install_jobs_lock:
+        _install_jobs.clear()
+        _install_cancel_events.clear()

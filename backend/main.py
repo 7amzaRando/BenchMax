@@ -363,6 +363,29 @@ async def _app_lifespan(_app):
             prune_old_exports()
         except Exception as e:
             logger.warning(f"Export prune failed (non-fatal): {e}")
+        # Dataset-install housekeeping (BM-AUD-020b/c): clear staging dirs
+        # left by an interrupted install, and smoke-check the in-process
+        # fetcher registry — every fetcher must import in this build;
+        # fetchers whose optional deps are absent (e.g. `datasets` in the
+        # frozen .exe) are reported, not fatal.
+        try:
+            from backend.ops.dataset_install import sweep_stale_staging
+            swept = sweep_stale_staging()
+            if swept:
+                logger.info("Removed %d stale dataset-install staging dir(s).", swept)
+        except Exception as e:
+            logger.warning(f"Staging sweep failed (non-fatal): {e}")
+        try:
+            from backend.datasets_fetch import check_fetchers, ensure_loaded
+            ensure_loaded()
+            unavailable = [name for name, info in check_fetchers().items()
+                           if not info["available"]]
+            if unavailable:
+                logger.info(
+                    "Dataset fetchers unavailable in this build (missing "
+                    "optional deps): %s", ", ".join(unavailable))
+        except Exception as e:
+            logger.warning(f"Fetcher smoke check failed (non-fatal): {e}")
         # The token is random per process and otherwise never shown. Only hand
         # it out when the server is actually reachable from the network: on
         # loopback the shutdown endpoint is open to the local user anyway, and
