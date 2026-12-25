@@ -55,6 +55,7 @@ from pathlib import Path
 sys.path.insert(0, "/aider/benchmark")
 os.chdir("/aider/benchmark")
 import benchmark  # noqa: E402
+from aider import models as aider_models  # noqa: E402
 from aider.coders import base_coder  # noqa: E402
 
 testdir = Path(sys.argv[1])
@@ -63,6 +64,20 @@ edit_format = sys.argv[3]
 tries = int(sys.argv[4])
 settings = sys.argv[5] or None
 num_ctx = int(sys.argv[6]) or None
+request_timeout = float(sys.argv[7]) if len(sys.argv) > 7 and sys.argv[7] else None
+
+# run_test_real() bypasses benchmark.main(), which is the only place that
+# registers a --read-model-settings YAML. Without this the aider/extra_params
+# entry (max_tokens, temperature) is never loaded into MODEL_SETTINGS, so
+# Model() merges nothing and neither value reaches the API request.
+if settings and not aider_models.register_models([settings]):
+    raise RuntimeError(f"model settings not loaded from {settings}")
+
+# Aider's module-level request_timeout defaults to 600s; the BenchMax Run tab's
+# Stream timeout is passed in as the per-request cap instead (upstream CLI
+# exposes the same override as --timeout).
+if request_timeout:
+    aider_models.request_timeout = request_timeout
 
 # Reasoning-token capture: upstream only aggregates completion_tokens, and
 # LM Studio counts reasoning INSIDE completion_tokens. Every completion passes
@@ -222,7 +237,7 @@ def _final_code(testdir: Path) -> str:
 
 def run_exercise(sample: Dict[str, Any], params: Dict[str, Any],
                  model_name: str, base_url: str = DEFAULT_BASE_URL,
-                 timeout: float = DEFAULT_TIMEOUT) -> Dict[str, Any]:
+                 timeout: Optional[float] = None) -> Dict[str, Any]:
     """Run one exercise through upstream's harness and return a result dict."""
     from backend.sandbox.docker_executor import (
         egress_sidecar, is_docker_available_cached, proxy_env)
@@ -260,11 +275,24 @@ def run_exercise(sample: Dict[str, Any], params: Dict[str, Any],
         num_ctx = int(params.get("context_length") or 0)
         memory = str(params.get("container_memory") or DEFAULT_MEMORY)
 
+        # The Run tab's max-silence timeout maps to Aider's per-API-request
+        # timeout (default 600s). Scale the outer container cap so it cannot
+        # kill an exercise before the configured request timeout can elapse.
+        request_timeout = None
+        if params.get("stream_timeout") is not None:
+            try:
+                request_timeout = min(max(float(params["stream_timeout"]), 30.0), 3600.0)
+            except (TypeError, ValueError):
+                request_timeout = None
+        if timeout is None:
+            timeout = max(DEFAULT_TIMEOUT, (request_timeout or 600.0) * 2.0)
+
         args = [
             "/work/_driver.py",
             f"/work/{lang}/exercises/practice/{ex}",
             aider_model_name(model_name), edit_format, str(tries),
             "/work/_model_settings.yml", str(num_ctx),
+            str(request_timeout) if request_timeout is not None else "",
         ]
         inner = "cd /aider/benchmark && python " + " ".join(shlex.quote(a) for a in args)
         target_host, target_port = model_endpoint(base_url)
