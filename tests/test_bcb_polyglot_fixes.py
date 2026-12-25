@@ -270,3 +270,46 @@ class TestAiderHelpers:
                 assert f.read() == "custom-preset"
             with open(os.path.join(tmp, "package.json")) as f:
                 assert f.read() == '{"custom": true}'
+
+
+class TestAiderPolyglotStreamOpts:
+    def test_both_attempts_forward_stream_and_model_opts(self):
+        from backend.benchmarks.aider_polyglot import AiderPolyglotBenchmark
+
+        response = "```python\ndef solve(x):\n    return x + 1\n```"
+        client = MagicMock()
+        client.generate_completion = AsyncMock(
+            side_effect=[_mock_gen(response), _mock_gen(response)]
+        )
+        bench = AiderPolyglotBenchmark(MagicMock(), client, quick_test=True)
+        sample = {
+            "task_id": "polyglot_stream", "language": "python",
+            "source_path": "solve.py", "test_path": "solve_test.py",
+            "source_code": "def solve(x):\n    pass\n",
+            "instruction": "Implement solve.",
+            "test_code": "assert solve(1) == 2",
+        }
+        params = {
+            "temperature": 0.2, "max_completion_tokens": 20480,
+            "system_prompt": "be terse", "stop_tokens": ["\nEND"],
+            "stream_timeout": 3600.0, "stream_retries": 3,
+        }
+        with patch(
+            "backend.benchmarks.aider_polyglot.check_correctness_aider",
+            side_effect=[
+                {"success": False, "stdout": "AssertionError", "stderr": ""},
+                {"success": True, "stdout": "", "stderr": ""},
+            ],
+        ):
+            res = _run_async(bench.evaluate_sample(sample, params, "model-x"))
+        assert res["correct"] is True
+        calls = client.generate_completion.await_args_list
+        assert len(calls) == 2
+        for call in calls:
+            kw = call.kwargs
+            assert kw["stream_timeout"] == 3600.0
+            assert kw["stream_retries"] == 3
+            assert kw["temperature"] == 0.2
+            assert kw["max_completion_tokens"] == 20480
+            assert kw["system_prompt"] == "be terse"
+            assert kw["stop_tokens"] == ["\nEND"]

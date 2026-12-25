@@ -307,9 +307,10 @@ class TestRunExercise:
 
         assert r["correct"] is True
         # Aider gets the Run-tab timeout as its per-request cap, and the outer
-        # container timeout scales so it cannot kill the exercise first.
+        # container timeout scales with the number of tries so it cannot kill
+        # the exercise first.
         assert "/work/_model_settings.yml 0 3600.0" in seen["cmd"][-1]
-        assert seen["timeout"] == 7200.0
+        assert seen["timeout"] == 10800.0
 
     def test_stream_timeout_clamped_and_explicit_timeout_honored(
             self, tmp_path, monkeypatch):

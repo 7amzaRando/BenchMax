@@ -233,6 +233,8 @@ class AiderPolyglotBenchmark(BaseBenchmark):
             max_completion_tokens=params.get("max_completion_tokens", 4096),
             stop_tokens=params.get("stop_tokens"),
             model_name=model_name,
+            stream_timeout=params.get("stream_timeout"),
+            stream_retries=params.get("stream_retries"),
         )
 
         raw_response = gen["raw_response"]
@@ -306,6 +308,8 @@ class AiderPolyglotBenchmark(BaseBenchmark):
             max_completion_tokens=params.get("max_completion_tokens", 4096),
             stop_tokens=params.get("stop_tokens"),
             model_name=model_name,
+            stream_timeout=params.get("stream_timeout"),
+            stream_retries=params.get("stream_retries"),
         )
 
         # If the retry attempt is the one that looped, the stored response must
