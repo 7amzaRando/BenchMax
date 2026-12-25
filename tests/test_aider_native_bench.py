@@ -77,6 +77,84 @@ class TestSettings:
         assert "max_tokens" not in text
         assert "extra_params: {}" in text
 
+    def test_driver_registers_model_settings_before_run(self):
+        # run_test_real() bypasses benchmark.main(), so the driver itself must
+        # register the YAML or max_tokens/temperature never reach the model.
+        driver = R._DRIVER
+        register_at = driver.index("aider_models.register_models([settings])")
+        run_at = driver.index("benchmark.run_test_real(")
+        assert register_at < run_at
+
+    def test_driver_applies_request_timeout_before_run(self):
+        driver = R._DRIVER
+        settime_at = driver.index("aider_models.request_timeout = request_timeout")
+        run_at = driver.index("benchmark.run_test_real(")
+        assert settime_at < run_at
+
+
+class TestModelSettingsAppliedDocker:
+    """Regression: the vendored Aider registration path applies the YAML.
+
+    Runs inside the real benchmax-aider-bench image so the actual aider
+    package, Model.MODEL_SETTINGS merge and send_completion kwargs are
+    exercised (a host-only mock cannot see the unregistered settings bug).
+    """
+
+    _PROBE = r"""
+import json, os, sys
+sys.path.insert(0, "/aider/benchmark")
+os.chdir("/aider/benchmark")
+import benchmark  # noqa: F401
+from aider import models as aider_models
+
+settings = sys.argv[1]
+assert aider_models.register_models([settings]) == [settings]
+aider_models.request_timeout = 3600
+m = aider_models.Model("openai/minicpm5-15b-a2.5b")
+seen = {}
+def fake_completion(**kwargs):
+    seen.update(kwargs)
+    return object()
+aider_models.litellm.completion = fake_completion
+m.send_completion(messages=[{"role": "user", "content": "hi"}],
+                  functions=None, stream=False, temperature=None)
+print("EXTRA=" + json.dumps(m.extra_params, sort_keys=True))
+print("SENT=" + json.dumps(
+    {k: seen.get(k) for k in ("max_tokens", "temperature", "timeout")},
+    sort_keys=True))
+"""
+
+    def _aider_image_available(self):
+        import subprocess
+        try:
+            return subprocess.run(
+                ["docker", "image", "inspect", "benchmax-aider-bench:latest"],
+                capture_output=True, timeout=10).returncode == 0
+        except Exception:
+            return False
+
+    @pytest.mark.docker
+    def test_registered_settings_reach_request_kwargs(self, tmp_path):
+        import subprocess
+        if not self._aider_image_available():
+            pytest.skip("benchmax-aider-bench Docker image not built")
+        R._write_model_settings(tmp_path / "settings.yml", 20480, 0.2)
+        probe = tmp_path / "probe.py"
+        probe.write_text(self._PROBE, encoding="utf-8")
+        r = subprocess.run(
+            ["docker", "run", "--rm", "--user", "0:0", "--cap-drop", "ALL",
+             "--security-opt", "no-new-privileges",
+             "-v", f"{tmp_path}:/work:ro", R.AIDER_NATIVE_IMAGE,
+             "python", "/work/probe.py", "/work/settings.yml"],
+            capture_output=True, text=True, timeout=180, encoding="utf-8",
+            errors="replace")
+        assert r.returncode == 0, r.stderr[-1000:]
+        lines = {ln.split("=", 1)[0]: json.loads(ln.split("=", 1)[1])
+                 for ln in r.stdout.splitlines() if "=" in ln}
+        expected = {"max_tokens": 20480, "temperature": 0.2}
+        assert lines["EXTRA"] == expected
+        assert lines["SENT"] == {**expected, "timeout": 3600}
+
 
 def test_registered_fetch_script_exists():
     from backend.config import DATASETS
@@ -132,7 +210,7 @@ class TestDockerPreflight:
 
 
 class TestRunExercise:
-    def test_parses_upstream_results(self, tmp_path, monkeypatch):
+    def _run(self, tmp_path, monkeypatch, params, timeout=None):
         from backend.sandbox import docker_executor
 
         poly = tmp_path / "poly"
@@ -168,6 +246,7 @@ class TestRunExercise:
 
         def fake_run(cmd, **kw):
             seen["cmd"] = cmd
+            seen["timeout"] = kw.get("timeout")
             work = next(Path(cmd[i + 1].split(":/work")[0]) for i, a in enumerate(cmd)
                         if a == "-v" and str(cmd[i + 1]).endswith(":/work"))
             seen["settings"] = (work / "_model_settings.yml").read_text()
@@ -181,8 +260,15 @@ class TestRunExercise:
             return Done()
 
         monkeypatch.setattr(R.subprocess, "run", fake_run)
+        kwargs = {"timeout": timeout} if timeout is not None else {}
         r = R.run_exercise({"language": "python", "exercise": "x"},
-                           {"max_completion_tokens": 1000, "temperature": 0.0}, "m")
+                           params, "m", **kwargs)
+        return r, seen
+
+    def test_parses_upstream_results(self, tmp_path, monkeypatch):
+        r, seen = self._run(
+            tmp_path, monkeypatch,
+            {"max_completion_tokens": 1000, "temperature": 0.0})
 
         assert r["correct"] is True
         assert r["tests_outcomes"] == [False, True]
@@ -190,6 +276,7 @@ class TestRunExercise:
         assert r["tps"] == 5.0
         assert r["reasoning_tokens"] == 4
         assert "max_tokens: 1000" in seen["settings"]
+        assert seen["timeout"] == 1200.0
         joined = " ".join(seen["cmd"])
         # The harness itself gets no route to the host: internal network only,
         # and the model URL points at the forwarding sidecar.
@@ -211,6 +298,27 @@ class TestRunExercise:
         assert "HTTP_PROXY=http://benchmax_test_sidecar:8888" in joined
         assert "CARGO_HTTP_PROXY=http://benchmax_test_sidecar:8888" in joined
         assert "-Dhttps.proxyPort=8888" in joined
+
+    def test_stream_timeout_wired_to_request_and_container_timeout(
+            self, tmp_path, monkeypatch):
+        r, seen = self._run(
+            tmp_path, monkeypatch,
+            {"max_completion_tokens": 1000, "stream_timeout": 3600})
+
+        assert r["correct"] is True
+        # Aider gets the Run-tab timeout as its per-request cap, and the outer
+        # container timeout scales so it cannot kill the exercise first.
+        assert "/work/_model_settings.yml 0 3600.0" in seen["cmd"][-1]
+        assert seen["timeout"] == 7200.0
+
+    def test_stream_timeout_clamped_and_explicit_timeout_honored(
+            self, tmp_path, monkeypatch):
+        _, seen = self._run(
+            tmp_path, monkeypatch,
+            {"stream_timeout": 99999}, timeout=50.0)
+
+        assert "/work/_model_settings.yml 0 3600.0" in seen["cmd"][-1]
+        assert seen["timeout"] == 50.0
 
 
 class TestReasoningSplit:

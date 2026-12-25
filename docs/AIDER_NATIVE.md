@@ -78,7 +78,9 @@ semantics):
 2. Pick **Aider Polyglot (Native)** in the Run tab. Each sample is one
    Exercism exercise, graded by upstream's coder and test harness.
 3. Standard run parameters apply: **max tokens** (`max_completion_tokens`),
-   temperature, context length. Quick test runs one exercise per language (6).
+   temperature, context length, and **stream timeout** (mapped to Aider's
+   per-request timeout; the container's overall exercise timeout scales with
+   it). Quick test runs one exercise per language (6).
    Docker is required (internal network + model-endpoint sidecar, see below).
 
 The standalone CLI (`scripts/aider_native.py run`) remains the way to get
