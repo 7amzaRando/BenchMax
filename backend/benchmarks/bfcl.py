@@ -240,11 +240,13 @@ class BFCLBenchmark(BaseBenchmark):
 
         generation = await self.client.generate_completion(
             prompt=system_prompt + "\n\n" + question,
-            system_prompt=None,
+            system_prompt=params.get("system_prompt"),
             temperature=params.get("temperature", 0.7),
             max_completion_tokens=params.get("max_completion_tokens"),
             stop_tokens=params.get("stop_tokens"),
             model_name=model_name,
+            stream_timeout=params.get("stream_timeout"),
+            stream_retries=params.get("stream_retries"),
         )
 
         extracted, no_answer = answer_text(generation)
@@ -384,11 +386,13 @@ class BFCLBenchmark(BaseBenchmark):
 
             generation = await self.client.generate_completion(
                 prompt=full_prompt,
-                system_prompt=None,
+                system_prompt=params.get("system_prompt"),
                 temperature=params.get("temperature", 0.7),
                 max_completion_tokens=params.get("max_completion_tokens"),
                 stop_tokens=params.get("stop_tokens"),
                 model_name=model_name,
+                stream_timeout=params.get("stream_timeout"),
+                stream_retries=params.get("stream_retries"),
             )
 
             raw_response = generation.get("raw_response", "")

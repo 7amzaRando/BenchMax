@@ -34,6 +34,12 @@ What is enforced:
      these as markdown; React does not, so they printed literally. Born from
      run status_md showing "**HumanEval** — RUNNING", then the History run
      summary showing "**Run 10 — HumanEval**" / "Status: **COMPLETED**".
+ 10. Every direct `client.generate_completion()` / `generate_chat_completion()`
+     call in backend/benchmarks forwards the Run-tab generation settings
+     (`temperature`, `max_completion_tokens`, `system_prompt`, `stop_tokens`,
+     `stream_timeout`, `stream_retries`). Born from BFCL and Aider Polyglot
+     bypassing `_generate()` and silently dropping Run-tab settings.
+     `base.py` is the sanctioned helper wrapper.
 """
 import re
 import pathlib
@@ -128,6 +134,28 @@ def test_no_raw_fallback_idiom_in_benchmarks():
     assert not offenders, (
         "answer_content-or-raw_response fallback re-pollutes scoring with the "
         "think block:\n" + "\n".join(offenders)
+    )
+
+
+def test_benchmark_client_calls_forward_stream_opts():
+    """Direct generation call sites must pass every Run-tab generation param."""
+    required = (
+        "temperature", "max_completion_tokens", "system_prompt",
+        "stop_tokens", "stream_timeout", "stream_retries",
+    )
+    offenders = []
+    for name, path in benchmark_files().items():
+        if name == "base.py":
+            continue
+        src = path.read_text(encoding="utf-8")
+        for fn in ("generate_completion", "generate_chat_completion"):
+            for args in _extract_call_args(src, fn):
+                missing = [k for k in required if k not in args]
+                if missing:
+                    offenders.append(f"{name}: {fn} missing {missing}")
+    assert not offenders, (
+        "direct generation call sites drop Run-tab settings:\n"
+        + "\n".join(offenders)
     )
 
 

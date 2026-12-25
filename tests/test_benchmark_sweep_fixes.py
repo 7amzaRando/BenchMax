@@ -191,6 +191,50 @@ class TestBFCL:
         assert BFCLBenchmark._turn_user_text([{"content": "go"}]) == "go"
         assert BFCLBenchmark._turn_user_text("hello") == "hello"
 
+    def test_single_turn_forwards_stream_opts(self):
+        from backend.benchmarks.bfcl import BFCLBenchmark
+        client = MagicMock()
+        client.generate_completion = AsyncMock(return_value=_mock_gen("[]"))
+        bench = BFCLBenchmark(MagicMock(), client, quick_test=True)
+        sample = {
+            "id": "simple_stream", "category": "simple",
+            "question": "Weather in Tokyo?",
+            "function": [{"name": "get_current_weather", "description": "w",
+                          "parameters": {"type": "object",
+                                         "properties": {"location": {"type": "string"}},
+                                         "required": ["location"]}}],
+            "answer": [{"name": "get_current_weather", "arguments": {"location": "Tokyo"}}],
+        }
+        _run_async(bench.evaluate_sample(
+            sample, {"temperature": 0.0, "stream_timeout": 3600.0,
+                     "stream_retries": 3, "system_prompt": "be terse"}, "t"))
+        kwargs = client.generate_completion.await_args.kwargs
+        assert kwargs["stream_timeout"] == 3600.0
+        assert kwargs["stream_retries"] == 3
+        assert kwargs["system_prompt"] == "be terse"
+
+    def test_multi_turn_forwards_stream_opts(self):
+        from backend.benchmarks.bfcl import BFCLBenchmark
+        client = MagicMock()
+        client.generate_completion = AsyncMock(return_value=_mock_gen("[]"))
+        bench = BFCLBenchmark(MagicMock(), client, quick_test=True)
+        sample = {"id": "mt_stream", "category": "multi_turn", "multi_turn": True,
+                  "question": [[{"content": "go"}], [{"content": "back"}]],
+                  "answer": [["cd(documents)"], ["cd(documents)"]]}
+        with patch("backend.benchmarks.bfcl.multi_turn_simplified_checker",
+                   return_value={"valid": True}):
+            _run_async(bench.evaluate_sample(
+                sample,
+                {"temperature": 0.0, "stream_timeout": 1200.0,
+                 "stream_retries": 2, "system_prompt": "be terse"},
+                "t"))
+        episodes = [c.kwargs for c in client.generate_completion.await_args_list]
+        assert len(episodes) == 2
+        for kwargs in episodes:
+            assert kwargs["stream_timeout"] == 1200.0
+            assert kwargs["stream_retries"] == 2
+            assert kwargs["system_prompt"] == "be terse"
+
     def test_multi_turn_accounting(self):
         from backend.benchmarks.bfcl import BFCLBenchmark
         client = MagicMock()

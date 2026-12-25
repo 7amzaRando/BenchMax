@@ -285,7 +285,13 @@ def run_exercise(sample: Dict[str, Any], params: Dict[str, Any],
             except (TypeError, ValueError):
                 request_timeout = None
         if timeout is None:
-            timeout = max(DEFAULT_TIMEOUT, (request_timeout or 600.0) * 2.0)
+            if request_timeout is None:
+                timeout = DEFAULT_TIMEOUT
+            else:
+                # One exercise can make up to `tries` completions (plus the
+                # final test run), so the outer cap must cover every try
+                # rather than just the single-request timeout.
+                timeout = max(DEFAULT_TIMEOUT, request_timeout * max(2, tries + 1))
 
         args = [
             "/work/_driver.py",
