@@ -148,3 +148,17 @@ def test_open_folder_uses_allowlisted_directory(tmp_path, monkeypatch):
     result = api_mod.api_storage_open(Req(), api_mod.StorageOpenBody(key="records"))
     assert result == {"status": "ok", "path": str(root / "records")}
     assert opened == [str(root / "records")]
+
+
+def test_dataset_search_dirs_superset_load_dirs(monkeypatch):
+    assert set(paths.dataset_search_dirs()) == set(paths.dataset_load_dirs())
+
+
+def test_json_file_count_is_recursive(tmp_path):
+    (tmp_path / "data").mkdir()
+    (tmp_path / "data" / "a.json").write_text("[]")
+    sub = tmp_path / "data" / "sub"
+    sub.mkdir()
+    (sub / "b.json").write_text("[]")
+    (sub / "c.txt").write_text("x")
+    assert paths._json_file_count(tmp_path / "data") == 2

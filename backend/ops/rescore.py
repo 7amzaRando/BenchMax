@@ -779,6 +779,21 @@ def rescore_run(run_id: int, *, dry_run: bool = False,
             if pending:
                 db.commit()
             if base_summary["scored"]:
+                # Recompute derived run metrics (BMS, safety/XSTest rates,
+                # tectonic/MAST aggregates, Personal's aggregate row) from the
+                # regraded rows. Best-effort: a hook failure must never break
+                # the rescore, and its own commits persist real changes.
+                try:
+                    bench._finalize_derived_metrics(run, run_id, logger)
+                except Exception:
+                    logger.warning(
+                        "Rescore run %s: derived-metric finalization failed",
+                        run_id, exc_info=True,
+                    )
+                    try:
+                        db.rollback()
+                    except Exception:
+                        pass
                 # Merge-only: every pre-existing run-meta key is preserved.
                 run.set_meta({
                     "last_rescore_at": datetime.now(timezone.utc).isoformat(),

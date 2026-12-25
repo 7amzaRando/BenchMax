@@ -18,6 +18,7 @@ import getpass
 import logging
 import os
 import subprocess
+from pathlib import Path
 
 logger = logging.getLogger(__name__)
 
@@ -175,6 +176,29 @@ def _harden_secret_file(path, *, protected: bool = True) -> None:
         )
 
 
+def write_secret_text(path, text: str) -> None:
+    """Atomically write an app-owned secret file (sibling .part + fsync + replace).
+
+    A crash or power loss mid-write must never truncate the existing secret to
+    zero bytes; readers keep seeing the previous content until the rename.
+    """
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".part")
+    try:
+        with open(tmp, "w", encoding="utf-8", newline="") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
+
+
 def _migrate_legacy_secret(path, stored: str) -> None:
     """Re-protect a legacy plaintext secret in place on first read.
 
@@ -189,7 +213,7 @@ def _migrate_legacy_secret(path, stored: str) -> None:
         wrapped = _dpapi_protect(stored)
         if wrapped is None:
             return
-        path.write_text(wrapped, encoding="utf-8")
+        write_secret_text(path, wrapped)
         _harden_secret_file(path, protected=True)
     except Exception:
         logger.warning("Could not migrate legacy plaintext secret at %s", path,

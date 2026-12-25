@@ -11,7 +11,6 @@ import asyncio
 import ipaddress
 import json
 import logging
-import os
 import socket
 from urllib.parse import urlparse, urlsplit, urlunsplit
 
@@ -19,7 +18,7 @@ import httpx
 import pandas as pd
 
 from backend.config import ROOT
-from backend.ops.secrets import _harden_secret_file
+from backend.ops.secrets import _harden_secret_file, write_secret_text
 
 
 logger = logging.getLogger(__name__)
@@ -349,8 +348,7 @@ def get_default_provider() -> dict:
 async def set_default_provider(url: str, api_key: str = "") -> dict:
     """Validate, probe, and persist the default provider URL (key never stored)."""
     normalized = validate_provider_url(url)
-    os.makedirs(PROVIDER_FILE.parent, exist_ok=True)
-    PROVIDER_FILE.write_text(json.dumps({"url": normalized}), encoding="utf-8")
+    write_secret_text(PROVIDER_FILE, json.dumps({"url": normalized}))
     _harden_secret_file(PROVIDER_FILE)
     try:
         health = await check_provider_health(normalized, api_key=api_key)

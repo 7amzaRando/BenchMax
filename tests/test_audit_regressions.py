@@ -259,12 +259,54 @@ class TestXlsxSanitize:
         long_cell = "x" * (ex._XLSX_MAX_CELL + 10)
         capped = ex._xlsx_safe_cell(long_cell)
         assert capped.endswith("…[truncated]")
-        assert len(capped) == ex._XLSX_MAX_CELL + len("…[truncated]")
+        assert len(capped) == ex._XLSX_MAX_CELL
 
     def test_non_string_cells_untouched(self):
         import backend.ops.exports as ex
         assert ex._xlsx_safe_cell(42) == 42
         assert ex._xlsx_safe_cell(None) is None
+
+    def test_formula_like_values_stay_literal_strings(self, tmp_path):
+        import zipfile
+
+        import pandas as pd
+        from openpyxl import load_workbook
+
+        import backend.ops.exports as ex
+        target = tmp_path / "formulas.xlsx"
+        df = pd.DataFrame({
+            "=cmd|' /C calc'!A0": ["=HYPERLINK(\"http://example.invalid\",\"click\")",
+                                   "+1+1", "-2-2", "@SUM(A1)", "plain"],
+        })
+        ex._write_xlsx(target, df)
+        with zipfile.ZipFile(target) as zf:
+            sheet_xml = zf.read("xl/worksheets/sheet1.xml").decode("utf-8")
+        assert "<f>" not in sheet_xml
+
+        wb = load_workbook(target)
+        ws = wb.active
+        cells = list(ws.iter_rows(values_only=False))
+        assert cells[0][0].data_type == "s"
+        assert cells[0][0].value == "=cmd|' /C calc'!A0"
+        assert cells[1][0].value == "=HYPERLINK(\"http://example.invalid\",\"click\")"
+        assert all(row[0].data_type == "s" for row in cells[1:])
+        assert [row[0].value for row in cells[1:]] == [
+            "=HYPERLINK(\"http://example.invalid\",\"click\")",
+            "+1+1", "-2-2", "@SUM(A1)", "plain",
+        ]
+
+    def test_truncation_marker_survives_real_xlsx_write(self, tmp_path):
+        import pandas as pd
+        from openpyxl import load_workbook
+
+        import backend.ops.exports as ex
+        target = tmp_path / "long.xlsx"
+        ex._write_xlsx(target, pd.DataFrame({"text": ["x" * 40000]}))
+        wb = load_workbook(target)
+        cell = wb.active.cell(row=2, column=1).value
+        assert len(cell) == ex._XLSX_MAX_CELL
+        assert cell.endswith("…[truncated]")
+        assert ex._xlsx_safe_cell("x" * 40000) == cell
 
 
 # ---------------------------------------------------------------- (f) startup PENDING -> PAUSED sweep

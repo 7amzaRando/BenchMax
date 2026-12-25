@@ -15,6 +15,7 @@ looked up in ROOT/data, the launch folder and next to the .exe.
 
 from __future__ import annotations
 
+import os
 import sys
 from pathlib import Path
 
@@ -65,11 +66,12 @@ def dataset_load_dirs() -> list[Path]:
 
 
 def dataset_search_dirs() -> list[Path]:
-    """Every directory that can hold datasets (loader, installer and scan)."""
-    dirs = [bundled_data_dir(), dataset_install_dir(), Path.cwd() / "data"]
-    if EXE_DIR:
-        dirs.extend([EXE_DIR / "data", EXE_DIR.parent / "data"])
-    return _unique(dirs)
+    """Every directory that can hold datasets (loader, installer and scan).
+
+    Must stay identical to :func:`dataset_load_dirs`: a folder the scanner
+    reports as installed has to be readable by the benchmark loader too.
+    """
+    return list(dataset_load_dirs())
 
 
 def app_path() -> Path:
@@ -101,7 +103,11 @@ def _json_file_count(path: Path) -> int | None:
     if not path.is_dir():
         return None
     try:
-        return sum(1 for p in path.iterdir() if p.is_file() and p.suffix.lower() == ".json")
+        count = 0
+        for root, dirs, files in os.walk(path):
+            dirs[:] = [d for d in dirs if not d.startswith(".")]
+            count += sum(1 for name in files if name.lower().endswith(".json"))
+        return count
     except OSError:
         return None
 

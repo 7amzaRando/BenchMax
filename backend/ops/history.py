@@ -218,9 +218,10 @@ def load_history(offset: int = 0, limit: int = 0,
             duration_str = "—"
             # Ended - started, never updated_at: notes/resume edits bump
             # updated_at and would inflate an old run's duration by days.
+            # A missing ended_at means unknown, not "now".
             if r.status in ("COMPLETED", "FAILED", "HALTED"):
                 start = r.started_at or r.created_at
-                end = r.ended_at or r.updated_at
+                end = r.ended_at
                 if start and end:
                     diff_sec = int((end - start).total_seconds())
                     if diff_sec >= 60:
@@ -505,7 +506,7 @@ def load_batch_summary(batch_id_str: str) -> tuple[pd.DataFrame, pd.DataFrame, p
     with get_db() as db:
         runs = db.query(Run).options(
             joinedload(Run.results).load_only(
-                Result.correct, Result.tps, Result.ttft,
+                Result.task_id, Result.correct, Result.tps, Result.ttft,
                 Result.thinking_tokens, Result.response_tokens, Result.prompt_tokens,
                 Result.scoring_details,
             )
@@ -805,7 +806,7 @@ def load_cross_comparison(run_ids_csv: str) -> tuple[pd.DataFrame, pd.DataFrame,
         # skipped-row accounting — there is no `skipped` column) and
         # prompt_tokens (avg prompt t/s). Full TEXT columns are not fetched.
         runs = db.query(Run).options(joinedload(Run.results).load_only(
-            Result.correct, Result.tps, Result.ttft,
+            Result.task_id, Result.correct, Result.tps, Result.ttft,
             Result.thinking_tokens, Result.response_tokens, Result.prompt_tokens,
             Result.scoring_details,
         )).filter(Run.id.in_(ids)).all()

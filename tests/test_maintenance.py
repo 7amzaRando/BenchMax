@@ -190,6 +190,21 @@ def test_vacuum_busy_check_reads_state(monkeypatch):
     assert maintenance._run_is_active() is True
 
 
+def test_vacuum_busy_check_fails_closed(monkeypatch):
+    class ExplodingLock:
+        def __enter__(self):
+            raise RuntimeError("state unavailable")
+
+        def __exit__(self, *args):
+            return False
+
+    monkeypatch.setattr(state, "_active_threads_lock", ExplodingLock())
+    with pytest.raises(RuntimeError, match="Cannot verify idle state"):
+        maintenance._run_is_active()
+    with pytest.raises(RuntimeError, match="Cannot verify idle state"):
+        maintenance.vacuum_database()
+
+
 def test_vacuum_compacts_engine(env, monkeypatch):
     root, _records = env
     engine, db_file = _engine(root, results=5)
@@ -417,7 +432,7 @@ def test_hf_cache_prune_reports_subprocess_error(env, monkeypatch):
 
 
 def test_resolve_hf_cache_dir_precedence(monkeypatch, tmp_path):
-    for key in ("HUGGINGFACE_HUB_CACHE", "HF_HOME", "XDG_CACHE_HOME"):
+    for key in ("HF_HUB_CACHE", "HUGGINGFACE_HUB_CACHE", "HF_HOME", "XDG_CACHE_HOME"):
         monkeypatch.delenv(key, raising=False)
     assert maintenance._resolve_hf_cache_dir() == (
         Path.home() / ".cache" / "huggingface" / "hub")
@@ -431,6 +446,40 @@ def test_resolve_hf_cache_dir_precedence(monkeypatch, tmp_path):
 
     monkeypatch.setenv("HUGGINGFACE_HUB_CACHE", str(tmp_path / "explicit"))
     assert maintenance._resolve_hf_cache_dir() == tmp_path / "explicit"
+
+    # New env var wins over the legacy spelling (huggingface_hub order).
+    monkeypatch.setenv("HF_HUB_CACHE", str(tmp_path / "new_explicit"))
+    assert maintenance._resolve_hf_cache_dir() == tmp_path / "new_explicit"
+
+
+def test_logs_section_honors_benchmax_log_file(env, monkeypatch):
+    root, _records = env
+    log_dir = root / "custom_logs"
+    log_dir.mkdir()
+    (log_dir / "app.log").write_bytes(b"a" * 5)
+    (log_dir / "app.log.1").write_bytes(b"b" * 7)
+    (log_dir / "unrelated.log").write_bytes(b"c" * 99)
+    monkeypatch.setenv("BENCHMAX_LOG_FILE", str(log_dir / "app.log"))
+    assert maintenance._logs_section() == {
+        "count": 2, "total_bytes": 12, "error": None,
+    }
+
+
+def test_run_maintenance_confirm_without_dry_run_remains_preview(env):
+    root, records = env
+    records.mkdir()
+    for i in range(3):
+        p = records / f"all_history_2026010{i}.csv"
+        p.write_text("x")
+        _set_mtime(p, age_seconds=100 - i)
+
+    preview = maintenance.run_maintenance("prune_exports", keep=1, confirm=True)
+    assert preview["dry_run"] is True
+    assert len(list(records.glob("all_history_*.csv"))) == 3
+
+    real = maintenance.run_maintenance("prune_exports", keep=1, confirm=True, dry_run=False)
+    assert real["dry_run"] is False
+    assert len(list(records.glob("all_history_*.csv"))) == 1
 
 
 # ---------------------------------------------------------------------------

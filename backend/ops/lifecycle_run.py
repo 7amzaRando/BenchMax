@@ -7,6 +7,7 @@ import logging
 import threading
 import uuid
 from dataclasses import replace
+from datetime import datetime, timezone
 from typing import Optional
 
 from backend.database import Run, get_db
@@ -171,6 +172,7 @@ def _start_benchmark_thread(
                         run = db.query(Run).filter(Run.id == run_id).first()
                         if run and run.status not in ("COMPLETED", "HALTED", "FAILED"):
                             run.status = "FAILED"
+                            run.ended_at = run.ended_at or datetime.now(timezone.utc)
                             db.commit()
                     except Exception as e_inner:
                         logger.warning(f"Failed to mark run as FAILED: {e_inner}")
@@ -701,14 +703,17 @@ def halt_run(run_id: int) -> str:
                 halt_ev = _halt_events.get(run_id)
                 if halt_ev:
                     halt_ev.set()
+            now = datetime.now(timezone.utc)
             run.status = "HALTED"
             run.termination_reason = "halted"
+            run.ended_at = run.ended_at or now
             # A paired HumanEval/+ run must not leave its companion generating
             # (or waiting to replay) after the operator halted the pair.
             for other in _paired_runs(db, run, run.get_parameters() or {}):
                 if other.status in ("PENDING", "RUNNING", "PAUSED"):
                     other.status = "HALTED"
                     other.termination_reason = "paired_run_halted"
+                    other.ended_at = other.ended_at or now
                     with _halt_events_lock:
                         peer_ev = _halt_events.get(other.id)
                         if peer_ev:

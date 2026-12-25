@@ -44,15 +44,16 @@ def _resolve_hf_cache_dir() -> Path:
     (HUGGINGFACE_HUB_CACHE overrides, else ``$HF_HOME/hub``, else the XDG or
     default ``~/.cache/huggingface/hub``).
     """
-    explicit = os.environ.get("HUGGINGFACE_HUB_CACHE")
+    explicit = os.environ.get("HF_HUB_CACHE") or os.environ.get("HUGGINGFACE_HUB_CACHE")
     if explicit:
-        return Path(explicit).expanduser()
+        return Path(os.path.expandvars(os.path.expanduser(explicit)))
     hf_home = os.environ.get("HF_HOME")
     if hf_home:
-        return Path(hf_home).expanduser() / "hub"
+        return Path(os.path.expandvars(os.path.expanduser(hf_home))) / "hub"
     xdg = os.environ.get("XDG_CACHE_HOME")
     if xdg:
-        return Path(xdg).expanduser() / "huggingface" / "hub"
+        return (Path(os.path.expandvars(os.path.expanduser(xdg)))
+                / "huggingface" / "hub")
     return Path.home() / ".cache" / "huggingface" / "hub"
 
 
@@ -219,9 +220,16 @@ def _exports_section() -> dict:
 def _logs_section() -> dict:
     section = {"count": 0, "total_bytes": 0, "error": None}
     try:
-        records = _records_dir()
-        if records.is_dir():
-            for path in records.glob(LOG_GLOB):
+        explicit = os.environ.get("BENCHMAX_LOG_FILE", "")
+        if explicit:
+            log_file = Path(os.path.expandvars(os.path.expanduser(explicit)))
+            log_dir = log_file.parent
+            log_glob = log_file.name + "*"
+        else:
+            log_dir = _records_dir()
+            log_glob = LOG_GLOB
+        if log_dir.is_dir():
+            for path in log_dir.glob(log_glob):
                 try:
                     if not path.is_file():
                         continue
@@ -284,9 +292,10 @@ def _run_is_active() -> bool:
                 return True
         if st.model_queue_is_live():
             return True
+        return False
     except Exception as exc:
-        logger.debug("VACUUM busy check failed (treating as idle): %s", exc)
-    return False
+        logger.warning("VACUUM busy check failed; deferring compaction: %s", exc)
+        raise RuntimeError("Cannot verify idle state — VACUUM deferred") from exc
 
 
 def vacuum_database() -> dict:
@@ -296,6 +305,10 @@ def vacuum_database() -> dict:
     path = _database_path()
     before = _file_size(path)
     started = time.monotonic()
+    # Re-check immediately before taking the exclusive lock: a run starting
+    # between the first check and VACUUM would contend for the database.
+    if _run_is_active():
+        raise RuntimeError("A run is active — VACUUM deferred")
     with engine.connect().execution_options(isolation_level="AUTOCOMMIT") as conn:
         conn.execute(sa_text("VACUUM"))
     after = _file_size(path)

@@ -67,8 +67,13 @@ describe('DataMaintenancePanel', () => {
     expect(confirm).toBeEnabled()
 
     fireEvent.click(confirm)
-    await waitFor(() => expect(api.runMaintenance).toHaveBeenCalledWith('prune_exports', { keep: 50, confirm: true }))
+    await waitFor(() => expect(api.runMaintenance).toHaveBeenCalledWith('prune_exports', { keep: 50, confirm: true, dry_run: false }))
     expect(api.runMaintenance).toHaveBeenCalledTimes(2)
+
+    fireEvent.click(screen.getByRole('button', { name: 'Preview prune backups' }))
+    await waitFor(() => expect(api.runMaintenance).toHaveBeenCalledWith('prune_backups', { keep: 1, confirm: false }))
+    fireEvent.click(screen.getByRole('button', { name: 'Confirm prune backups' }))
+    await waitFor(() => expect(api.runMaintenance).toHaveBeenCalledWith('prune_backups', { keep: 1, confirm: true, dry_run: false }))
   })
 
   it('invalidates a preview when the keep count changes', async () => {
