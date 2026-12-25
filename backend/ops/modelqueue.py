@@ -6,6 +6,7 @@ import threading
 import time
 import uuid
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from typing import Optional
 
 from backend.database import Run, get_db
@@ -473,6 +474,7 @@ def _execute_queued_benchmark(
                 run_rec_err = db2.query(Run).filter(Run.id == run_id).first()
                 if run_rec_err and run_rec_err.status not in ("COMPLETED", "HALTED", "FAILED"):
                     run_rec_err.status = "FAILED"
+                    run_rec_err.ended_at = run_rec_err.ended_at or datetime.now(timezone.utc)
                     db2.commit()
             except Exception as e3:
                 logger.warning(f"Error marking run {run_id} as FAILED: {e3}")
@@ -541,6 +543,7 @@ def _cleanup_queue(cfg: _QueueConfig, client) -> None:
                     ).all()
                     for lr in leftover:
                         lr.status = "FAILED"
+                        lr.ended_at = lr.ended_at or datetime.now(timezone.utc)
                     if leftover:
                         db_f.commit()
                         logger.info(f"Model queue failed: marked {len(leftover)} leftover run(s) as FAILED.")
@@ -882,6 +885,7 @@ def halt_model_queue() -> str:
                             halt_ev.set()
                         r.status = "HALTED"
                         r.termination_reason = "halted"
+                        r.ended_at = r.ended_at or datetime.now(timezone.utc)
                 db.commit()
             except Exception as e:
                 logger.error(f"halt_model_queue DB error: {e}")
@@ -914,6 +918,7 @@ def skip_current_model() -> str:
                             halt_ev.set()
                     run.status = "HALTED"
                     run.termination_reason = "halted"
+                    run.ended_at = run.ended_at or datetime.now(timezone.utc)
                     db.commit()
             except Exception as e:
                 logger.error(f"skip_current_model DB error: {e}")

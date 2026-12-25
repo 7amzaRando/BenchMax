@@ -229,3 +229,30 @@ def test_icacls_grant_is_unquoted(module, tmp_path, monkeypatch):
     grant = seen["args"][seen["args"].index("/grant:r") + 1]
     assert not grant.startswith('"')
     assert grant.endswith(":(R,W)")
+
+
+def test_write_secret_text_atomic_on_failure(tmp_path, monkeypatch):
+    import os
+
+    target = tmp_path / "token.txt"
+    target.write_text("original_secret", encoding="utf-8")
+
+    # Simulate a crash mid-write: the .part is cleaned up and the original kept.
+    import backend.ops.secrets as secrets
+
+    def _fake_replace(src, dst):
+        raise OSError("boom")
+
+    monkeypatch.setattr(os, "replace", _fake_replace)
+    with pytest.raises(OSError, match="boom"):
+        secrets.write_secret_text(target, "new_secret")
+    assert target.read_text(encoding="utf-8") == "original_secret"
+    assert not (tmp_path / "token.txt.part").exists()
+
+
+def test_write_secret_text_publishes_successfully(tmp_path):
+    target = tmp_path / "token.txt"
+    target.write_text("old", encoding="utf-8")
+    import backend.ops.secrets as secrets
+    secrets.write_secret_text(target, "new_secret")
+    assert target.read_text(encoding="utf-8") == "new_secret"

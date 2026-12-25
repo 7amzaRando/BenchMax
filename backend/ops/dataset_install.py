@@ -24,6 +24,7 @@ from backend.datasets_fetch.common import FetchCancelled, check_cancel
 from backend.ops.errors import DatasetInstallError, InstallBusyError, InstallJobNotFoundError
 from backend.ops.secrets import (
     _protect_secret, _read_secret, _harden_secret_file, _migrate_legacy_secret,
+    write_secret_text,
 )
 from backend.paths import dataset_install_dir, dataset_search_dirs, records_dir
 
@@ -590,7 +591,7 @@ def _save_hf_token(token: str) -> str:
     try:
         os.makedirs(HF_TOKEN_FILE.parent, exist_ok=True)
         stored, protected = _protect_secret(token.strip())
-        HF_TOKEN_FILE.write_text(stored, encoding="utf-8")
+        write_secret_text(HF_TOKEN_FILE, stored)
         _harden_secret_file(HF_TOKEN_FILE, protected=protected)
         return "Token saved."
     except Exception as e:

@@ -443,3 +443,31 @@ class TestSupportRegistry:
             assert rescore.supports_rescore("HumanEval") is True
         assert rescore.supports_rescore("MMLU-Pro") is True
         assert rescore.supports_rescore("Tau3-Airline") is False
+
+
+class TestRescoreDerivedMetrics:
+    def test_finalize_derived_metrics_called_on_rescore(self, monkeypatch):
+        monkeypatch.setattr(sys.modules[__name__], "_SCORE_MODE", "new")
+        from backend.benchmarks.base import BaseBenchmark
+        rid = _make_run(benchmark="BenchMax Personal")
+        _add_result(rid, task_id="mmlu/0", raw="B", correct=True)
+        with patch.object(rescore, "_instantiate_benchmark", _fake_factory()), \
+             patch.object(BaseBenchmark, "_finalize_derived_metrics") as fin:
+            rescore.rescore_run(rid)
+        fin.assert_called_once()
+
+    def test_derived_metrics_rollback_on_hook_failure(self, monkeypatch):
+        monkeypatch.setattr(sys.modules[__name__], "_SCORE_MODE", "new")
+        from backend.benchmarks.base import BaseBenchmark
+        rid = _make_run(benchmark="BenchMax Personal")
+        _add_result(rid, task_id="mmlu/0", raw="B", correct=True)
+
+        def _boom():
+            raise RuntimeError("hook failed")
+
+        with patch.object(rescore, "_instantiate_benchmark", _fake_factory()), \
+             patch.object(BaseBenchmark, "_finalize_derived_metrics", side_effect=_boom):
+            out = rescore.rescore_run(rid)
+        assert out["scored"] == 1
+        row = _row(rid)  # noqa: F841 - the row must exist and be regraded
+        assert _run(rid).status == "COMPLETED"

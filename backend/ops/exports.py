@@ -41,6 +41,7 @@ _CSV_INJECTION_PREFIXES = ("=", "+", "-", "@")
 # openpyxl's IllegalCharacterError class — control chars XML 1.0 forbids.
 _XLSX_ILLEGAL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
 _XLSX_MAX_CELL = 32767  # Excel's hard per-cell character limit
+_XLSX_TRUNC_MARKER = "\u2026[truncated]"
 
 
 def _csv_safe_cell(value):
@@ -51,12 +52,17 @@ def _csv_safe_cell(value):
 
 
 def _xlsx_safe_cell(value):
-    """Strip XML-illegal control chars and cap at Excel's 32,767-char limit."""
+    """Strip XML-illegal control chars and cap at Excel's 32,767-char limit.
+
+    The truncation marker is included inside the Excel cell limit so openpyxl
+    does not silently re-truncate it away.
+    """
     if not isinstance(value, str):
         return value
     v = _XLSX_ILLEGAL_RE.sub("", value)
     if len(v) > _XLSX_MAX_CELL:
-        v = v[:_XLSX_MAX_CELL] + "…[truncated]"
+        keep = _XLSX_MAX_CELL - len(_XLSX_TRUNC_MARKER)
+        v = v[:keep] + _XLSX_TRUNC_MARKER
     return v
 
 
@@ -264,6 +270,27 @@ def _xlsx_cell_value(value):
     return value
 
 
+def _xlsx_append(ws, values) -> None:
+    """Append one row to a write-only sheet, forcing formula-like text to strings.
+
+    openpyxl turns any string starting with ``=`` into a live formula cell and
+    Excel also evaluates leading ``+ - @`` on some paths. CSV exports prefix
+    these cells; XLSX keeps the literal value by forcing ``data_type='s'``.
+    """
+    from openpyxl.cell import WriteOnlyCell
+
+    out = []
+    for value in values:
+        v = _xlsx_cell_value(value)
+        if isinstance(v, str) and v and v[0] in _CSV_INJECTION_PREFIXES:
+            cell = WriteOnlyCell(ws, value=v)
+            cell.data_type = "s"
+            out.append(cell)
+        else:
+            out.append(v)
+    ws.append(out)
+
+
 def _write_xlsx(path, df: pd.DataFrame) -> None:
     """Stream ``df`` into ``path`` in openpyxl write-only mode.
 
@@ -275,13 +302,15 @@ def _write_xlsx(path, df: pd.DataFrame) -> None:
 
     wb = Workbook(write_only=True)
     ws = wb.create_sheet()
-    ws.append([_xlsx_safe_cell(str(col)) for col in df.columns])
+    _xlsx_append(ws, [str(col) for col in df.columns])
     for row in df.itertuples(index=False, name=None):
-        ws.append([_xlsx_cell_value(cell) for cell in row])
+        _xlsx_append(ws, row)
     wb.save(path)
 
 
 def _export_dataframe(df: pd.DataFrame, prefix: str, fmt: str) -> tuple[str | None, str]:
+    if df.empty:
+        return None, "No history to export."
     records = ROOT / "records"
     os.makedirs(records, exist_ok=True)
     ts = time.strftime("%Y%m%d_%H%M%S")
@@ -410,13 +439,13 @@ def _write_json_rows(fh, rows) -> int:
 
 
 def _export_result_stream(db, run_ids, run_by_id, prefix, fmt) -> tuple[str | None, str]:
-    """Stream one run's/batch's result rows straight to disk (CSV/JSON).
+    """Stream one run's/batch's result rows straight to disk (CSV/JSON/XLSX).
 
     A full Result row can carry a megabyte of prompt/response text; loading
     every row into a list and then a DataFrame held the whole run in memory.
     Here only one row (plus the discovered header) is alive at a time.
     """
-    if fmt not in ("CSV", "JSON"):
+    if fmt not in ("CSV", "JSON", "XLSX"):
         return None, f"Unsupported format: {fmt}"
     query = _export_result_query(db, run_ids)
     columns = _result_export_columns(query)
@@ -437,17 +466,27 @@ def _export_result_stream(db, run_ids, run_by_id, prefix, fmt) -> tuple[str | No
             yield _result_to_export_dict(r, run_by_id.get(r.run_id))
 
     with _atomic_write(path) as tmp:
-        with open(tmp, "w", encoding="utf-8", newline="") as fh:
-            if fmt == "CSV":
-                _write_csv_rows(fh, columns, _rows())
-            else:
-                _write_json_rows(fh, _rows())
+        if fmt == "XLSX":
+            from openpyxl import Workbook
+
+            wb = Workbook(write_only=True)
+            ws = wb.create_sheet()
+            _xlsx_append(ws, columns)
+            for row in _rows():
+                _xlsx_append(ws, [row.get(c) for c in columns])
+            wb.save(tmp)
+        else:
+            with open(tmp, "w", encoding="utf-8", newline="") as fh:
+                if fmt == "CSV":
+                    _write_csv_rows(fh, columns, _rows())
+                else:
+                    _write_json_rows(fh, _rows())
     _prune_after_write()
     return str(path), f"Exported to {path.name}"
 
 
 def export_results(run_id_str: str, format_type: str) -> tuple[str | None, str]:
-    """Exports a single run's results as CSV or JSON. One row per sample with
+    """Exports a single run's results as CSV, JSON or Excel. One row per sample with
     full prompt/response text, timing, tokens, errors, benchmark extras, plus
     run-level columns (model, benchmark, status, temperature, max tokens,
     system prompt, quick-test flag, API URL, batch)."""
@@ -460,7 +499,7 @@ def export_results(run_id_str: str, format_type: str) -> tuple[str | None, str]:
 
 
 def export_batch_results(batch_id: str, format_type: str) -> tuple[str | None, str]:
-    """Exports all results across a batch as CSV or JSON. Same per-sample detail
+    """Exports all results across a batch as CSV, JSON or Excel. Same per-sample detail
     as export_results (full prompt/response text + run-level columns),
     stacked across every run in the batch."""
     with get_db() as db:
@@ -475,6 +514,8 @@ def export_batch_results(batch_id: str, format_type: str) -> tuple[str | None, s
 def export_all_history(format_type: str = "CSV") -> tuple[str | None, str]:
     """Exports all completed/failed runs as CSV or JSON via load_history(). Includes per-run summary metrics."""
     df = load_history().runs
+    if df.empty:
+        return None, "No history to export."
     return _export_dataframe(df, "all_history", format_type)
 
 
@@ -541,7 +582,7 @@ def export_run_markdown(run_id_str: str) -> tuple[str | None, str]:
         # resumes bump updated_at and would inflate an old run's duration
         # by days (history.py uses the same rule).
         _started = run.started_at or run.created_at
-        _ended = run.ended_at or run.updated_at
+        _ended = run.ended_at
         if run.status in ("COMPLETED", "FAILED", "HALTED") and _started and _ended:
             diff_sec = int((_ended - _started).total_seconds())
             if diff_sec >= 3600:
@@ -851,8 +892,13 @@ def build_trusted_card(run_id: int) -> dict:
         status = run.status or ""
         qt = params.get("quick_test")
         quick_test = bool(qt) if qt is not None else (run.total_samples or 0) <= 10
-        # Precise per-sample token/TTFT means (unrounded — _compute_batch_stats_sql rounds ttft to 1dp)
-        rows = db.query(Result.thinking_tokens, Result.response_tokens, Result.ttft).filter(Result.run_id == run_id).all()
+        # Precise per-sample token/TTFT means (unrounded — _compute_batch_stats_sql
+        # rounds ttft to 1dp), over the same graded rows as the headline stats.
+        from backend.ops.stats_common import sql_row_predicates
+        _skipped_pred, _aggregate_pred, graded = sql_row_predicates(
+            Result.task_id, Result.scoring_details)
+        rows = (db.query(Result.thinking_tokens, Result.response_tokens, Result.ttft)
+                .filter(Result.run_id == run_id, graded).all())
         n = len(rows) or 1
         think_sum = sum((r[0] or 0) for r in rows)
         resp_sum = sum((r[1] or 0) for r in rows)

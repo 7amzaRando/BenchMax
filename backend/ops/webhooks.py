@@ -15,7 +15,6 @@ behavior.
 import ipaddress
 import json
 import logging
-import os
 import socket
 import threading
 import time
@@ -27,7 +26,7 @@ from urllib.parse import parse_qsl, urlencode, urlparse, urlsplit, urlunsplit
 import httpx
 
 from backend.config import ROOT
-from backend.ops.secrets import _harden_secret_file
+from backend.ops.secrets import _harden_secret_file, write_secret_text
 
 logger = logging.getLogger(__name__)
 
@@ -166,7 +165,7 @@ def _migrate_legacy_urls(hooks: list) -> None:
                     changed = True
             out.append(item)
         if changed:
-            WEBHOOK_FILE.write_text(json.dumps(out, indent=2), encoding="utf-8")
+            write_secret_text(WEBHOOK_FILE, json.dumps(out, indent=2))
             _harden_secret_file(WEBHOOK_FILE, protected=True)
     except Exception:
         logger.warning("Could not migrate legacy plaintext webhook URLs", exc_info=True)
@@ -219,9 +218,8 @@ def _unprotect_urls(hooks: list) -> list:
 
 
 def _save(hooks: list) -> None:
-    os.makedirs(WEBHOOK_FILE.parent, exist_ok=True)
     stored, protected = _protect_urls(hooks)
-    WEBHOOK_FILE.write_text(json.dumps(stored, indent=2), encoding="utf-8")
+    write_secret_text(WEBHOOK_FILE, json.dumps(stored, indent=2))
     _harden_secret_file(WEBHOOK_FILE, protected=protected)
 
 

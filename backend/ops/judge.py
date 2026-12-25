@@ -34,6 +34,7 @@ from backend.ops.secrets import (
     _harden_secret_file,
     _protect_secret,
     _read_secret,
+    write_secret_text,
 )
 
 logger = logging.getLogger(__name__)
@@ -89,7 +90,7 @@ def load_judge_config() -> Dict[str, Any]:
             wrapped, protected = _protect_secret(stored)
             if protected:
                 raw["api_key"] = wrapped
-                JUDGE_FILE.write_text(json.dumps(raw), encoding="utf-8")
+                write_secret_text(JUDGE_FILE, json.dumps(raw))
                 _harden_secret_file(JUDGE_FILE, protected=True)
                 stored = wrapped
         except Exception:
@@ -132,13 +133,12 @@ def save_judge_config(api_url: str, api_key: Optional[str] = None,
     protected = True
     if key:
         stored_key, protected = _protect_secret(key)
-    JUDGE_FILE.parent.mkdir(parents=True, exist_ok=True)
-    JUDGE_FILE.write_text(json.dumps({
+    write_secret_text(JUDGE_FILE, json.dumps({
         "api_url": url,
         "api_key": stored_key,
         "model": model.strip(),
         "enabled": bool(enabled),
-    }), encoding="utf-8")
+    }))
     _harden_secret_file(JUDGE_FILE, protected=protected or not key)
     return public_judge_config()
 

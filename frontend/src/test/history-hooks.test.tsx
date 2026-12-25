@@ -21,7 +21,7 @@ vi.mock('@/lib/api', () => ({
   resumeRun: vi.fn(() => Promise.resolve({ status: 'Run 1 resumed' })),
   cancelResume: vi.fn(() => Promise.resolve({ status: 'Run removed from the queue' })),
   moveQueuedResume: vi.fn(() => Promise.resolve({ status: 'moved' })),
-  updateRunNotes: vi.fn(() => Promise.resolve({ status: 'ok', notes: '' })),
+  updateRunNotes: vi.fn((id: number, notes: string) => Promise.resolve({ status: 'ok', notes: String(notes ?? '').slice(0, 2000) })),
 }))
 
 const entries = [
@@ -211,6 +211,15 @@ describe('useRunHistory', () => {
     expect(vi.mocked(api.updateRunNotes)).toHaveBeenCalledWith(1, 'hello')
     expect(result.current.runs[0].Notes).toBe('hello')
     expect(result.current.editingNotes).toBeNull()
+
+    // Server caps notes at 2000 chars: the UI must adopt the returned value.
+    const longNote = 'x'.repeat(2500)
+    vi.mocked(api.updateRunNotes).mockResolvedValueOnce({ status: 'ok', notes: 'x'.repeat(2000) })
+    act(() => result.current.beginEditNotes(1))
+    act(() => result.current.setNotesValue(longNote))
+    await act(async () => { await result.current.saveNotes(1) })
+    expect(result.current.runs[0].Notes).toHaveLength(2000)
+    expect(result.current.notesValue).toHaveLength(2000)
 
     vi.mocked(api.updateRunNotes).mockRejectedValueOnce(new Error('no'))
     act(() => result.current.beginEditNotes(2))

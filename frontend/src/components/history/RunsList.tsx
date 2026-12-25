@@ -101,7 +101,7 @@ function RunRow({ run: r, globalIndex, isSelected, selectedIds, onRowClick, onTo
       </div>
       {notes.editingId === r['Run ID'] ? (
         <div className="flex gap-1 px-3 pb-2" onClick={e => e.stopPropagation()} onKeyDown={e => e.stopPropagation()}>
-          <input className="flex-1 h-6 text-xs rounded border bg-card px-1.5" value={notes.value} onChange={e => notes.onChange(e.target.value)} onKeyDown={e => { if (e.key === 'Enter') notes.onSave(r['Run ID']); if (e.key === 'Escape') notes.onCancel() }} autoFocus placeholder="Notes…" />
+          <input className="flex-1 h-6 text-xs rounded border bg-card px-1.5" maxLength={2000} value={notes.value} onChange={e => notes.onChange(e.target.value)} onKeyDown={e => { if (e.key === 'Enter') notes.onSave(r['Run ID']); if (e.key === 'Escape') notes.onCancel() }} autoFocus placeholder="Notes…" />
           <Button variant="ghost" size="xs" onClick={() => notes.onSave(r['Run ID'])} loading={notes.saving} loadingText="">✓</Button>
         </div>
       ) : (

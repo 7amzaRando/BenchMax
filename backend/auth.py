@@ -235,8 +235,9 @@ def lan_enabled() -> bool:
 
 
 def set_lan_enabled(enabled: bool) -> None:
-    LAN_FLAG_FILE.parent.mkdir(parents=True, exist_ok=True)
-    LAN_FLAG_FILE.write_text("1" if enabled else "0", encoding="utf-8")
+    from backend.ops.secrets import write_secret_text
+
+    write_secret_text(LAN_FLAG_FILE, "1" if enabled else "0")
     _harden_file(LAN_FLAG_FILE)
     if not enabled:
         # A security switch: cut everyone off, and make flipping back on
@@ -264,10 +265,11 @@ def set_password(password: str) -> None:
         raise ValueError("Password too long (max 256 characters).")
     salt = secrets.token_bytes(16)
     digest = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, _ITERATIONS)
-    PASSWORD_FILE.parent.mkdir(parents=True, exist_ok=True)
-    PASSWORD_FILE.write_text(
+    from backend.ops.secrets import write_secret_text
+
+    write_secret_text(
+        PASSWORD_FILE,
         f"pbkdf2_sha256${_ITERATIONS}${salt.hex()}${digest.hex()}",
-        encoding="utf-8",
     )
     _harden_file(PASSWORD_FILE)
     # Changing the password invalidates all existing LAN sessions.

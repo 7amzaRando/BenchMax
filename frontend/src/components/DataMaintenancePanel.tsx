@@ -300,6 +300,10 @@ export default function DataMaintenancePanel() {
         toast({ title: 'Action could not run', description: detail, variant: 'warning' })
       } else if (preview) {
         toast({ title: successTitle, description: 'Preview only — nothing was changed.', variant: 'success' })
+      } else if (result.dry_run === true) {
+        // Server downgraded to preview (e.g. missing explicit dry_run=false):
+        // never claim files were removed when nothing changed.
+        toast({ title: 'Nothing was changed', description: result.reason || 'The action ran as a preview only.', variant: 'warning' })
       } else {
         const freed = typeof result.freed_bytes === 'number' ? ` Freed ${fmtBytes(result.freed_bytes)}.` : ''
         toast({ title: successTitle, description: `${result.reason || 'Done.'}${freed}`, variant: 'success' })
@@ -386,7 +390,7 @@ export default function DataMaintenancePanel() {
             <Button variant="destructive" size="sm" aria-label="Confirm prune exports"
               loading={isBusy('prune_exports', 'confirm')} loadingText="Removing…"
               disabled={disabled || !previewed.prune_exports}
-              onClick={() => { if (confirmAllowed('prune_exports')) void execute('prune_exports', { keep: keepExports, confirm: true }, false, 'Old exports removed') }}>
+              onClick={() => { if (confirmAllowed('prune_exports')) void execute('prune_exports', { keep: keepExports, confirm: true, dry_run: false }, false, 'Old exports removed') }}>
               Confirm
             </Button>
           </div>
@@ -411,7 +415,7 @@ export default function DataMaintenancePanel() {
             <Button variant="destructive" size="sm" aria-label="Confirm prune backups"
               loading={isBusy('prune_backups', 'confirm')} loadingText="Removing…"
               disabled={disabled || !previewed.prune_backups}
-              onClick={() => { if (confirmAllowed('prune_backups')) void execute('prune_backups', { keep: keepBackups, confirm: true }, false, 'Old backups removed') }}>
+              onClick={() => { if (confirmAllowed('prune_backups')) void execute('prune_backups', { keep: keepBackups, confirm: true, dry_run: false }, false, 'Old backups removed') }}>
               Confirm
             </Button>
           </div>

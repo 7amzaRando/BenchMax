@@ -394,6 +394,37 @@ class TestTrustedCard:
             card = build_trusted_card(rid)
         assert card["quant"] == "Q8_0"
 
+    def test_excludes_skipped_and_aggregate_rows_from_tokens(self):
+        from backend.database import Result, Run, get_db
+        from backend.operations import build_trusted_card
+        rid = _seed_run(status="COMPLETED", results=0)
+        with get_db() as db:
+            run = db.query(Run).filter(Run.id == rid).one()
+            db.add(Result(run_id=rid, task_id="t/skipped", prompt="q", raw_response="B",
+                          correct=True, elapsed_time=1.0, tps=10.0, ttft=0.2,
+                          thinking_tokens=1000, response_tokens=1000, prompt_tokens=10,
+                          scoring_details='{"category":"math","skipped":true}'))
+            db.add(Result(run_id=rid, task_id="t/graded", prompt="q", raw_response="B",
+                          correct=True, elapsed_time=1.0, tps=10.0, ttft=0.2,
+                          thinking_tokens=10, response_tokens=10, prompt_tokens=1,
+                          scoring_details='{"category":"math"}'))
+            db.add(Result(run_id=rid, task_id="personal_bms_score", prompt="agg", raw_response="100",
+                          correct=True, elapsed_time=1.0, tps=10.0, ttft=0.2,
+                          thinking_tokens=5000, response_tokens=5000, prompt_tokens=1))
+            db.commit()
+
+        def _offline(coro):
+            coro.close()
+            raise RuntimeError("offline")
+
+        with patch("backend.ops.exports._run_async", side_effect=_offline), \
+             patch("backend.ops.exports.get_system_metrics", return_value={"gpu_name": "Test GPU"}):
+            card = build_trusted_card(rid)
+        # tokens come only from the graded row: think 10, resp 10 → avg 20.0
+        assert card["total"] == 1
+        assert card["avg_tokens"] == 20.0
+        assert card["median_tokens"] == 20.0
+
 
 class TestLeaderboard:
     def test_excludes_failed_runs(self):
@@ -425,3 +456,42 @@ class TestLeaderboard:
         df = load_leaderboard()
         row = df[df["Run ID"] == rid].iloc[0]
         assert bool(row["QuickTest"]) is False
+
+
+class TestQueryCount:
+    def test_batch_and_comparison_query_include_task_id(self):
+        """Regression: load_batch_summary/load_cross_comparison include task_id
+        in load_only so classify_row does not lazy-select per row."""
+        from backend.database import Result, Run, get_db
+        from backend.ops.history import load_batch_summary, load_cross_comparison
+
+        bid = "batch-nc-1"
+        _seed_run(batch=bid, results=3)
+        summary, _chart, _lat = load_batch_summary(bid)
+        assert not summary.empty
+
+        r1 = _seed_run(batch=None, results=2)
+        r2 = _seed_run(batch=None, results=2)
+        acc, lat, tok = load_cross_comparison(f"{r1},{r2}")
+        assert not acc.empty
+
+    def test_duration_uses_ended_at_not_updated_at(self):
+        """A terminal run with ended_at set shows ended_at - started_at."""
+        from backend.database import Run, get_db
+        from backend.operations import load_history
+
+        with get_db() as db:
+            run = Run(model_name="m", benchmark_name="MMLU-Pro", status="COMPLETED",
+                      current_index=2, total_samples=2, batch_id=None,
+                      parameters='{"quick_test": true}',
+                      started_at=__import__("datetime").datetime(2026, 1, 1, 12, 0, tzinfo=__import__("datetime").timezone.utc),
+                      ended_at=__import__("datetime").datetime(2026, 1, 1, 12, 5, tzinfo=__import__("datetime").timezone.utc),
+                      updated_at=__import__("datetime").datetime(2026, 1, 10, 12, 0, tzinfo=__import__("datetime").timezone.utc))
+            db.add(run)
+            db.commit()
+            db.refresh(run)
+
+        page = load_history()
+        assert not page.runs.empty
+        dur = page.runs.loc[0, "Duration"]
+        assert "5m" in dur

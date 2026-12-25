@@ -426,10 +426,17 @@ export function useRunHistory({ selectedRunId, onOpenRun, onDetachRun, onClearDe
     if (notesSaving) return
     setNotesSaving(true)
     try {
-      await api.updateRunNotes(runId, notesValue)
+      const res = await api.updateRunNotes(runId, notesValue)
+      const saved = typeof res?.notes === 'string' ? res.notes : notesValue
+      const truncated = saved.length < notesValue.length
       setEditingNotes(null)
-      setRuns(prev => prev.map(r => r['Run ID'] === runId ? { ...r, Notes: notesValue } : r))
-      toast({ title: 'Notes saved', variant: 'default' })
+      setNotesValue(saved)
+      setRuns(prev => prev.map(r => r['Run ID'] === runId ? { ...r, Notes: saved } : r))
+      toast({
+        title: 'Notes saved',
+        description: truncated ? `Trimmed to ${saved.length} characters.` : undefined,
+        variant: 'default',
+      })
     } catch { toast({ title: 'Failed to save notes', variant: 'error' }) }
     finally { setNotesSaving(false) }
   }
