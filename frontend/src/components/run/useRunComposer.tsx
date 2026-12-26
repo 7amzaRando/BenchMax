@@ -53,9 +53,10 @@ export function useRunComposer({ setRunMsg, controlBusy, setControlBusy, onQueue
   const [streamTimeout, setStreamTimeout] = useState(() => runDefaults.streamTimeout ?? 300)
   const [streamRetries, setStreamRetries] = useState(() => runDefaults.streamRetries ?? 1)
   const [pauseOnNoAnswer, setPauseOnNoAnswer] = useState(() => runDefaults.pauseOnNoAnswer ?? false)
-  // Aider Polyglot (Native): toggle upstream auto_lint. Default ON to match
-  // upstream Polyglot behavior; OFF deviates from upstream and is noted in UI.
-  const [aiderAutoLint, setAiderAutoLint] = useState(true)
+  // Aider Polyglot (Native): toggle upstream auto_lint. Defaults to the
+  // run-default aiderAutoLint setting (ON by default); OFF deviates from
+  // upstream Polyglot and is noted in UI.
+  const [aiderAutoLint, setAiderAutoLint] = useState(() => runDefaults.aiderAutoLint ?? true)
   const [benchSearch, setBenchSearch] = useState('')
   const [categoryFilter, setCategoryFilter] = useState('All')
   const [modelSearch, setModelSearch] = useState('')

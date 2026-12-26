@@ -23,6 +23,7 @@ export interface RunDefaults {
   streamTimeout: number
   streamRetries: number
   pauseOnNoAnswer: boolean
+  aiderAutoLint: boolean
 }
 
 export interface Settings {
@@ -123,6 +124,7 @@ export const DEFAULT_SETTINGS: Settings = {
     streamTimeout: 300,
     streamRetries: 1,
     pauseOnNoAnswer: false,
+    aiderAutoLint: true,
   },
   exportFormat: 'CSV',
   runPollMs: 3000,
@@ -174,6 +176,7 @@ export function sanitizeSettingsPatch(input: unknown): Omit<Partial<Settings>, '
   const streamTimeout = _num(rdIn.streamTimeout, 0, 7200); if (streamTimeout !== undefined) rd.streamTimeout = streamTimeout
   const streamRetries = _num(rdIn.streamRetries, 0, 5); if (streamRetries !== undefined) rd.streamRetries = Math.round(streamRetries)
   const pauseOnNoAnswer = _bool(rdIn.pauseOnNoAnswer); if (pauseOnNoAnswer !== undefined) rd.pauseOnNoAnswer = pauseOnNoAnswer
+  const aiderAutoLint = _bool(rdIn.aiderAutoLint); if (aiderAutoLint !== undefined) rd.aiderAutoLint = aiderAutoLint
   if (Object.keys(rd).length) out.runDefaults = rd
 
   const exportFormat = _oneOf(i.exportFormat, ['CSV', 'JSON', 'XLSX'] as const); if (exportFormat !== undefined) out.exportFormat = exportFormat
