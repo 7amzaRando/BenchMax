@@ -53,6 +53,9 @@ export function useRunComposer({ setRunMsg, controlBusy, setControlBusy, onQueue
   const [streamTimeout, setStreamTimeout] = useState(() => runDefaults.streamTimeout ?? 300)
   const [streamRetries, setStreamRetries] = useState(() => runDefaults.streamRetries ?? 1)
   const [pauseOnNoAnswer, setPauseOnNoAnswer] = useState(() => runDefaults.pauseOnNoAnswer ?? false)
+  // Aider Polyglot (Native): toggle upstream auto_lint. Default ON to match
+  // upstream Polyglot behavior; OFF deviates from upstream and is noted in UI.
+  const [aiderAutoLint, setAiderAutoLint] = useState(true)
   const [benchSearch, setBenchSearch] = useState('')
   const [categoryFilter, setCategoryFilter] = useState('All')
   const [modelSearch, setModelSearch] = useState('')
@@ -282,7 +285,7 @@ export function useRunComposer({ setRunMsg, controlBusy, setControlBusy, onQueue
         max_tokens: maxTokens, system_prompt: systemPrompt, notes: runNotes.trim() || undefined, quick_test: quickTest,
         disable_repetition_detection: disableRepDetection,
         context_length: contextLength, stream_timeout: streamTimeout, stream_retries: streamRetries,
-        pause_on_no_answer: pauseOnNoAnswer,
+        pause_on_no_answer: pauseOnNoAnswer, aider_auto_lint: aiderAutoLint,
       }
       try {
         if (execKind === 'queue') {
@@ -308,7 +311,7 @@ export function useRunComposer({ setRunMsg, controlBusy, setControlBusy, onQueue
   }
 
   async function handlePause(){ if(!activeRunId) return; setControlBusy('pause'); try{ const r=await api.pauseRun(activeRunId); setRunMsg(r.status)}catch{ setRunMsg('Pause failed')} finally{ setControlBusy(null) } }
-  async function handleResume(){ if(!activeRunId) return; setControlBusy('resume'); try{ const r=await api.resumeRun(activeRunId,{ api_url:connection.apiUrl, api_key:connection.apiKey, temperature: useCustomTemp? temperature:undefined, max_tokens:maxTokens, system_prompt:systemPrompt, notes: runNotes.trim() || undefined, quick_test:quickTest, disable_repetition_detection:disableRepDetection, context_length:contextLength, stream_timeout:streamTimeout, stream_retries:streamRetries, pause_on_no_answer:pauseOnNoAnswer}); setRunMsg(r.status)}catch{ setRunMsg('Resume failed')} finally{ setControlBusy(null) } }
+  async function handleResume(){ if(!activeRunId) return; setControlBusy('resume'); try{ const r=await api.resumeRun(activeRunId,{ api_url:connection.apiUrl, api_key:connection.apiKey, temperature: useCustomTemp? temperature:undefined, max_tokens:maxTokens, system_prompt:systemPrompt, notes: runNotes.trim() || undefined, quick_test:quickTest, disable_repetition_detection:disableRepDetection, context_length:contextLength, stream_timeout:streamTimeout, stream_retries:streamRetries, pause_on_no_answer:pauseOnNoAnswer, aider_auto_lint:aiderAutoLint}); setRunMsg(r.status)}catch{ setRunMsg('Resume failed')} finally{ setControlBusy(null) } }
   async function handleHalt(){ if(!activeRunId) return; setControlBusy('halt'); try{ const r=await api.haltRun(activeRunId); setRunMsg(r.status)}catch{ setRunMsg('Halt failed')} finally{ setControlBusy(null) } }
 
   return {
@@ -317,7 +320,7 @@ export function useRunComposer({ setRunMsg, controlBusy, setControlBusy, onQueue
     maxTokens, setMaxTokens, systemPrompt, setSystemPrompt, runNotes, setRunNotes, showAdvanced, setShowAdvanced,
     disableRepDetection, setDisableRepDetection, contextLength, setContextLength,
     streamTimeout, setStreamTimeout, streamRetries, setStreamRetries,
-    pauseOnNoAnswer, setPauseOnNoAnswer,
+    pauseOnNoAnswer, setPauseOnNoAnswer, aiderAutoLint, setAiderAutoLint,
     benchSearch, setBenchSearch, categoryFilter, setCategoryFilter,
     modelSearch, setModelSearch, loadModels, setLoadModels,
     contextWindow, modelQuant, dockerReady,
