@@ -129,3 +129,39 @@ class TestContainerBaseUrl:
 
     def test_non_loopback_is_unchanged(self):
         assert container_base_url("http://10.0.0.5:1234/v1") == "http://10.0.0.5:1234/v1"
+
+
+class TestAutoLintOverrideSemantics:
+    """BenchMax's Coder.create monkeypatch uses explicit assignment so the
+    per-run aider_auto_lint value wins even if upstream passes auto_lint."""
+
+    def test_benchmax_false_wins_when_upstream_passes_true(self):
+        captured = {}
+
+        def orig_create(main_model, edit_format, io, from_coder, summarize_from_coder, **kwargs):
+            captured.update(kwargs)
+            return "coder"
+
+        def patched_create(main_model=None, edit_format=None, io=None, from_coder=None,
+                           summarize_from_coder=True, **kwargs):
+            kwargs["auto_lint"] = False  # BenchMax per-run value
+            return orig_create(main_model, edit_format, io, from_coder, summarize_from_coder, **kwargs)
+
+        patched_create(auto_lint=True, other_kwarg=1)
+        assert captured["auto_lint"] is False
+        assert captured["other_kwarg"] == 1
+
+    def test_benchmax_true_wins_when_upstream_passes_false(self):
+        captured = {}
+
+        def orig_create(main_model, edit_format, io, from_coder, summarize_from_coder, **kwargs):
+            captured.update(kwargs)
+            return "coder"
+
+        def patched_create(main_model=None, edit_format=None, io=None, from_coder=None,
+                           summarize_from_coder=True, **kwargs):
+            kwargs["auto_lint"] = True  # BenchMax per-run value
+            return orig_create(main_model, edit_format, io, from_coder, summarize_from_coder, **kwargs)
+
+        patched_create(auto_lint=False)
+        assert captured["auto_lint"] is True

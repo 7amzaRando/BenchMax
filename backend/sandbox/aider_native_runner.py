@@ -267,14 +267,16 @@ auto_lint_arg = sys.argv[10] if len(sys.argv) > 10 and sys.argv[10] else "true"
 auto_lint = auto_lint_arg.lower() == "true"
 
 # Upstream Coder.create accepts auto_lint via kwargs; BenchMax passes the
-# per-run value through argv, so inject it into Coder.create kwargs.
+# per-run value through argv, so inject it into Coder.create kwargs. We use
+# explicit assignment (not setdefault) so BenchMax's value always wins even if
+# upstream happens to pass auto_lint in the kwargs.
 _orig_create = base_coder.Coder.create
 
 
 @classmethod
 def _patched_create(cls, main_model=None, edit_format=None, io=None, from_coder=None,
                     summarize_from_coder=True, **kwargs):
-    kwargs.setdefault("auto_lint", auto_lint)
+    kwargs["auto_lint"] = auto_lint
     return _orig_create(main_model, edit_format, io, from_coder, summarize_from_coder,
                         **kwargs)
 
