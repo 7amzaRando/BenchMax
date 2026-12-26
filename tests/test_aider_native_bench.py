@@ -69,27 +69,202 @@ class TestSettings:
         assert "name: aider/extra_params" in text
         assert "max_tokens: 16384" in text
         assert "temperature: 0.2" in text
+        assert "top_p: 0.95" in text
+        assert "top_k: 40" in text
+        assert "min_p: 0.0" in text
+        assert "presence_penalty: 0.0" in text
+        assert "frequency_penalty: 0.0" in text
+        assert "repeat_penalty: 1.0" in text
+        assert "chat_template_kwargs:" in text
+        assert "enable_thinking: true" in text
 
-    def test_yaml_omits_absent_values(self, tmp_path):
+    def test_yaml_omits_absent_max_tokens_but_sends_target_sampling(self, tmp_path):
         p = tmp_path / "s.yml"
         R._write_model_settings(p, None, None)
         text = p.read_text()
         assert "max_tokens" not in text
-        assert "extra_params: {}" in text
+        assert "temperature: 1.0" in text
+        assert "top_p: 0.95" in text
+        assert "top_k: 40" in text
+        assert "min_p: 0.0" in text
+        assert "presence_penalty: 0.0" in text
+        assert "frequency_penalty: 0.0" in text
+        assert "repeat_penalty: 1.0" in text
+        assert "enable_thinking: true" in text
+
+    def test_metadata_file_sets_max_input_tokens_for_aider_model(self, tmp_path):
+        p = tmp_path / "meta.json"
+        R._write_model_metadata(p, "minicpm5-15b-a2.5b", 131072)
+        data = json.loads(p.read_text())
+        assert data == {"openai/minicpm5-15b-a2.5b": {"max_input_tokens": 131072}}
+
+    def test_parse_loaded_context(self):
+        payload = {"data": [
+            {"id": "other", "state": "loaded", "loaded_context_length": 4096},
+            {"id": "m", "state": "not-loaded", "loaded_context_length": None},
+            {"id": "m", "state": "loaded", "loaded_context_length": 165632},
+        ]}
+        assert R.parse_loaded_context(payload, "m") == 165632
+        assert R.parse_loaded_context({"data": []}, "m") is None
+
+    def test_parse_loaded_context_strips_openai_prefix_variants(self):
+        payload = {"data": [{"id": "m", "loaded_context_length": 32768}]}
+        assert R.parse_loaded_context(payload, "openai/m") == 32768
+        assert R.parse_loaded_context(payload, "openai/other") is None
+
+    def test_max_chat_history_tokens_matches_aider_formula(self):
+        assert R.max_chat_history_tokens(0) == 1024
+        assert R.max_chat_history_tokens(16384) == 1024
+        assert R.max_chat_history_tokens(65536) == 4096
+        assert R.max_chat_history_tokens(131072) == 8192
+        assert R.max_chat_history_tokens(524288) == 8192
 
     def test_driver_registers_model_settings_before_run(self):
         # run_test_real() bypasses benchmark.main(), so the driver itself must
-        # register the YAML or max_tokens/temperature never reach the model.
+        # register the YAML or max_tokens/sampling never reach the model.
         driver = R._DRIVER
         register_at = driver.index("aider_models.register_models([settings])")
         run_at = driver.index("benchmark.run_test_real(")
         assert register_at < run_at
+
+    def test_driver_registers_model_metadata_before_run(self):
+        driver = R._DRIVER
+        metadata_at = driver.index("aider_models.register_litellm_models([metadata])")
+        run_at = driver.index("benchmark.run_test_real(")
+        assert metadata_at < run_at
+        # The driver installs the wrappers before running as well.
+        assert driver.index("instrument.install(") < run_at
+        assert driver.index("instrument.wait_for_summaries()") > run_at
+        assert "from aider import commands as aider_commands" in driver
+        assert "instrument.install(aider_models, base_coder, ChatSummary, aider_commands)" in driver
 
     def test_driver_applies_request_timeout_before_run(self):
         driver = R._DRIVER
         settime_at = driver.index("aider_models.request_timeout = request_timeout")
         run_at = driver.index("benchmark.run_test_real(")
         assert settime_at < run_at
+
+
+class TestCallAccounting:
+    def _install(self):
+        ns = {}
+        exec(compile(R._AIDER_NATIVE_INSTRUMENT, "instrument.py", "exec"), ns)
+        return ns
+
+    def test_counts_coding_and_summarizer_calls_separately(self):
+        from types import SimpleNamespace
+
+        ns = self._install()
+
+        class FakeModel:
+            def send_completion(self, *args, **kwargs):
+                return "hash", "response"
+
+        class FakeCoder:
+            def calculate_and_show_tokens_and_cost(self, messages, completion=None):
+                return "calc"
+
+        class FakeChatSummary:
+            def __init__(self, model):
+                self.model = model
+
+            def summarize_all(self, messages):
+                # Two sends stand in for a retry loop inside summarize_all.
+                self.model.send_completion(messages=messages)
+                self.model.send_completion(messages=messages)
+                return []
+
+        ns["install"](SimpleNamespace(Model=FakeModel),
+                      SimpleNamespace(Coder=FakeCoder), FakeChatSummary)
+        model = FakeModel()
+        model.send_completion(messages=[{"role": "user", "content": "code"}])
+        FakeChatSummary(model).summarize_all([{"role": "user", "content": "hist"}])
+        model.send_completion(messages=[{"role": "user", "content": "code2"}])
+        completion = SimpleNamespace(
+            usage=SimpleNamespace(completion_tokens_details={"reasoning_tokens": 7}))
+        FakeCoder().calculate_and_show_tokens_and_cost([], completion)
+
+        assert ns["snapshot"]() == {
+            "coding_calls": 2,
+            "summarizer_calls": 2,
+            "total_calls": 4,
+            "reasoning_tokens": 7,
+        }
+
+    def test_summarizer_flag_resets_after_error(self):
+        from types import SimpleNamespace
+
+        ns = self._install()
+
+        class FakeModel:
+            def send_completion(self, *args, **kwargs):
+                return "hash", "response"
+
+        class FakeCoder:
+            def calculate_and_show_tokens_and_cost(self, messages, completion=None):
+                return "calc"
+
+        class FailingChatSummary:
+            def __init__(self, model):
+                self.model = model
+
+            def summarize_all(self, messages):
+                raise ValueError("summarization failed")
+
+        ns["install"](SimpleNamespace(Model=FakeModel),
+                      SimpleNamespace(Coder=FakeCoder), FailingChatSummary)
+        model = FakeModel()
+        try:
+            FailingChatSummary(model).summarize_all([])
+        except ValueError:
+            pass
+        model.send_completion(messages=[{"role": "user", "content": "code"}])
+        assert ns["snapshot"]()["coding_calls"] == 1
+        assert ns["snapshot"]()["summarizer_calls"] == 0
+
+
+class TestCommandOutputCap:
+    def _install(self):
+        ns = {}
+        exec(compile(R._AIDER_NATIVE_INSTRUMENT, "instrument.py", "exec"), ns)
+        return ns
+
+    def _fakes(self):
+        from types import SimpleNamespace
+
+        class FakeModel:
+            def send_completion(self, *args, **kwargs):
+                return None
+
+        class FakeCoder:
+            def calculate_and_show_tokens_and_cost(self, messages, completion=None):
+                return None
+
+        class FakeChatSummary:
+            def summarize_all(self, messages):
+                return []
+
+        return (SimpleNamespace(Model=FakeModel), SimpleNamespace(Coder=FakeCoder),
+                FakeChatSummary)
+
+    def test_trims_runaway_output_and_keeps_head_and_tail(self):
+        ns = self._install()
+        output = "HEAD" + ("x" * 50000) + "TAIL"
+        fake_commands = type("C", (), {"run_cmd": staticmethod(lambda *a, **k: (1, output))})
+        ns["install"](*self._fakes(), fake_commands)
+        status, trimmed = fake_commands.run_cmd("pytest")
+        assert status == 1
+        assert ns["COMMAND_OUTPUT_LIMIT"] < len(output)
+        assert 0 < len(trimmed) <= ns["COMMAND_OUTPUT_LIMIT"] + 80
+        assert trimmed.startswith("HEAD")
+        assert trimmed.endswith("TAIL")
+        assert "chars omitted" in trimmed
+
+    def test_short_output_unchanged(self):
+        ns = self._install()
+        fake_commands = type("C", (), {"run_cmd": staticmethod(lambda *a, **k: (0, "small output"))})
+        ns["install"](*self._fakes(), fake_commands)
+        assert fake_commands.run_cmd("pytest") == (0, "small output")
 
 
 class TestModelSettingsAppliedDocker:
@@ -102,26 +277,43 @@ class TestModelSettingsAppliedDocker:
 
     _PROBE = r"""
 import json, os, sys
+from types import SimpleNamespace
+sys.path.insert(0, "/work")
 sys.path.insert(0, "/aider/benchmark")
 os.chdir("/aider/benchmark")
 import benchmark  # noqa: F401
+import _aider_native_instrument as instrument
 from aider import models as aider_models
+from aider.coders import base_coder
+from aider.history import ChatSummary
 
 settings = sys.argv[1]
+metadata = sys.argv[2]
 assert aider_models.register_models([settings]) == [settings]
+assert aider_models.register_litellm_models([metadata]) == [metadata]
 aider_models.request_timeout = 3600
 m = aider_models.Model("openai/minicpm5-15b-a2.5b")
 seen = {}
 def fake_completion(**kwargs):
     seen.update(kwargs)
-    return object()
+    return SimpleNamespace(
+        choices=[SimpleNamespace(message=SimpleNamespace(content="summary text"))],
+        usage=SimpleNamespace(completion_tokens_details=None),
+    )
 aider_models.litellm.completion = fake_completion
+instrument.install(aider_models, base_coder, ChatSummary)
 m.send_completion(messages=[{"role": "user", "content": "hi"}],
                   functions=None, stream=False, temperature=None)
+ChatSummary([m], max_tokens=1024).summarize_all(
+    [{"role": "user", "content": "history"}])
+print("MAXCHAT=" + json.dumps(m.max_chat_history_tokens))
+print("INFO=" + json.dumps(m.info, default=str, sort_keys=True))
 print("EXTRA=" + json.dumps(m.extra_params, sort_keys=True))
-print("SENT=" + json.dumps(
-    {k: seen.get(k) for k in ("max_tokens", "temperature", "timeout")},
-    sort_keys=True))
+wire_keys = ("max_tokens", "temperature", "top_p", "top_k", "min_p",
+             "presence_penalty", "frequency_penalty", "repeat_penalty",
+             "chat_template_kwargs", "timeout")
+print("SENT=" + json.dumps({k: seen.get(k) for k in wire_keys}, sort_keys=True))
+print("STATS=" + json.dumps(instrument.snapshot(), sort_keys=True))
 """
 
     def _aider_image_available(self):
@@ -139,21 +331,42 @@ print("SENT=" + json.dumps(
         if not self._aider_image_available():
             pytest.skip("benchmax-aider-bench Docker image not built")
         R._write_model_settings(tmp_path / "settings.yml", 20480, 0.2)
+        R._write_model_metadata(tmp_path / "meta.json", "minicpm5-15b-a2.5b", 131072)
+        (tmp_path / "_aider_native_instrument.py").write_text(
+            R._AIDER_NATIVE_INSTRUMENT, encoding="utf-8")
         probe = tmp_path / "probe.py"
         probe.write_text(self._PROBE, encoding="utf-8")
         r = subprocess.run(
             ["docker", "run", "--rm", "--user", "0:0", "--cap-drop", "ALL",
              "--security-opt", "no-new-privileges",
              "-v", f"{tmp_path}:/work:ro", R.AIDER_NATIVE_IMAGE,
-             "python", "/work/probe.py", "/work/settings.yml"],
+             "python", "/work/probe.py", "/work/settings.yml", "/work/meta.json"],
             capture_output=True, text=True, timeout=180, encoding="utf-8",
             errors="replace")
         assert r.returncode == 0, r.stderr[-1000:]
         lines = {ln.split("=", 1)[0]: json.loads(ln.split("=", 1)[1])
                  for ln in r.stdout.splitlines() if "=" in ln}
-        expected = {"max_tokens": 20480, "temperature": 0.2}
+        expected = {
+            "max_tokens": 20480,
+            "temperature": 0.2,
+            "top_p": 0.95,
+            "top_k": 40,
+            "min_p": 0.0,
+            "presence_penalty": 0.0,
+            "frequency_penalty": 0.0,
+            "repeat_penalty": 1.0,
+            "chat_template_kwargs": {"enable_thinking": True},
+        }
+        assert lines["MAXCHAT"] == 8192
+        assert lines["INFO"]["max_input_tokens"] == 131072
         assert lines["EXTRA"] == expected
         assert lines["SENT"] == {**expected, "timeout": 3600}
+        assert lines["STATS"] == {
+            "coding_calls": 1,
+            "summarizer_calls": 1,
+            "total_calls": 2,
+            "reasoning_tokens": 0,
+        }
 
 
 def test_registered_fetch_script_exists():
@@ -210,7 +423,7 @@ class TestDockerPreflight:
 
 
 class TestRunExercise:
-    def _run(self, tmp_path, monkeypatch, params, timeout=None):
+    def _run(self, tmp_path, monkeypatch, params, timeout=None, loaded_context=165632):
         from backend.sandbox import docker_executor
 
         poly = tmp_path / "poly"
@@ -223,6 +436,7 @@ class TestRunExercise:
         monkeypatch.setattr(R, "AIDER_DIR", tmp_path / "aider")
         monkeypatch.setattr(docker_executor, "is_docker_available_cached", lambda: True)
         monkeypatch.setattr(R, "image_available", lambda: True)
+        monkeypatch.setattr(R, "fetch_loaded_context", lambda *a, **k: loaded_context)
 
         seen = {}
 
@@ -250,12 +464,17 @@ class TestRunExercise:
             work = next(Path(cmd[i + 1].split(":/work")[0]) for i, a in enumerate(cmd)
                         if a == "-v" and str(cmd[i + 1]).endswith(":/work"))
             seen["settings"] = (work / "_model_settings.yml").read_text()
+            meta_path = work / "_model_metadata.json"
+            if meta_path.exists():
+                seen["metadata"] = meta_path.read_text()
+            seen["instrument"] = (work / "_aider_native_instrument.py").read_text()
             testdir = work / "python" / "exercises" / "practice" / "x"
             (testdir / "x.py").write_text("final code")
             (testdir / ".aider.results.json").write_text(json.dumps({
                 "tests_outcomes": [False, True], "duration": 2.0,
                 "completion_tokens": 10, "prompt_tokens": 5, "cost": 0.0,
                 "reasoning_tokens": 4,
+                "coding_calls": 3, "summarizer_calls": 1,
             }))
             return Done()
 
@@ -275,7 +494,19 @@ class TestRunExercise:
         assert "final code" in r["final_code"]
         assert r["tps"] == 5.0
         assert r["reasoning_tokens"] == 4
+        assert r["coding_calls"] == 3
+        assert r["summarizer_calls"] == 1
+        assert r["total_calls"] == 4
+        assert r["model_max_input_tokens"] == 165632
+        assert r["max_chat_history_tokens"] == 8192
+        assert r["sampling"]["temperature"] == 0.0
+        assert json.loads(seen["metadata"]) == {
+            "openai/m": {"max_input_tokens": 165632},
+        }
+        assert "class Fake" not in seen["instrument"]
         assert "max_tokens: 1000" in seen["settings"]
+        assert "/work/_model_metadata.json" in seen["cmd"][-1]
+        assert "def install(" in seen["instrument"]
         assert seen["timeout"] == 1200.0
         joined = " ".join(seen["cmd"])
         # The harness itself gets no route to the host: internal network only,
@@ -321,20 +552,42 @@ class TestRunExercise:
         assert "/work/_model_settings.yml 0 3600.0" in seen["cmd"][-1]
         assert seen["timeout"] == 50.0
 
+    def test_context_length_fallback_when_lm_studio_lookup_fails(
+            self, tmp_path, monkeypatch):
+        r, seen = self._run(
+            tmp_path, monkeypatch,
+            {"context_length": 65536}, loaded_context=None)
+
+        assert json.loads(seen["metadata"]) == {
+            "openai/m": {"max_input_tokens": 65536},
+        }
+        assert r["model_max_input_tokens"] == 65536
+        assert r["max_chat_history_tokens"] == 4096
+        assert "/work/_model_metadata.json" in seen["cmd"][-1]
+
+    def test_no_metadata_arg_when_no_context_known(self, tmp_path, monkeypatch):
+        r, seen = self._run(tmp_path, monkeypatch, {}, loaded_context=None)
+
+        assert "metadata" not in seen
+        assert r["model_max_input_tokens"] == 0
+        assert r["max_chat_history_tokens"] == 1024
+
 
 class TestReasoningSplit:
     """The native path must split reasoning out of Aider's completion total."""
 
-    def _run(self, monkeypatch, reasoning):
+    def _run(self, monkeypatch, reasoning, **extra):
         from backend.ops.bench import _run_async
 
         bench = AiderNativeBenchmark(db=None, client=None)
-        monkeypatch.setattr(R, "run_exercise", lambda *a, **k: {
+        payload = {
             "tests_outcomes": [True], "correct": True, "error": None,
             "duration": 1.0, "prompt_tokens": 100, "completion_tokens": 50,
             "reasoning_tokens": reasoning, "cost": 0.0, "tps": 50.0,
             "final_code": "code",
-        })
+        }
+        payload.update(extra)
+        monkeypatch.setattr(R, "run_exercise", lambda *a, **k: payload)
         return _run_async(bench.evaluate_sample(
             {"task_id": "python/x", "language": "python", "exercise": "x"}, {}, "m"))
 
@@ -344,8 +597,34 @@ class TestReasoningSplit:
         assert res["response_tokens"] == 20
         # Totals are unchanged by the split.
         assert res["thinking_tokens"] + res["response_tokens"] == 50
+        # Missing call-accounting keys default to zero (old result shapes).
+        assert res["scoring_details"]["coding_calls"] == 0
+        assert res["scoring_details"]["summarizer_calls"] == 0
+        assert res["scoring_details"]["total_calls"] == 0
+        assert res["_sample_meta"]["aider_native"]["total_calls"] == 0
 
     def test_reasoning_clamped_to_completion(self, monkeypatch):
         res = self._run(monkeypatch, reasoning=80)  # broken backend over-report
         assert res["thinking_tokens"] == 50
         assert res["response_tokens"] == 0
+
+    def test_call_accounting_surfaced_in_scoring_details_and_sample_meta(
+            self, monkeypatch):
+        res = self._run(
+            monkeypatch, reasoning=10,
+            coding_calls=5, summarizer_calls=2, total_calls=7,
+            model_max_input_tokens=165632, max_chat_history_tokens=8192,
+            sampling={"temperature": 1.0, "top_p": 0.95})
+        sd = res["scoring_details"]
+        assert sd["coding_calls"] == 5
+        assert sd["summarizer_calls"] == 2
+        assert sd["total_calls"] == 7
+        meta = res["_sample_meta"]["aider_native"]
+        assert meta == {
+            "coding_calls": 5,
+            "summarizer_calls": 2,
+            "total_calls": 7,
+            "model_max_input_tokens": 165632,
+            "max_chat_history_tokens": 8192,
+            "sampling": {"temperature": 1.0, "top_p": 0.95},
+        }

@@ -41,6 +41,14 @@ class AiderNativeBenchmark(BaseBenchmark):
                     "category": sample.get("language", "unknown"),
                     "attempts": 0, "skipped": True,
                     "skip_reason": "docker_unavailable", "native": True,
+                    "coding_calls": 0, "summarizer_calls": 0, "total_calls": 0,
+                },
+                "_sample_meta": {
+                    "aider_native": {
+                        "coding_calls": 0,
+                        "summarizer_calls": 0,
+                        "total_calls": 0,
+                    },
                 },
             }
 
@@ -51,6 +59,9 @@ class AiderNativeBenchmark(BaseBenchmark):
         # to before - only the split becomes real instead of a hardcoded 0.
         completion = int(r["completion_tokens"])
         thinking = min(int(r.get("reasoning_tokens") or 0), completion)
+        coding_calls = int(r.get("coding_calls") or 0)
+        summarizer_calls = int(r.get("summarizer_calls") or 0)
+        total_calls = int(r.get("total_calls") or (coding_calls + summarizer_calls))
         return {
             "prompt": f"Aider-native {sample.get('task_id', '')}",
             "raw_response": "",
@@ -69,5 +80,18 @@ class AiderNativeBenchmark(BaseBenchmark):
                 "tests_outcomes": outcomes,
                 "native": True,
                 "cost": r["cost"],
+                "coding_calls": coding_calls,
+                "summarizer_calls": summarizer_calls,
+                "total_calls": total_calls,
+            },
+            "_sample_meta": {
+                "aider_native": {
+                    "coding_calls": coding_calls,
+                    "summarizer_calls": summarizer_calls,
+                    "total_calls": total_calls,
+                    "model_max_input_tokens": int(r.get("model_max_input_tokens") or 0),
+                    "max_chat_history_tokens": int(r.get("max_chat_history_tokens") or 0),
+                    "sampling": r.get("sampling"),
+                },
             },
         }

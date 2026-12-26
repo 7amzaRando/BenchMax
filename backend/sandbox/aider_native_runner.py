@@ -23,6 +23,7 @@ import shutil
 import subprocess
 import tempfile
 import time
+import urllib.request
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 from urllib.parse import urlsplit, urlunsplit
@@ -43,6 +44,131 @@ DEFAULT_MEMORY = "12g"
 DEFAULT_TIMEOUT = 1200.0
 DEFAULT_BASE_URL = "http://127.0.0.1:1234/v1"
 
+# Explicit sampling policy for the native harness. Aider's default for an
+# unknown model is temperature=0; send the target settings on every request
+# instead of relying on whatever LM Studio happens to have preset.
+DEFAULT_TEMPERATURE = 1.0
+DEFAULT_TOP_P = 0.95
+DEFAULT_TOP_K = 40
+DEFAULT_MIN_P = 0.0
+DEFAULT_PRESENCE_PENALTY = 0.0
+DEFAULT_FREQUENCY_PENALTY = 0.0
+DEFAULT_REPEAT_PENALTY = 1.0
+
+# Runs inside the container as a tiny importable module. Counts the actual API
+# requests made by Aider: coding turns vs. chat-history summarizer requests
+# (including retries and background summarize threads). Also captures reasoning
+# tokens from each completion's usage object and trims runaway shell output
+# (a compiler template cascade fits inside the registered 128K+ context and
+# would otherwise stall local prefill for minutes).
+_AIDER_NATIVE_INSTRUMENT = r'''
+import threading
+
+_calls = {"coding": 0, "summarizer": 0}
+_in_summarizer = threading.local()
+_summarizer_threads = []
+_state = {"installed": False, "reasoning": {"n": 0}}
+COMMAND_OUTPUT_LIMIT = 32000
+COMMAND_OUTPUT_HEAD = 20000
+
+
+def trim_command_output(output):
+    if not isinstance(output, str) or len(output) <= COMMAND_OUTPUT_LIMIT:
+        return output
+    tail = COMMAND_OUTPUT_LIMIT - COMMAND_OUTPUT_HEAD
+    omitted = len(output) - COMMAND_OUTPUT_HEAD - tail
+    return (
+        output[:COMMAND_OUTPUT_HEAD]
+        + f"\n[... output truncated: {omitted} chars omitted ...]\n"
+        + output[-tail:]
+    )
+
+
+def install(aider_models, base_coder, ChatSummary, aider_commands=None):
+    if _state["installed"]:
+        return
+    _state["installed"] = True
+
+    if aider_commands is not None:
+        orig_run_cmd = aider_commands.run_cmd
+
+        def capped_run_cmd(*args, **kwargs):
+            exit_status, output = orig_run_cmd(*args, **kwargs)
+            return exit_status, trim_command_output(output)
+
+        aider_commands.run_cmd = capped_run_cmd
+
+    orig_send = aider_models.Model.send_completion
+
+    def counted_send(self, *args, **kwargs):
+        if getattr(_in_summarizer, "active", False):
+            _calls["summarizer"] += 1
+        else:
+            _calls["coding"] += 1
+        return orig_send(self, *args, **kwargs)
+
+    aider_models.Model.send_completion = counted_send
+
+    orig_summarize_all = ChatSummary.summarize_all
+
+    def counted_summarize_all(self, messages):
+        prev = getattr(_in_summarizer, "active", False)
+        _in_summarizer.active = True
+        try:
+            return orig_summarize_all(self, messages)
+        finally:
+            _in_summarizer.active = prev
+
+    ChatSummary.summarize_all = counted_summarize_all
+
+    # Aider starts history summarization in a background thread at the end of
+    # a turn; track those threads so the driver can join them before snapshot.
+    if hasattr(base_coder.Coder, "summarize_start"):
+        orig_summarize_start = base_coder.Coder.summarize_start
+
+        def tracked_summarize_start(self, *args, **kwargs):
+            result = orig_summarize_start(self, *args, **kwargs)
+            thread = getattr(self, "summarizer_thread", None)
+            if thread is not None:
+                _summarizer_threads.append(thread)
+            return result
+
+        base_coder.Coder.summarize_start = tracked_summarize_start
+
+    orig_calc = base_coder.Coder.calculate_and_show_tokens_and_cost
+    reasoning = _state["reasoning"]
+
+    def calc_with_reasoning(self, messages, completion=None):
+        try:
+            usage = getattr(completion, "usage", None)
+            details = getattr(usage, "completion_tokens_details", None)
+            rt = None
+            if details is not None:
+                rt = details.get("reasoning_tokens") if isinstance(details, dict) else getattr(details, "reasoning_tokens", None)
+            if rt:
+                reasoning["n"] += int(rt)
+        except Exception:
+            pass
+        return orig_calc(self, messages, completion)
+
+    base_coder.Coder.calculate_and_show_tokens_and_cost = calc_with_reasoning
+
+
+def wait_for_summaries():
+    for thread in list(_summarizer_threads):
+        if thread.is_alive() and thread is not threading.current_thread():
+            thread.join()
+
+
+def snapshot():
+    return {
+        "coding_calls": _calls["coding"],
+        "summarizer_calls": _calls["summarizer"],
+        "total_calls": _calls["coding"] + _calls["summarizer"],
+        "reasoning_tokens": _state["reasoning"]["n"],
+    }
+'''
+
 # Runs inside the container. Imports upstream's benchmark module and executes
 # one exercise through its real run_test_real(), so grading is byte-for-byte
 # upstream behaviour.
@@ -52,11 +178,15 @@ import os
 import sys
 from pathlib import Path
 
+sys.path.insert(0, "/work")
 sys.path.insert(0, "/aider/benchmark")
 os.chdir("/aider/benchmark")
 import benchmark  # noqa: E402
 from aider import models as aider_models  # noqa: E402
+from aider import commands as aider_commands  # noqa: E402
 from aider.coders import base_coder  # noqa: E402
+from aider.history import ChatSummary  # noqa: E402
+import _aider_native_instrument as instrument  # noqa: E402
 
 testdir = Path(sys.argv[1])
 model = sys.argv[2]
@@ -65,13 +195,20 @@ tries = int(sys.argv[4])
 settings = sys.argv[5] or None
 num_ctx = int(sys.argv[6]) or None
 request_timeout = float(sys.argv[7]) if len(sys.argv) > 7 and sys.argv[7] else None
+metadata = sys.argv[8] if len(sys.argv) > 8 else ""
 
 # run_test_real() bypasses benchmark.main(), which is the only place that
 # registers a --read-model-settings YAML. Without this the aider/extra_params
-# entry (max_tokens, temperature) is never loaded into MODEL_SETTINGS, so
-# Model() merges nothing and neither value reaches the API request.
+# entry (max_tokens, sampling, thinking) is never loaded into MODEL_SETTINGS,
+# so Model() merges nothing and none of the values reach the API request.
 if settings and not aider_models.register_models([settings]):
     raise RuntimeError(f"model settings not loaded from {settings}")
+
+# Unknown local model metadata: without max_input_tokens Aider assumes
+# max_chat_history_tokens = 1024 (the minimum), so almost every turn triggers
+# history-summarizer requests. Register the real loaded context before Model().
+if metadata and not aider_models.register_litellm_models([metadata]):
+    raise RuntimeError(f"model metadata not loaded from {metadata}")
 
 # Aider's module-level request_timeout defaults to 600s; the BenchMax Run tab's
 # Stream timeout is passed in as the per-request cap instead (upstream CLI
@@ -79,30 +216,9 @@ if settings and not aider_models.register_models([settings]):
 if request_timeout:
     aider_models.request_timeout = request_timeout
 
-# Reasoning-token capture: upstream only aggregates completion_tokens, and
-# LM Studio counts reasoning INSIDE completion_tokens. Every completion passes
-# through calculate_and_show_tokens_and_cost with its usage object, so wrap it
-# and sum completion_tokens_details.reasoning_tokens across the whole session
-# (Aider retries create fresh Coder instances - the class-level patch persists).
-_reasoning_total = {"n": 0}
-_orig_calc = base_coder.Coder.calculate_and_show_tokens_and_cost
-
-
-def _calc_with_reasoning(self, messages, completion=None):
-    try:
-        usage = getattr(completion, "usage", None)
-        details = getattr(usage, "completion_tokens_details", None)
-        rt = None
-        if details is not None:
-            rt = details.get("reasoning_tokens") if isinstance(details, dict) else getattr(details, "reasoning_tokens", None)
-        if rt:
-            _reasoning_total["n"] += int(rt)
-    except Exception:
-        pass
-    return _orig_calc(self, messages, completion)
-
-
-base_coder.Coder.calculate_and_show_tokens_and_cost = _calc_with_reasoning
+# Reasoning-token capture, coding/summarizer call accounting, and a cap on
+# runaway test/lint output added to the chat.
+instrument.install(aider_models, base_coder, ChatSummary, aider_commands)
 
 res = benchmark.run_test_real(
     Path("/polyglot-benchmark"), testdir, model, edit_format, tries,
@@ -110,15 +226,21 @@ res = benchmark.run_test_real(
     num_ctx=num_ctx, read_model_settings=settings,
 )
 
+instrument.wait_for_summaries()
+stats = instrument.snapshot()
+
 # run_test_real already wrote .aider.results.json - merge the reasoning total
-# in so the host-side runner can split thinking from answer tokens.
+# and call counts in so the host-side runner can split thinking and account
+# for coding vs. summarizer requests.
 try:
     fname = testdir / ".aider.results.json"
     data = json.loads(fname.read_text())
-    data["reasoning_tokens"] = _reasoning_total["n"]
+    for key, value in stats.items():
+        data[key] = value
     fname.write_text(json.dumps(data, indent=4))
     if isinstance(res, dict):
-        res["reasoning_tokens"] = _reasoning_total["n"]
+        for key, value in stats.items():
+            res[key] = value
 except Exception:
     pass
 sys.stdout.write("NATIVE_RESULT " + json.dumps(res or {}) + "\n")
@@ -175,6 +297,78 @@ def image_available() -> bool:
         return False
 
 
+def parse_loaded_context(payload: Any, model_name: str) -> Optional[int]:
+    """Extract LM Studio's loaded_context_length for model_name (or None)."""
+    entries = payload.get("data") if isinstance(payload, dict) else payload
+    if not isinstance(entries, list):
+        return None
+    wanted = {model_name, aider_model_name(model_name)}
+    if model_name.startswith("openai/"):
+        wanted.add(model_name[len("openai/"):])
+    for entry in entries:
+        if not isinstance(entry, dict) or entry.get("id") not in wanted:
+            continue
+        ctx = entry.get("loaded_context_length")
+        if isinstance(ctx, (int, float)) and ctx > 0:
+            return int(ctx)
+    return None
+
+
+def fetch_loaded_context(base_url: str, model_name: str,
+                         timeout: float = 5.0) -> Optional[int]:
+    """Ask LM Studio for the context length the model is actually loaded with."""
+    parts = urlsplit(base_url)
+    path = parts.path
+    if path.endswith("/v1"):
+        path = path[:-3]
+    path = path.rstrip("/") + "/api/v0/models"
+    url = urlunsplit((parts.scheme or "http", parts.netloc, path, "", ""))
+    try:
+        req = urllib.request.Request(url, headers={"Accept": "application/json"})
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            payload = json.loads(resp.read().decode("utf-8", "replace"))
+    except Exception:
+        return None
+    return parse_loaded_context(payload, model_name)
+
+
+def max_chat_history_tokens(max_input_tokens: int) -> int:
+    """Aider's max_chat_history_tokens formula (1/16 context, 1k..8k)."""
+    if not max_input_tokens:
+        return 1024
+    return int(min(max(max_input_tokens / 16, 1024), 8192))
+
+
+def effective_sampling(temperature: Optional[float] = None) -> Dict[str, Any]:
+    """Explicit sampling params written to Aider's extra_params."""
+    return {
+        "temperature": float(DEFAULT_TEMPERATURE if temperature is None else temperature),
+        "top_p": DEFAULT_TOP_P,
+        "top_k": DEFAULT_TOP_K,
+        "min_p": DEFAULT_MIN_P,
+        "presence_penalty": DEFAULT_PRESENCE_PENALTY,
+        "frequency_penalty": DEFAULT_FREQUENCY_PENALTY,
+        "repeat_penalty": DEFAULT_REPEAT_PENALTY,
+    }
+
+
+def _write_model_metadata(path: Path, model_name: str,
+                          max_input_tokens: int) -> None:
+    """Write Aider's JSON5 model-metadata file for an unknown local model.
+
+    ``register_litellm_models`` reads this into
+    ``ModelInfoManager.local_model_metadata``, which is what sets
+    ``Model.info["max_input_tokens"]`` and therefore
+    ``Model.max_chat_history_tokens``.
+    """
+    payload = {
+        aider_model_name(model_name): {
+            "max_input_tokens": int(max_input_tokens),
+        }
+    }
+    path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+
+
 def list_exercises(quick_test: bool = False) -> List[Dict[str, Any]]:
     """Enumerate the vendored polyglot exercises as benchmark samples."""
     if not POLYGLOT_DIR.is_dir():
@@ -198,16 +392,16 @@ def list_exercises(quick_test: bool = False) -> List[Dict[str, Any]]:
 
 def _write_model_settings(path: Path, max_tokens: Optional[int],
                           temperature: Optional[float]) -> None:
-    values = {}
+    values: Dict[str, Any] = {}
     if max_tokens:
         values["max_tokens"] = int(max_tokens)
-    if temperature is not None:
-        values["temperature"] = float(temperature)
-    if values:
-        lines = ["- name: aider/extra_params", "  extra_params:"]
-        lines += [f"    {k}: {v}" for k, v in values.items()]
-    else:
-        lines = ["- name: aider/extra_params", "  extra_params: {}"]
+    values.update(effective_sampling(temperature))
+    lines = ["- name: aider/extra_params", "  extra_params:"]
+    lines += [f"    {k}: {v}" for k, v in values.items()]
+    lines += [
+        "    chat_template_kwargs:",
+        "      enable_thinking: true",
+    ]
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
@@ -267,6 +461,27 @@ def run_exercise(sample: Dict[str, Any], params: Dict[str, Any],
         temperature = params.get("temperature")
         settings = tmpdir / "_model_settings.yml"
         _write_model_settings(settings, max_tokens, temperature)
+
+        # Aider computes max_chat_history_tokens from the model's metadata.
+        # Unknown local models have none, so Aider floors it at 1024 tokens
+        # and starts summarizer calls almost immediately. Register the context
+        # length the model is actually loaded with so Aider gets the real
+        # max_input_tokens (falling back to the run's context_length when the
+        # LM Studio metadata endpoint is unavailable).
+        loaded_context = fetch_loaded_context(base_url, model_name)
+        if not loaded_context:
+            try:
+                loaded_context = int(params.get("context_length") or 0)
+            except (TypeError, ValueError):
+                loaded_context = 0
+        metadata_arg = ""
+        if loaded_context > 0:
+            metadata_path = tmpdir / "_model_metadata.json"
+            _write_model_metadata(metadata_path, model_name, loaded_context)
+            metadata_arg = "/work/_model_metadata.json"
+
+        (tmpdir / "_aider_native_instrument.py").write_text(
+            _AIDER_NATIVE_INSTRUMENT, encoding="utf-8")
         driver = tmpdir / "_driver.py"
         driver.write_text(_DRIVER, encoding="utf-8")
 
@@ -299,6 +514,7 @@ def run_exercise(sample: Dict[str, Any], params: Dict[str, Any],
             aider_model_name(model_name), edit_format, str(tries),
             "/work/_model_settings.yml", str(num_ctx),
             str(request_timeout) if request_timeout is not None else "",
+            metadata_arg,
         ]
         inner = "cd /aider/benchmark && python " + " ".join(shlex.quote(a) for a in args)
         target_host, target_port = model_endpoint(base_url)
@@ -371,6 +587,8 @@ def run_exercise(sample: Dict[str, Any], params: Dict[str, Any],
         duration = float(data.get("duration") or elapsed)
         completion = int(data.get("completion_tokens") or 0)
         reasoning = min(int(data.get("reasoning_tokens") or 0), completion)
+        coding_calls = int(data.get("coding_calls") or 0)
+        summarizer_calls = int(data.get("summarizer_calls") or 0)
         return {
             "tests_outcomes": outcomes,
             "correct": correct,
@@ -379,6 +597,12 @@ def run_exercise(sample: Dict[str, Any], params: Dict[str, Any],
             "prompt_tokens": int(data.get("prompt_tokens") or 0),
             "completion_tokens": completion,
             "reasoning_tokens": reasoning,
+            "coding_calls": coding_calls,
+            "summarizer_calls": summarizer_calls,
+            "total_calls": coding_calls + summarizer_calls,
+            "model_max_input_tokens": int(loaded_context or 0),
+            "max_chat_history_tokens": max_chat_history_tokens(int(loaded_context or 0)),
+            "sampling": effective_sampling(temperature),
             "cost": float(data.get("cost") or 0.0),
             "tps": (completion / duration) if duration > 0 and completion else 0.0,
             "final_code": _final_code(testdir),
