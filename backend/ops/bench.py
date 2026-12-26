@@ -166,6 +166,13 @@ def _build_run_params(options: RunOptions) -> dict:
     params["stream_timeout"] = timeout
     params["stream_retries"] = retries
     params["pause_on_no_answer"] = bool(options.pause_on_no_answer)  # None -> off
+    # Optional sampling knobs: stored only when specified (see RunOptions).
+    for _key in ("top_p", "top_k", "min_p", "presence_penalty",
+                 "frequency_penalty", "repeat_penalty",
+                 "aider_max_chat_history_tokens"):
+        _value = getattr(options, _key, None)
+        if _value is not None:
+            params[_key] = _value
     notes = (options.notes or "").strip()[:2000]
     if notes:
         params["notes"] = notes

@@ -39,6 +39,17 @@ class RunOptions:
     # the whole budget mid-thinking). Warn-only in the UI unless checked.
     # None means "not specified" so a resume keeps the run's stored value.
     pause_on_no_answer: Optional[bool] = None
+    # Extra sampling knobs (Aider Polyglot (Native) writes them on every
+    # request; other benchmarks ignore them). None means "not specified":
+    # the key is omitted from stored params and consumers apply their own
+    # defaults, so per-model vendor-best sampling can be launched per run.
+    top_p: Optional[float] = None
+    top_k: Optional[int] = None
+    min_p: Optional[float] = None
+    presence_penalty: Optional[float] = None
+    frequency_penalty: Optional[float] = None
+    repeat_penalty: Optional[float] = None
+    aider_max_chat_history_tokens: Optional[int] = None
     # Free-text annotation saved on the Run row at launch (e.g. "KV cache:
     # Q8_0 · Batch size: 512") so runs of the same model can be compared.
     notes: str = ""

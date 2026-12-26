@@ -98,6 +98,13 @@ class BaseRunParams(BaseModel):
     stream_timeout: Optional[float] = None
     stream_retries: Optional[int] = None
     pause_on_no_answer: Optional[bool] = None
+    top_p: Optional[float] = None
+    top_k: Optional[int] = None
+    min_p: Optional[float] = None
+    presence_penalty: Optional[float] = None
+    frequency_penalty: Optional[float] = None
+    repeat_penalty: Optional[float] = None
+    aider_max_chat_history_tokens: Optional[int] = None
     notes: str = ""
 
     @field_validator("context_length")
