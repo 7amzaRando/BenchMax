@@ -55,6 +55,18 @@ DEFAULT_PRESENCE_PENALTY = 0.0
 DEFAULT_FREQUENCY_PENALTY = 0.0
 DEFAULT_REPEAT_PENALTY = 1.0
 
+# Chat-history budget override (deviation from upstream's hard 8192 cap in
+# aider/models.py: min(max(max_input_tokens/16, 1024), 8192)). With a local
+# reasoning model, done_messages crosses 8192 after ~2 turns (each turn adds
+# the test output and whole-file replies), so the summarizer fired an episode
+# per turn at 8k-token head prompts. 32768 keeps upstream's head/tail logic
+# but triggers ~4x less often; applied identically to every model and
+# recorded per sample (sample_meta.aider_native.max_chat_history_tokens).
+# Override per run with params["aider_max_chat_history_tokens"]; 0/None in
+# params falls back to this default, never to the upstream formula, so the
+# integrated benchmark always runs the same budget for every model.
+DEFAULT_AIDER_MAX_CHAT_HISTORY_TOKENS = 32768
+
 # Runs inside the container as a tiny importable module. Counts the actual API
 # requests made by Aider: coding turns vs. chat-history summarizer requests
 # (including retries and background summarize threads). Also captures reasoning
@@ -68,8 +80,23 @@ _calls = {"coding": 0, "summarizer": 0}
 _in_summarizer = threading.local()
 _summarizer_threads = []
 _state = {"installed": False, "reasoning": {"n": 0}}
+_reflections = {"lint": 0, "malformed": 0, "other": 0}
+_reflection_other_samples = []
 COMMAND_OUTPUT_LIMIT = 32000
 COMMAND_OUTPUT_HEAD = 20000
+
+
+def classify_reflection(text):
+    head = str(text)[:500]
+    if head.startswith("# Fix any errors"):
+        return "lint"
+    markers = (
+        "No filename provided", "SEARCH/REPLACE", "Bad/missing filename",
+        "Expected `=======", "Expected `>>>>>>>", "did not conform",
+    )
+    if any(m in head for m in markers):
+        return "malformed"
+    return "other"
 
 
 def trim_command_output(output):
@@ -84,10 +111,40 @@ def trim_command_output(output):
     )
 
 
-def install(aider_models, base_coder, ChatSummary, aider_commands=None):
+def install(aider_models, base_coder, ChatSummary, aider_commands=None,
+            history_budget=None):
     if _state["installed"]:
         return
     _state["installed"] = True
+
+    if history_budget:
+        orig_coder_init = base_coder.Coder.__init__
+
+        def budgeted_coder_init(self, *args, **kwargs):
+            orig_coder_init(self, *args, **kwargs)
+            try:
+                self.summarizer.max_tokens = int(history_budget)
+            except Exception:
+                pass
+
+        base_coder.Coder.__init__ = budgeted_coder_init
+
+    # Count reflections by cause: run_one() loops on reflected_message, and
+    # each reflection costs a full extra coding completion. send_message is a
+    # generator; classify after it is exhausted, before run_one reads it.
+    if hasattr(base_coder.Coder, "send_message"):
+        orig_send_message = base_coder.Coder.send_message
+
+        def counted_send_message(self, *args, **kwargs):
+            yield from orig_send_message(self, *args, **kwargs)
+            reflected = getattr(self, "reflected_message", None)
+            if reflected:
+                kind = classify_reflection(reflected)
+                _reflections[kind] += 1
+                if kind == "other" and len(_reflection_other_samples) < 3:
+                    _reflection_other_samples.append(str(reflected)[:120])
+
+        base_coder.Coder.send_message = counted_send_message
 
     if aider_commands is not None:
         orig_run_cmd = aider_commands.run_cmd
@@ -166,6 +223,10 @@ def snapshot():
         "summarizer_calls": _calls["summarizer"],
         "total_calls": _calls["coding"] + _calls["summarizer"],
         "reasoning_tokens": _state["reasoning"]["n"],
+        "reflections_lint": _reflections["lint"],
+        "reflections_malformed": _reflections["malformed"],
+        "reflections_other": _reflections["other"],
+        "reflection_other_samples": list(_reflection_other_samples),
     }
 '''
 
@@ -196,6 +257,7 @@ settings = sys.argv[5] or None
 num_ctx = int(sys.argv[6]) or None
 request_timeout = float(sys.argv[7]) if len(sys.argv) > 7 and sys.argv[7] else None
 metadata = sys.argv[8] if len(sys.argv) > 8 else ""
+history_budget = int(sys.argv[9]) if len(sys.argv) > 9 and sys.argv[9] else None
 
 # run_test_real() bypasses benchmark.main(), which is the only place that
 # registers a --read-model-settings YAML. Without this the aider/extra_params
@@ -218,7 +280,8 @@ if request_timeout:
 
 # Reasoning-token capture, coding/summarizer call accounting, and a cap on
 # runaway test/lint output added to the chat.
-instrument.install(aider_models, base_coder, ChatSummary, aider_commands)
+instrument.install(aider_models, base_coder, ChatSummary, aider_commands,
+                   history_budget=history_budget)
 
 res = benchmark.run_test_real(
     Path("/polyglot-benchmark"), testdir, model, edit_format, tries,
@@ -339,17 +402,58 @@ def max_chat_history_tokens(max_input_tokens: int) -> int:
     return int(min(max(max_input_tokens / 16, 1024), 8192))
 
 
-def effective_sampling(temperature: Optional[float] = None) -> Dict[str, Any]:
-    """Explicit sampling params written to Aider's extra_params."""
+def effective_sampling(temperature: Optional[float] = None,
+                       top_p: Optional[float] = None,
+                       top_k: Optional[int] = None,
+                       min_p: Optional[float] = None,
+                       presence_penalty: Optional[float] = None,
+                       frequency_penalty: Optional[float] = None,
+                       repeat_penalty: Optional[float] = None) -> Dict[str, Any]:
+    """Explicit sampling params written to Aider's extra_params.
+
+    Per-model vendor-best values are threaded from run params (top_p, top_k,
+    min_p, presence_penalty, frequency_penalty, repeat_penalty) so one
+    harness serves every model; absent values fall back to the defaults.
+    """
     return {
         "temperature": float(DEFAULT_TEMPERATURE if temperature is None else temperature),
-        "top_p": DEFAULT_TOP_P,
-        "top_k": DEFAULT_TOP_K,
-        "min_p": DEFAULT_MIN_P,
-        "presence_penalty": DEFAULT_PRESENCE_PENALTY,
-        "frequency_penalty": DEFAULT_FREQUENCY_PENALTY,
-        "repeat_penalty": DEFAULT_REPEAT_PENALTY,
+        "top_p": float(DEFAULT_TOP_P if top_p is None else top_p),
+        "top_k": int(DEFAULT_TOP_K if top_k is None else top_k),
+        "min_p": float(DEFAULT_MIN_P if min_p is None else min_p),
+        "presence_penalty": float(
+            DEFAULT_PRESENCE_PENALTY if presence_penalty is None else presence_penalty),
+        "frequency_penalty": float(
+            DEFAULT_FREQUENCY_PENALTY if frequency_penalty is None else frequency_penalty),
+        "repeat_penalty": float(
+            DEFAULT_REPEAT_PENALTY if repeat_penalty is None else repeat_penalty),
     }
+
+
+def sampling_from_params(params: Dict[str, Any]) -> Dict[str, Any]:
+    """Build the effective sampling dict from a run's params."""
+    def as_float(key, default=None):
+        try:
+            value = params.get(key)
+            return default if value is None else float(value)
+        except (TypeError, ValueError):
+            return default
+
+    def as_int(key, default=None):
+        try:
+            value = params.get(key)
+            return default if value is None else int(value)
+        except (TypeError, ValueError):
+            return default
+
+    return effective_sampling(
+        temperature=as_float("temperature"),
+        top_p=as_float("top_p"),
+        top_k=as_int("top_k"),
+        min_p=as_float("min_p"),
+        presence_penalty=as_float("presence_penalty"),
+        frequency_penalty=as_float("frequency_penalty"),
+        repeat_penalty=as_float("repeat_penalty"),
+    )
 
 
 def _write_model_metadata(path: Path, model_name: str,
@@ -391,11 +495,13 @@ def list_exercises(quick_test: bool = False) -> List[Dict[str, Any]]:
 
 
 def _write_model_settings(path: Path, max_tokens: Optional[int],
-                          temperature: Optional[float]) -> None:
+                          temperature: Optional[float],
+                          sampling: Optional[Dict[str, Any]] = None) -> None:
     values: Dict[str, Any] = {}
     if max_tokens:
         values["max_tokens"] = int(max_tokens)
-    values.update(effective_sampling(temperature))
+    values.update(sampling if sampling is not None
+                  else effective_sampling(temperature))
     lines = ["- name: aider/extra_params", "  extra_params:"]
     lines += [f"    {k}: {v}" for k, v in values.items()]
     lines += [
@@ -459,8 +565,20 @@ def run_exercise(sample: Dict[str, Any], params: Dict[str, Any],
         max_tokens = (params.get("max_completion_tokens")
                       or params.get("max_tokens") or DEFAULT_MAX_TOKENS)
         temperature = params.get("temperature")
+        sampling = sampling_from_params(params)
         settings = tmpdir / "_model_settings.yml"
-        _write_model_settings(settings, max_tokens, temperature)
+        _write_model_settings(settings, max_tokens, temperature, sampling)
+
+        # Chat-history budget: per-run override or the harness default (see
+        # DEFAULT_AIDER_MAX_CHAT_HISTORY_TOKENS). Passed to the driver, which
+        # sets ChatSummary.max_tokens on each Coder instance.
+        try:
+            history_budget = int(params.get("aider_max_chat_history_tokens")
+                                 or DEFAULT_AIDER_MAX_CHAT_HISTORY_TOKENS)
+        except (TypeError, ValueError):
+            history_budget = DEFAULT_AIDER_MAX_CHAT_HISTORY_TOKENS
+        if history_budget <= 0:
+            history_budget = DEFAULT_AIDER_MAX_CHAT_HISTORY_TOKENS
 
         # Aider computes max_chat_history_tokens from the model's metadata.
         # Unknown local models have none, so Aider floors it at 1024 tokens
@@ -515,6 +633,7 @@ def run_exercise(sample: Dict[str, Any], params: Dict[str, Any],
             "/work/_model_settings.yml", str(num_ctx),
             str(request_timeout) if request_timeout is not None else "",
             metadata_arg,
+            str(history_budget),
         ]
         inner = "cd /aider/benchmark && python " + " ".join(shlex.quote(a) for a in args)
         target_host, target_port = model_endpoint(base_url)
@@ -600,9 +719,13 @@ def run_exercise(sample: Dict[str, Any], params: Dict[str, Any],
             "coding_calls": coding_calls,
             "summarizer_calls": summarizer_calls,
             "total_calls": coding_calls + summarizer_calls,
+            "reflections_lint": int(data.get("reflections_lint") or 0),
+            "reflections_malformed": int(data.get("reflections_malformed") or 0),
+            "reflections_other": int(data.get("reflections_other") or 0),
+            "reflection_other_samples": data.get("reflection_other_samples") or [],
             "model_max_input_tokens": int(loaded_context or 0),
-            "max_chat_history_tokens": max_chat_history_tokens(int(loaded_context or 0)),
-            "sampling": effective_sampling(temperature),
+            "max_chat_history_tokens": history_budget,
+            "sampling": sampling,
             "cost": float(data.get("cost") or 0.0),
             "tps": (completion / duration) if duration > 0 and completion else 0.0,
             "final_code": _final_code(testdir),
