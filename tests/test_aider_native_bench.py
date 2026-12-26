@@ -695,6 +695,24 @@ class TestInstrumentUnit:
         ns = self._load()
         classify = ns["classify_reflection"]
         assert classify("# Fix any errors below, if possible.\n...") == "lint"
+        # Verbatim probe strings: upstream Aider lint reflections can be
+        # preceded by a leading newline; classifier must still return "lint".
+        assert (
+            classify(
+                "\n# Fix any errors below, if possible.\n\n"
+                "## See relevant lines below marked with \u2588.\n\n"
+                "circular_buffer.h:\n...\xee...\n  7\u2502names"
+            )
+            == "lint"
+        )
+        assert (
+            classify(
+                "\n# Fix any errors below, if possible.\n\n"
+                "## See relevant line below marked with \u2588.\n\n"
+                "circular_buffer.cpp:\n  1\u2588g++ -std=c++"
+            )
+            == "lint"
+        )
         assert classify("No filename provided before ``` in file listing") == "malformed"
         assert classify("... SEARCH/REPLACE blocks failed to match!") == "malformed"
         assert classify("some other reflection text") == "other"
