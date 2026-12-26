@@ -29,6 +29,7 @@ export function startRun(params: {
   stream_timeout?: number;
   stream_retries?: number;
   pause_on_no_answer?: boolean;
+  aider_auto_lint?: boolean;
 }) {
   return fetchJson<RunResponse>('/run/start', {
     method: 'POST',
@@ -51,6 +52,7 @@ export function startBatch(params: {
   stream_timeout?: number;
   stream_retries?: number;
   pause_on_no_answer?: boolean;
+  aider_auto_lint?: boolean;
 }) {
   return fetchJson<BatchResponse>('/batch/start', {
     method: 'POST',
@@ -75,6 +77,7 @@ export function resumeRun(runId: number, params: {
   stream_timeout?: number;
   stream_retries?: number;
   pause_on_no_answer?: boolean;
+  aider_auto_lint?: boolean;
 } = {}) {
   return fetchJson<{ status: string }>(`/run/${runId}/resume`, {
     method: 'POST',

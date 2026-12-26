@@ -7,8 +7,9 @@ export function AdvancedSettings({ composer }: { composer: RunComposerController
     showAdvanced, setShowAdvanced, useCustomTemp, setUseCustomTemp, temperature, setTemperature,
     maxTokens, setMaxTokens, contextLength, setContextLength, disableRepDetection, setDisableRepDetection,
     streamTimeout, setStreamTimeout, streamRetries, setStreamRetries, systemPrompt, setSystemPrompt,
-    pauseOnNoAnswer, setPauseOnNoAnswer,
+    pauseOnNoAnswer, setPauseOnNoAnswer, aiderAutoLint, setAiderAutoLint, selBenchMeta,
   } = composer
+  const isAiderNative = selBenchMeta?.name === 'Aider Polyglot (Native)'
   return (
     <div className="border-t pt-4">
       <button onClick={()=>setShowAdvanced(!showAdvanced)} className="text-xs font-semibold text-primary hover:underline flex items-center gap-1.5">
@@ -52,6 +53,12 @@ export function AdvancedSettings({ composer }: { composer: RunComposerController
                 <Hint text="Reasoning models can spend the whole max-tokens budget thinking and never answer. When at least half of the first samples have no final answer, the run pauses so you can raise the budget and resume. The warning is always shown; this only adds the automatic pause." />
               </span>
             </label>
+            {isAiderNative && (
+              <label className="flex items-start gap-2 text-xs text-muted-foreground cursor-pointer">
+                <input type="checkbox" checked={aiderAutoLint} onChange={e=>setAiderAutoLint(e.target.checked)} className="rounded mt-0.5" />
+                <span>Aider auto-lint {aiderAutoLint ? '' : <span className="text-amber-600">(deviates from upstream Polyglot: C++ tree-sitter syntax checks disabled)</span>}</span>
+              </label>
+            )}
             <div className="space-y-1.5">
               <div className="flex justify-between text-xs font-semibold"><span>Stream timeout<Hint text="Max silence from the model before a sample is declared stalled. Long-context models need more." /></span><span className="font-mono text-muted-foreground">{streamTimeout}s</span></div>
               <input type="range" min={30} max={3600} step={30} value={streamTimeout} onChange={e=>setStreamTimeout(parseInt(e.target.value))} className="w-full accent-[var(--primary)]" aria-label="Stream timeout seconds" />
