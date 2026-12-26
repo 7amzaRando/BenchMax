@@ -82,6 +82,29 @@ semantics):
    per-request timeout; the container's overall exercise timeout scales with
    it). Quick test runs one exercise per language (6).
    Docker is required (internal network + model-endpoint sidecar, see below).
+4. **Model metadata and context:** the runner asks LM Studio
+   (`/api/v0/models`) for the loaded model's `loaded_context_length` (falling
+   back to the run's context length) and registers it as Aider's
+   `max_input_tokens` before creating the model. Without metadata Aider treats
+   an unknown local model as having no context window, floors
+   `max_chat_history_tokens` at 1024 tokens, and starts history-summarizer
+   requests almost immediately. Registering the real context raises the history
+   budget (up to 8192 tokens at 128K+ context).
+5. **Explicit sampling:** every request carries `temperature` (run-tab value,
+   default 1.0), `top_p: 0.95`, `top_k: 40`, `min_p: 0.0`, neutral
+   `presence_penalty` / `frequency_penalty` / `repeat_penalty`, and
+   `chat_template_kwargs.enable_thinking: true`, instead of relying on LM
+   Studio's per-model preset or Aider's `temperature=0` default.
+6. **Call accounting:** each sample records `coding_calls`,
+   `summarizer_calls`, and `total_calls` in its `scoring_details` (and under
+   `sample_meta.aider_native` with the registered context and sampling
+   settings), so history summarization overhead is visible per exercise.
+7. **Runaway test output cap:** shell/test output added to Aider's chat is
+   capped at 32,000 chars (first 20,000 + last 12,000, with a truncation
+   marker). Normal failures are unaffected; a compiler template cascade with
+   the 128K+ context registered can otherwise dump hundreds of KB into the
+   prompt and stall local prefill for minutes. The standalone CLI keeps
+   upstream's uncapped behavior.
 
 The standalone CLI (`scripts/aider_native.py run`) remains the way to get
 upstream's aggregate `pass_rate_1/2` for the whole 225-exercise suite in one
@@ -91,13 +114,15 @@ invocation.
 
 Matches: the exercises, solution-file selection (`.meta/config.json`), test
 commands (`pytest`, `cargo test -- --include-ignored`, `go test ./...`,
-`npm-test.sh`, `cpp-test.sh`, `gradlew test`), the 2-try retry with raw test
-output, and the `pass_rate_N` definition.
+`npm-test.sh`, `cpp-test.sh`, `gradlew test`), the 2-try retry with test
+output (the integrated runner caps output above 32,000 chars), the
+`pass_rate_N` definition, explicit sampling settings, and the loaded context
+window registered as model metadata so history summarization uses the same
+budget as the loaded model.
 
-Can still differ: sampling/nondeterminism, the model metadata and context
-window aider infers for an unknown local model (`--num-ctx` helps), the chosen
-edit format, and any per-model settings. Aider's own leaderboard entries use
-tuned model settings; a local run does not.
+Can still differ: nondeterminism from sampling, the chosen edit format
+(`whole` stays the default), and model-specific leaderboard tuning (a local
+run uses the fixed neutral sampling above, not a tuned per-model preset).
 
 ## Security
 
@@ -126,7 +151,10 @@ user.
   distribution into `GRADLE_USER_HOME=/opt/gradle`.
 - **C++ killed**: the C++ Catch2 compile is memory hungry; `--memory 12g`
   matches upstream, raise it if needed.
-- **Unknown model warnings**: pass `--num-ctx` for the model's context window.
+- **Unknown model warnings**: the integrated benchmark registers the loaded
+  context from LM Studio's `/api/v0/models`; if that endpoint is unreachable it
+  falls back to the run's context length. The standalone CLI still uses
+  `--num-ctx` for the model's context window.
 - **Windows line endings**: the vendored checkouts must be LF. `setup` clones
   with `core.autocrlf=false`; if you cloned them yourself with CRLF endings,
   the harness fails with `FileNotFoundError` on `cpp-test.sh`, `npm-test.sh`
