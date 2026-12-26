@@ -194,6 +194,7 @@ class TestCallAccounting:
             "reflections_malformed": 0,
             "reflections_other": 0,
             "reflection_other_samples": [],
+            "lint_enabled": True,
         }
 
     def test_summarizer_flag_resets_after_error(self):
@@ -640,6 +641,7 @@ class TestReasoningSplit:
             "reflection_other_samples": ["x"],
             "model_max_input_tokens": 165632,
             "max_chat_history_tokens": 32768,
+            "lint_enabled": True,
             "sampling": {"temperature": 1.0, "top_p": 0.95},
         }
 

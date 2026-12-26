@@ -229,6 +229,9 @@ def snapshot():
         "reflections_malformed": _reflections["malformed"],
         "reflections_other": _reflections["other"],
         "reflection_other_samples": list(_reflection_other_samples),
+        # Upstream Aider Polyglot benchmark runs auto_lint=True by default;
+        # record so lint behavior is reproducible and A/B-testable per run.
+        "lint_enabled": True,
     }
 '''
 
@@ -725,6 +728,7 @@ def run_exercise(sample: Dict[str, Any], params: Dict[str, Any],
             "reflections_malformed": int(data.get("reflections_malformed") or 0),
             "reflections_other": int(data.get("reflections_other") or 0),
             "reflection_other_samples": data.get("reflection_other_samples") or [],
+            "lint_enabled": bool(data.get("lint_enabled", True)),
             "model_max_input_tokens": int(loaded_context or 0),
             "max_chat_history_tokens": history_budget,
             "sampling": sampling,
