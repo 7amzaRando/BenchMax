@@ -119,6 +119,24 @@ class TestBuildRunParams:
         long_params = _build_run_params(RunOptions(notes="x" * 5000))
         assert len(long_params["notes"]) == 2000
 
+    def test_aider_native_knobs_stored_when_specified(self):
+        from backend.operations import _build_run_params
+        from backend.ops.run_options import RunOptions
+        # Default None -> omitted (runner applies upstream defaults).
+        params = _build_run_params(RunOptions(api_url="http://x/v1", max_tokens=2048,
+                                               system_prompt="", temperature=0.0,
+                                               quick_test=False, disable_repetition_detection=False))
+        assert "aider_max_chat_history_tokens" not in params
+        assert "aider_auto_lint" not in params
+        # Specified values stored verbatim (including explicit False).
+        params = _build_run_params(RunOptions(api_url="http://x/v1", max_tokens=2048,
+                                               system_prompt="", temperature=0.0,
+                                               quick_test=False, disable_repetition_detection=False,
+                                               aider_max_chat_history_tokens=16384,
+                                               aider_auto_lint=False))
+        assert params["aider_max_chat_history_tokens"] == 16384
+        assert params["aider_auto_lint"] is False
+
     def test_create_run_row_carries_notes(self):
         from unittest.mock import MagicMock
         from backend.ops.lifecycle_common import _create_run_row

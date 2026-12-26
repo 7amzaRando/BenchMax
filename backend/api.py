@@ -105,6 +105,7 @@ class BaseRunParams(BaseModel):
     frequency_penalty: Optional[float] = None
     repeat_penalty: Optional[float] = None
     aider_max_chat_history_tokens: Optional[int] = None
+    aider_auto_lint: Optional[bool] = None
     notes: str = ""
 
     @field_validator("context_length")

@@ -169,7 +169,7 @@ def _build_run_params(options: RunOptions) -> dict:
     # Optional sampling knobs: stored only when specified (see RunOptions).
     for _key in ("top_p", "top_k", "min_p", "presence_penalty",
                  "frequency_penalty", "repeat_penalty",
-                 "aider_max_chat_history_tokens"):
+                 "aider_max_chat_history_tokens", "aider_auto_lint"):
         _value = getattr(options, _key, None)
         if _value is not None:
             params[_key] = _value

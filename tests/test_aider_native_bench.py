@@ -641,7 +641,7 @@ class TestReasoningSplit:
             "reflection_other_samples": ["x"],
             "model_max_input_tokens": 165632,
             "max_chat_history_tokens": 32768,
-            "lint_enabled": True,
+            "aider_auto_lint": True,
             "sampling": {"temperature": 1.0, "top_p": 0.95},
         }
 

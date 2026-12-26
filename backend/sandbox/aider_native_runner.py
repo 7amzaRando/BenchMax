@@ -263,6 +263,23 @@ num_ctx = int(sys.argv[6]) or None
 request_timeout = float(sys.argv[7]) if len(sys.argv) > 7 and sys.argv[7] else None
 metadata = sys.argv[8] if len(sys.argv) > 8 else ""
 history_budget = int(sys.argv[9]) if len(sys.argv) > 9 and sys.argv[9] else None
+auto_lint_arg = sys.argv[10] if len(sys.argv) > 10 and sys.argv[10] else "true"
+auto_lint = auto_lint_arg.lower() == "true"
+
+# Upstream Coder.create accepts auto_lint via kwargs; BenchMax passes the
+# per-run value through argv, so inject it into Coder.create kwargs.
+_orig_create = base_coder.Coder.create
+
+
+@classmethod
+def _patched_create(cls, main_model=None, edit_format=None, io=None, from_coder=None,
+                    summarize_from_coder=True, **kwargs):
+    kwargs.setdefault("auto_lint", auto_lint)
+    return _orig_create(main_model, edit_format, io, from_coder, summarize_from_coder,
+                        **kwargs)
+
+
+base_coder.Coder.create = _patched_create
 
 # run_test_real() bypasses benchmark.main(), which is the only place that
 # registers a --read-model-settings YAML. Without this the aider/extra_params
@@ -613,6 +630,14 @@ def run_exercise(sample: Dict[str, Any], params: Dict[str, Any],
         num_ctx = int(params.get("context_length") or 0)
         memory = str(params.get("container_memory") or DEFAULT_MEMORY)
 
+        # Upstream Aider Polyglot benchmark auto_lint default (True). Overridable
+        # per run via params["aider_auto_lint"]; None -> True (upstream default).
+        auto_lint_raw = params.get("aider_auto_lint")
+        if auto_lint_raw is None:
+            auto_lint = True
+        else:
+            auto_lint = bool(auto_lint_raw)
+
         # The Run tab's max-silence timeout maps to Aider's per-API-request
         # timeout (default 600s). Scale the outer container cap so it cannot
         # kill an exercise before the configured request timeout can elapse.
@@ -639,6 +664,7 @@ def run_exercise(sample: Dict[str, Any], params: Dict[str, Any],
             str(request_timeout) if request_timeout is not None else "",
             metadata_arg,
             str(history_budget),
+            "true" if auto_lint else "false",
         ]
         inner = "cd /aider/benchmark && python " + " ".join(shlex.quote(a) for a in args)
         target_host, target_port = model_endpoint(base_url)
@@ -728,7 +754,7 @@ def run_exercise(sample: Dict[str, Any], params: Dict[str, Any],
             "reflections_malformed": int(data.get("reflections_malformed") or 0),
             "reflections_other": int(data.get("reflections_other") or 0),
             "reflection_other_samples": data.get("reflection_other_samples") or [],
-            "lint_enabled": bool(data.get("lint_enabled", True)),
+            "aider_auto_lint": auto_lint,
             "model_max_input_tokens": int(loaded_context or 0),
             "max_chat_history_tokens": history_budget,
             "sampling": sampling,

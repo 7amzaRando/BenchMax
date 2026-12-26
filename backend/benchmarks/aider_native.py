@@ -98,7 +98,7 @@ class AiderNativeBenchmark(BaseBenchmark):
                     "reflection_other_samples": r.get("reflection_other_samples") or [],
                     "model_max_input_tokens": int(r.get("model_max_input_tokens") or 0),
                     "max_chat_history_tokens": int(r.get("max_chat_history_tokens") or 0),
-                    "lint_enabled": bool(r.get("lint_enabled", True)),
+                    "aider_auto_lint": bool(r.get("aider_auto_lint", True)),
                     "sampling": r.get("sampling"),
                 },
             },
