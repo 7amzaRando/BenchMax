@@ -105,6 +105,15 @@ semantics):
    the 128K+ context registered can otherwise dump hundreds of KB into the
    prompt and stall local prefill for minutes. The standalone CLI keeps
    upstream's uncapped behavior.
+8. **Auto-lint control:** upstream Aider Polyglot runs C++ tree-sitter syntax
+   checks (lint) automatically after edits, and sends the output back to Aider
+   to fix any reported errors. BenchMax exposes an "Aider auto-lint" toggle in
+   AdvancedSettings (shown only for Aider Polyglot (Native)); default **ON**
+   matches upstream Polyglot behavior. Turn it **OFF** to deviate from
+   upstream — useful for macro-heavy C++ where tree-sitter reports false lint
+   errors that just waste time. The setting can also be configured as a
+   Settings run-default (ON or OFF), so future runs start with the value you
+   prefer.
 
 The standalone CLI (`scripts/aider_native.py run`) remains the way to get
 upstream's aggregate `pass_rate_1/2` for the whole 225-exercise suite in one
