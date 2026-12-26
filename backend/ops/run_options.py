@@ -50,6 +50,11 @@ class RunOptions:
     frequency_penalty: Optional[float] = None
     repeat_penalty: Optional[float] = None
     aider_max_chat_history_tokens: Optional[int] = None
+    # Aider Polyglot (Native): toggle upstream auto_lint (default True). None
+    # means "not specified": the key is omitted from stored params and the
+    # runner applies the upstream default (True), so A/B runs can be launched
+    # per run while keeping default behavior identical.
+    aider_auto_lint: Optional[bool] = None
     # Free-text annotation saved on the Run row at launch (e.g. "KV cache:
     # Q8_0 · Batch size: 512") so runs of the same model can be compared.
     notes: str = ""
