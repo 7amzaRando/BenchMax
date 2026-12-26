@@ -45,6 +45,10 @@ export function RunDefaultsSection({ settings, set }: { settings: Settings; set:
           <input type="checkbox" checked={rd.disableRepDetection} onChange={e => set({ runDefaults: { disableRepDetection: e.target.checked } })} />
           Disable loop detection
         </label>
+        <label className="flex items-center gap-2 text-xs">
+          <input type="checkbox" checked={rd.aiderAutoLint ?? true} onChange={e => set({ runDefaults: { aiderAutoLint: e.target.checked } })} />
+          Aider auto-lint default<Hint text="Only applies to Aider Polyglot (Native): whether to run C++ tree-sitter syntax checks (lint) after edits by default. Toggle ON to match upstream Aider Polyglot; OFF for macro-heavy C++ that triggers false lint errors." />
+        </label>
         <Row label="NIAHS / RULER context length">
           <input
             type="number" min={1000} max={250000} step={1000} value={rd.contextLength}
