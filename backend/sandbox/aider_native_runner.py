@@ -87,7 +87,9 @@ COMMAND_OUTPUT_HEAD = 20000
 
 
 def classify_reflection(text):
-    head = str(text)[:500]
+    # Upstream Aider lint reflections can be preceded by whitespace/newlines;
+    # normalize before prefix check so lint is not mislabeled as "other".
+    head = str(text).lstrip()[:500]
     if head.startswith("# Fix any errors"):
         return "lint"
     markers = (
