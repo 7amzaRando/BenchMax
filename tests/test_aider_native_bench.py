@@ -136,7 +136,8 @@ class TestSettings:
         assert driver.index("instrument.install(") < run_at
         assert driver.index("instrument.wait_for_summaries()") > run_at
         assert "from aider import commands as aider_commands" in driver
-        assert "instrument.install(aider_models, base_coder, ChatSummary, aider_commands)" in driver
+        assert "instrument.install(aider_models, base_coder, ChatSummary, aider_commands," in driver
+        assert "history_budget=history_budget" in driver
 
     def test_driver_applies_request_timeout_before_run(self):
         driver = R._DRIVER
@@ -189,6 +190,10 @@ class TestCallAccounting:
             "summarizer_calls": 2,
             "total_calls": 4,
             "reasoning_tokens": 7,
+            "reflections_lint": 0,
+            "reflections_malformed": 0,
+            "reflections_other": 0,
+            "reflection_other_samples": [],
         }
 
     def test_summarizer_flag_resets_after_error(self):
@@ -498,7 +503,7 @@ class TestRunExercise:
         assert r["summarizer_calls"] == 1
         assert r["total_calls"] == 4
         assert r["model_max_input_tokens"] == 165632
-        assert r["max_chat_history_tokens"] == 8192
+        assert r["max_chat_history_tokens"] == R.DEFAULT_AIDER_MAX_CHAT_HISTORY_TOKENS
         assert r["sampling"]["temperature"] == 0.0
         assert json.loads(seen["metadata"]) == {
             "openai/m": {"max_input_tokens": 165632},
@@ -562,7 +567,7 @@ class TestRunExercise:
             "openai/m": {"max_input_tokens": 65536},
         }
         assert r["model_max_input_tokens"] == 65536
-        assert r["max_chat_history_tokens"] == 4096
+        assert r["max_chat_history_tokens"] == R.DEFAULT_AIDER_MAX_CHAT_HISTORY_TOKENS
         assert "/work/_model_metadata.json" in seen["cmd"][-1]
 
     def test_no_metadata_arg_when_no_context_known(self, tmp_path, monkeypatch):
@@ -570,7 +575,7 @@ class TestRunExercise:
 
         assert "metadata" not in seen
         assert r["model_max_input_tokens"] == 0
-        assert r["max_chat_history_tokens"] == 1024
+        assert r["max_chat_history_tokens"] == R.DEFAULT_AIDER_MAX_CHAT_HISTORY_TOKENS
 
 
 class TestReasoningSplit:
@@ -613,18 +618,131 @@ class TestReasoningSplit:
         res = self._run(
             monkeypatch, reasoning=10,
             coding_calls=5, summarizer_calls=2, total_calls=7,
-            model_max_input_tokens=165632, max_chat_history_tokens=8192,
+            reflections_lint=2, reflections_malformed=1, reflections_other=0,
+            reflection_other_samples=["x"],
+            model_max_input_tokens=165632, max_chat_history_tokens=32768,
             sampling={"temperature": 1.0, "top_p": 0.95})
         sd = res["scoring_details"]
         assert sd["coding_calls"] == 5
         assert sd["summarizer_calls"] == 2
         assert sd["total_calls"] == 7
+        assert sd["reflections_lint"] == 2
+        assert sd["reflections_malformed"] == 1
+        assert sd["reflections_other"] == 0
         meta = res["_sample_meta"]["aider_native"]
         assert meta == {
             "coding_calls": 5,
             "summarizer_calls": 2,
             "total_calls": 7,
+            "reflections_lint": 2,
+            "reflections_malformed": 1,
+            "reflections_other": 0,
+            "reflection_other_samples": ["x"],
             "model_max_input_tokens": 165632,
-            "max_chat_history_tokens": 8192,
+            "max_chat_history_tokens": 32768,
             "sampling": {"temperature": 1.0, "top_p": 0.95},
         }
+
+
+class TestSamplingThreading:
+    def test_vendor_best_values_thread_from_params(self):
+        s = R.sampling_from_params({
+            "temperature": 0.6, "top_p": 0.95, "top_k": 20,
+            "presence_penalty": 0.0, "repeat_penalty": 1.0,
+        })
+        assert s == {
+            "temperature": 0.6, "top_p": 0.95, "top_k": 20, "min_p": 0.0,
+            "presence_penalty": 0.0, "frequency_penalty": 0.0,
+            "repeat_penalty": 1.0,
+        }
+
+    def test_absent_params_fall_back_to_harness_defaults(self):
+        s = R.sampling_from_params({})
+        assert s["temperature"] == R.DEFAULT_TEMPERATURE
+        assert s["top_p"] == R.DEFAULT_TOP_P
+        assert s["top_k"] == R.DEFAULT_TOP_K
+
+    def test_bad_param_values_fall_back(self):
+        s = R.sampling_from_params({"top_k": "nope", "temperature": None})
+        assert s["top_k"] == R.DEFAULT_TOP_K
+        assert s["temperature"] == R.DEFAULT_TEMPERATURE
+
+
+class TestHistoryBudgetOverride:
+    def test_param_override_reaches_driver_and_result(self, tmp_path, monkeypatch):
+        r, seen = TestRunExercise()._run(
+            tmp_path, monkeypatch,
+            {"aider_max_chat_history_tokens": 16384})
+        assert r["max_chat_history_tokens"] == 16384
+        assert "16384" in seen["cmd"][-1]
+
+    def test_bad_override_falls_back_to_default(self, tmp_path, monkeypatch):
+        r, _ = TestRunExercise()._run(
+            tmp_path, monkeypatch, {"aider_max_chat_history_tokens": "junk"})
+        assert r["max_chat_history_tokens"] == (
+            R.DEFAULT_AIDER_MAX_CHAT_HISTORY_TOKENS)
+
+
+class TestInstrumentUnit:
+    """Exec the container instrument source against fake Aider classes."""
+
+    def _load(self):
+        ns = {}
+        exec(R._AIDER_NATIVE_INSTRUMENT, ns)
+        return ns
+
+    def test_classify_reflection(self):
+        ns = self._load()
+        classify = ns["classify_reflection"]
+        assert classify("# Fix any errors below, if possible.\n...") == "lint"
+        assert classify("No filename provided before ``` in file listing") == "malformed"
+        assert classify("... SEARCH/REPLACE blocks failed to match!") == "malformed"
+        assert classify("some other reflection text") == "other"
+
+    def test_install_counts_reflections_and_applies_history_budget(self):
+        ns = self._load()
+
+        class FakeSummary:
+            def __init__(self):
+                self.max_tokens = 8192
+
+            def summarize_all(self, messages):
+                return messages
+
+        class FakeCoder:
+            def __init__(self):
+                self.summarizer = FakeSummary()
+                self.reflected_message = None
+
+            def send_message(self, inp):
+                self.reflected_message = None  # run_one() resets before each send
+                yield "chunk"
+                if inp == "lint":
+                    self.reflected_message = "# Fix any errors below...\nbad.cpp:1"
+                elif inp == "malformed":
+                    self.reflected_message = "No filename provided before ```"
+                elif inp == "other":
+                    self.reflected_message = "unexpected thing happened"
+
+            def calculate_and_show_tokens_and_cost(self, messages, completion=None):
+                return None
+
+        class FakeModel:
+            def send_completion(self, *a, **k):
+                return None
+
+        import types
+        models_mod = types.SimpleNamespace(Model=FakeModel)
+        coder_mod = types.SimpleNamespace(Coder=FakeCoder)
+        ns["install"](models_mod, coder_mod, FakeSummary, None,
+                      history_budget=32768)
+
+        coder = FakeCoder()
+        assert coder.summarizer.max_tokens == 32768
+        for inp in ("lint", "malformed", "other", "clean"):
+            list(coder.send_message(inp))
+        snap = ns["snapshot"]()
+        assert snap["reflections_lint"] == 1
+        assert snap["reflections_malformed"] == 1
+        assert snap["reflections_other"] == 1
+        assert snap["reflection_other_samples"] == ["unexpected thing happened"]
