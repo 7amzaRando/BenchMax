@@ -56,7 +56,7 @@ export function AdvancedSettings({ composer }: { composer: RunComposerController
             {isAiderNative && (
               <label className="flex items-start gap-2 text-xs text-muted-foreground cursor-pointer">
                 <input type="checkbox" checked={aiderAutoLint} onChange={e=>setAiderAutoLint(e.target.checked)} className="rounded mt-0.5" />
-                <span>Aider auto-lint {aiderAutoLint ? '' : <span className="text-amber-600">(deviates from upstream Polyglot: C++ tree-sitter syntax checks disabled)</span>}</span>
+                <span>Aider auto-lint{aiderAutoLint ? '' : ' <span className="text-amber-600">(deviates from upstream)</span>'} <Hint text="Upstream Aider Polyglot runs C++ tree-sitter syntax checks (lint) automatically after edits. Turn this OFF to deviate from upstream Polyglot — useful for macro-heavy C++ where tree-sitter reports false lint errors." /></span>
               </label>
             )}
             <div className="space-y-1.5">
