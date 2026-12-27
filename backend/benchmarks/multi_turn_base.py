@@ -456,9 +456,14 @@ class MultiTurnBenchmark(BaseBenchmark):
     ) -> tuple[Optional[Dict[str, Any]], Optional[str]]:
         """Call the (possibly overridden) evaluate_turn; return (result, error)."""
         try:
-            return await self.evaluate_turn(
+            result = await self.evaluate_turn(
                 turn_idx, conversation, sample, params, model_name
-            ), None
+            )
+            if not isinstance(result, dict):
+                msg = f"evaluate_turn returned {type(result).__name__}, expected dict"
+                logger.error(f"evaluate_turn failed at turn {turn_idx}: {msg}")
+                return None, f"Turn {turn_idx} failed: {msg}"
+            return result, None
         except Exception as e:
             logger.error(f"evaluate_turn failed at turn {turn_idx}: {e}")
             return None, f"Turn {turn_idx} failed: {e}"

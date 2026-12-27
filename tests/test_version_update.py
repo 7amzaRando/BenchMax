@@ -82,13 +82,19 @@ def test_version_endpoint_shape(monkeypatch):
         import warnings
         with warnings.catch_warnings():
             warnings.filterwarnings(
-                "ignore", message=".*BlockingPortal.*", category=DeprecationWarning)
+                "ignore", message=".*BlockingPortal.*", category=Warning)
+            # starlette/httpx deprecation (a UserWarning subclass, emitted
+            # once per process): a suite-order-dependent first import used
+            # to decide pass/fail.
+            warnings.filterwarnings(
+                "ignore", message=".*Using `httpx` with `starlette.testclient`.*",
+                category=Warning)
             from fastapi.testclient import TestClient
-        from backend.main import app
+            from backend.main import app
+            # Host header must satisfy the DNS-rebinding allowlist (loopback names).
+            c = TestClient(app, base_url="http://127.0.0.1")
     except Exception as exc:
         pytest.fail(f"version endpoint unavailable: {exc}")
-    # Host header must satisfy the DNS-rebinding allowlist (loopback names).
-    c = TestClient(app, base_url="http://127.0.0.1")
     r = c.get("/api/version")
     assert r.status_code == 200
     body = r.json()

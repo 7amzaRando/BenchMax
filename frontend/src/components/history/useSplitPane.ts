@@ -14,8 +14,13 @@ export function useSplitPane() {
   })
   const splitRef = useRef<HTMLDivElement>(null)
   const splitDraggingRef = useRef(false)
+  // Ref mirror of splitPct: pointermove only calls setSplitPct, so reading
+  // the state variable in endSplitDrag can persist a stale (pre-last-move)
+  // value when pointer-up lands in the same frame.
+  const splitPctRef = useRef(splitPct)
 
   const commitSplit = (value: number) => {
+    splitPctRef.current = value
     setSplitPct(value)
     try { localStorage.setItem(SPLIT_STORAGE_KEY, String(value)) } catch { /* storage may be unavailable */ }
   }
@@ -28,12 +33,14 @@ export function useSplitPane() {
     if (!splitDraggingRef.current || !splitRef.current) return
     const rect = splitRef.current.getBoundingClientRect()
     if (!rect.width) return
-    setSplitPct(Math.min(75, Math.max(25, Math.round(((e.clientX - rect.left) / rect.width) * 100))))
+    const next = Math.min(75, Math.max(25, Math.round(((e.clientX - rect.left) / rect.width) * 100)))
+    splitPctRef.current = next
+    setSplitPct(next)
   }
   const endSplitDrag = () => {
     if (!splitDraggingRef.current) return
     splitDraggingRef.current = false
-    commitSplit(splitPct)
+    commitSplit(splitPctRef.current)
   }
 
   return { splitPct, splitRef, commitSplit, onSplitPointerDown, onSplitPointerMove, endSplitDrag }

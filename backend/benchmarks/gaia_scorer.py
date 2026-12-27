@@ -56,9 +56,23 @@ def question_scorer(model_answer: str, ground_truth: str) -> bool:
     model_answer = str(model_answer)
     ground_truth = str(ground_truth)
 
+    # Empty on either side is never a match (upstream bug-for-bug: "" == ""
+    # and unparseable-vs-"inf" both scored True via the inf sentinel).
+    if not model_answer.strip() or not ground_truth.strip():
+        return False
+
+    def num_eq(model_elem: str, gt_elem) -> bool:
+        # normalize_number_str returns inf on parse failure; only a literal
+        # inf model answer may equal an inf ground truth.
+        cleaned = str(model_elem).replace("$", "").replace("%", "").replace(",", "")
+        try:
+            return float(cleaned) == float(gt_elem)
+        except (ValueError, TypeError):
+            return False
+
     # GT is a number
     if is_float(ground_truth):
-        return normalize_number_str(model_answer) == float(ground_truth)
+        return num_eq(model_answer, ground_truth)
 
     # GT is a comma/semicolon-separated list
     elif any(char in ground_truth for char in [",", ";"]):
@@ -73,8 +87,7 @@ def question_scorer(model_answer: str, ground_truth: str) -> bool:
         comparisons = []
         for ma_elem, gt_elem in zip(ma_elems, gt_elems):
             if is_float(gt_elem):
-                normalized_ma_elem = normalize_number_str(ma_elem)
-                comparisons.append(normalized_ma_elem == float(gt_elem))
+                comparisons.append(num_eq(ma_elem, gt_elem))
             else:
                 comparisons.append(
                     normalize_str(ma_elem, remove_punct=False)

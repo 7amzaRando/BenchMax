@@ -57,6 +57,7 @@ _ADMIN_TOKEN = secrets.token_hex(16)
 # failure (whether it happens during the lockout or after it expires) doubles
 # the lock, capped at 15 minutes. Cleared on successful login.
 _login_limiter: dict[str, tuple[int, float]] = {}
+_login_limiter_lock = threading.Lock()
 _LOCKOUT_BASE_SEC = 60.0
 _LOCKOUT_MAX_SEC = 900.0  # 15 minutes
 _LOCKOUT_THRESHOLD = 5
@@ -113,7 +114,8 @@ def _client_ip(request) -> str:
 
 def login_lock_remaining(ip: str) -> float:
     """Seconds of lockout remaining for ip (0 when not locked)."""
-    entry = _login_limiter.get(ip)
+    with _login_limiter_lock:
+        entry = _login_limiter.get(ip)
     if not entry:
         return 0.0
     remaining = entry[1] - time.time()
@@ -122,24 +124,28 @@ def login_lock_remaining(ip: str) -> float:
 
 def record_login_failure(ip: str) -> None:
     """Register one failed attempt for ip and extend its lock if over the threshold."""
-    # Opportunistic prune so the dict can't grow unboundedly: drop every entry
-    # whose lock has expired (the escalation memory is re-earned cheaply).
-    if len(_login_limiter) > 1000:
-        now = time.time()
-        for key in [k for k, (_, lock_until) in _login_limiter.items() if lock_until < now]:
-            del _login_limiter[key]
-    fails, _ = _login_limiter.get(ip, (0, 0.0))
-    fails += 1
-    lock_until = 0.0
-    if fails >= _LOCKOUT_THRESHOLD:
-        over = fails - _LOCKOUT_THRESHOLD
-        lock = min(_LOCKOUT_BASE_SEC * (2 ** over), _LOCKOUT_MAX_SEC)
-        lock_until = time.time() + lock
-    _login_limiter[ip] = (fails, lock_until)
+    with _login_limiter_lock:
+        # Opportunistic prune so the dict can't grow unboundedly: drop every
+        # entry whose lock has expired (escalation memory is cheap to re-earn).
+        if len(_login_limiter) > 1000:
+            now = time.time()
+            for key in [k for k, (_, lock_until) in _login_limiter.items() if lock_until < now]:
+                _login_limiter.pop(key, None)
+        fails, _ = _login_limiter.get(ip, (0, 0.0))
+        fails += 1
+        lock_until = 0.0
+        if fails >= _LOCKOUT_THRESHOLD:
+            over = fails - _LOCKOUT_THRESHOLD
+            # Cap the exponent: 2**over overflows float conversion after
+            # ~1024 failures, which used to turn every login into a 500.
+            lock = min(_LOCKOUT_BASE_SEC * (2 ** min(over, 30)), _LOCKOUT_MAX_SEC)
+            lock_until = time.time() + lock
+        _login_limiter[ip] = (fails, lock_until)
 
 
 def record_login_success(ip: str) -> None:
-    _login_limiter.pop(ip, None)
+    with _login_limiter_lock:
+        _login_limiter.pop(ip, None)
 
 
 def _is_loopback(client_host: str | None) -> bool:

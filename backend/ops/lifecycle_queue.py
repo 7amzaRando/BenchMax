@@ -371,10 +371,23 @@ def move_queued_resume(run_id: int, direction: str) -> str:
     if direction not in ("up", "down"):
         raise RunStateError("direction must be 'up' or 'down'")
     with _resume_drain_lock:
+        def _find() -> int:
+            return next((i for i, e in enumerate(_resume_queue) if e["run_id"] == run_id), -1)
+
         with _resume_queue_lock:
-            idx = next((i for i, e in enumerate(_resume_queue) if e["run_id"] == run_id), -1)
+            idx = _find()
+        if idx == -1:
+            # Cold mirror (fresh process): the persisted queue is
+            # authoritative, so rehydrate the mirror from it first. Done
+            # OUTSIDE _resume_queue_lock (a plain Lock) because
+            # restore_from_db acquires it itself; the drain lock is an
+            # RLock, so holding it across the call is re-entrant-safe.
+            queue_store.restore_from_db()
+            with _resume_queue_lock:
+                idx = _find()
             if idx == -1:
                 raise RunStateError(f"Run {run_id} is not queued to start.")
+        with _resume_queue_lock:
             j = idx - 1 if direction == "up" else idx + 1
             if j < 0 or j >= len(_resume_queue):
                 edge = "front" if direction == "up" else "end"

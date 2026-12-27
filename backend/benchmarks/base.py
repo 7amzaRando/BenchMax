@@ -1165,7 +1165,9 @@ class BaseBenchmark(ABC):
         try:
             self.finalize_metrics(run_id)
         except Exception:
-            run_logger.debug("Derived metric hook failed for run %s", run_id, exc_info=True)
+            # Derived metrics (safety/XSTest/personal/MAST) would silently
+            # vanish from run meta at debug level — surface it.
+            run_logger.warning("Derived metric hook failed for run %s", run_id, exc_info=True)
             try:
                 self.db.rollback()
             except Exception:

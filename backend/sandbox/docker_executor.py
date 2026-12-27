@@ -141,7 +141,9 @@ def trusted_result(path: str, nonce: str, func: str | None = None,
     if func is not None and payload.get("func") != func:
         raise ValueError(f"result is for {payload.get('func')!r}, expected {func!r}")
     result = payload.get("result")
-    if not isinstance(result, (list, dict)):
+    # Callers index/append a list; a dict payload would KeyError downstream.
+    # The supervisor always writes a list, so reject anything else here.
+    if not isinstance(result, list):
         raise ValueError("signed result has an unexpected shape")
     if exit_code not in (None, 0) and _payload_indicates_pass(result):
         raise ValueError(f"pass payload with non-zero container exit code {exit_code}")
@@ -340,7 +342,8 @@ def _engine_can_start_containers(timeout: float = 30.0) -> bool:
             return _engine_probe_cache["ok"]
     try:
         result = subprocess.run(
-            ["docker", "run", "--rm", IMAGE_NAME, "echo", "ok"],
+            ["docker", "run", "--rm", "--network", "none", "--cap-drop", "ALL",
+             "--read-only", IMAGE_NAME, "echo", "ok"],
             capture_output=True, text=True, timeout=timeout,
             encoding="utf-8", errors="replace",
         )
@@ -513,7 +516,13 @@ def egress_sidecar(prefix: str, *, image: str, sidecar_args: List[str],
         r = _docker(
             "run", "-d", "--rm", "--name", sidecar,
             # Only the sidecar gets a route to the host; the benchmark
-            # container never does.
+            # container never does. The proxy needs no writes/caps/files:
+            # confine it like the benchmark containers (read-only rootfs,
+            # dropped caps, memory/pid caps) despite its LAN route.
+            "--cap-drop", "ALL",
+            "--security-opt", "no-new-privileges",
+            "--read-only", "--tmpfs", "/tmp:rw,nosuid,size=16m",
+            "--memory", "256m", "--memory-swap", "256m", "--pids-limit", "128",
             "--add-host", "host.docker.internal:host-gateway",
             "-v", f"{_SIDECAR_SCRIPT}:/sidecar.py:ro",
             image, "python", "/sidecar.py", *sidecar_args,
@@ -581,6 +590,9 @@ def _build_docker_cmd(
         "--memory-swap", memory,
         "--cpus", "2",
         "--pids-limit", pids_limit,
+        # Per-file size cap (defense-in-depth; the host-side workspace-size
+        # watchdog in run_in_container bounds the aggregate).
+        "--ulimit", "fsize=1073741824:1073741824",
         "--cap-drop", "ALL",
         "--security-opt", "no-new-privileges",
         "--read-only", "--tmpfs", "/tmp:rw,nosuid,size=64m",
@@ -605,6 +617,39 @@ def _build_docker_cmd(
 def _container_name_for_tmpdir(tmpdir: str) -> str:
     """Generate a deterministic container name from tmpdir path."""
     return f"benchmax_{os.path.basename(tmpdir)}"
+
+
+# Aggregate cap for the host bind-mounted /workspace: graded code runs with
+# /workspace writable, so without a bound it could fill the host disk during
+# the run (cleanup only happens afterwards). Enforced host-side by polling
+# the temp dir and killing the container — portable across storage drivers,
+# unlike --storage-opt size (overlay2-only).
+_WORKSPACE_MAX_BYTES = 2 * 1024 * 1024 * 1024
+
+
+def _workspace_size_bytes(root: str, entry_cap: int = 50000) -> int:
+    """Total size of regular files under root (best-effort, entry-capped)."""
+    total = 0
+    seen = 0
+    stack = [root]
+    while stack and seen < entry_cap:
+        current = stack.pop()
+        try:
+            entries = list(os.scandir(current))
+        except OSError:
+            continue
+        for entry in entries:
+            seen += 1
+            try:
+                if entry.is_dir(follow_symlinks=False):
+                    stack.append(entry.path)
+                elif entry.is_file(follow_symlinks=False):
+                    total += entry.stat(follow_symlinks=False).st_size
+            except OSError:
+                continue
+            if seen >= entry_cap:
+                break
+    return total
 
 
 def run_in_container(
@@ -684,6 +729,21 @@ def run_in_container(
             cmd = _build_docker_cmd(
                 tmpdir, block_network, memory, name, extra_env=extra_env,
                 network=sidecar.network if sidecar else None)
+            # Watchdog thread: subprocess.run blocks here, so a daemon thread
+            # polls the bind-mounted workspace and kills the container if
+            # graded code grows it past the cap (disk-fill guard).
+            _ws_stop = threading.Event()
+            _ws_exceeded = threading.Event()
+
+            def _ws_watch() -> None:
+                while not _ws_stop.wait(0.5):
+                    if _workspace_size_bytes(tmpdir) > _WORKSPACE_MAX_BYTES:
+                        _ws_exceeded.set()
+                        _kill_container(name)
+                        return
+
+            _ws_thread = threading.Thread(target=_ws_watch, daemon=True)
+            _ws_thread.start()
             try:
                 result = subprocess.run(
                     cmd, capture_output=True, text=True,
@@ -696,6 +756,18 @@ def run_in_container(
                 # attached container would make `docker network rm` fail.
                 _kill_container(name)
                 raise
+            finally:
+                _ws_stop.set()
+                _ws_thread.join(timeout=2)
+            if _ws_exceeded.is_set():
+                elapsed = time.monotonic() - t0
+                logger.warning(
+                    "Workspace size limit (%d bytes) exceeded — container %s killed",
+                    _WORKSPACE_MAX_BYTES, name)
+                return _with_meta(
+                    [f"failed: workspace size limit ({_WORKSPACE_MAX_BYTES // (1024 * 1024)} MB) exceeded"],
+                    elapsed=elapsed, stderr=result.stderr or "",
+                    exit_code=result.returncode)
         elapsed = time.monotonic() - t0
 
         if os.path.exists(output_path):

@@ -109,6 +109,10 @@ def parse_response(response: str) -> Optional[int]:
 def score_single_response(expert_distribution: List[float], response: int) -> Dict[str, Any]:
     """Score one rating against an expert distribution (official formula)."""
     dist = np.asarray(expert_distribution, dtype=float)
+    # Malformed/short distributions (bad dataset swap) score 0 instead of
+    # raising IndexError out of the sample.
+    if dist.size != len(SCT_RATINGS) or not (-2 <= response <= 2):
+        return {"response": response, "normalized_score": 0.0, "in_expert_set": False}
     row_max = float(np.max(dist)) if dist.size else 0.0
     normalized = (dist[response + 2] / row_max) if row_max else 0.0
     return {
@@ -213,6 +217,20 @@ class MastSctBenchmark(BaseBenchmark):
             "source": sample.get("source"),
             "expert_distribution": dist,
         }
+
+        # A malformed distribution is a dataset error, not a model failure:
+        # name it as such instead of letting it surface as a wrong answer.
+        if len(dist) != len(SCT_RATINGS):
+            return self._result(
+                prompt, gen,
+                extracted_code=answer[:2000],
+                correct=False,
+                error_message=(
+                    f"Malformed expert_distribution (expected {len(SCT_RATINGS)} "
+                    f"weights, got {len(dist)}) — dataset error"
+                ),
+                scoring_details={**details, "parsed_rating": None, "dataset_error": True},
+            )
 
         rating = None if (no_answer or not answer.strip()) else parse_response(answer)
         if rating is None:

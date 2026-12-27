@@ -19,6 +19,9 @@ export function useModelQueue({ setRunMsg, controlBusy, setControlBusy }: UseMod
   const activeTab = useAppSelector(s => s.activeTab)
   const { toast } = useToast()
   const mountedRef = useRef(true)
+  // Drop a poll response that lands after a newer tick's response (>3s LAN
+  // latency) instead of regressing queueState to a stale snapshot.
+  const pollSeqRef = useRef(0)
   const queueNotifiedRef = useRef(false)
   // Which queue id produced the completion toast. A brand-new (non-terminal)
   // queue must be able to notify again; without this, the first completion
@@ -37,9 +40,10 @@ export function useModelQueue({ setRunMsg, controlBusy, setControlBusy }: UseMod
     const id = setInterval(async () => {
       if (!mountedRef.current) return
       if (document.hidden) return  // don't burn cycles/LAN traffic on a hidden tab
+      const seq = ++pollSeqRef.current
       try {
         const data = await api.getActiveModelQueue()
-        if (!mountedRef.current) return
+        if (!mountedRef.current || seq !== pollSeqRef.current) return
         setQueueState(data as Record<string, unknown>)
         const terminal = data.status === 'completed' || data.status === 'failed' || data.status === 'halted'
         // Re-arm on a different queue id once it is actually running. If the

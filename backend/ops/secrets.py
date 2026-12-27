@@ -18,6 +18,7 @@ import getpass
 import logging
 import os
 import subprocess
+import tempfile
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
@@ -184,16 +185,22 @@ def write_secret_text(path, text: str) -> None:
     """
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + ".part")
+    # Unique O_EXCL temp (mkstemp): a fixed ".part" name let a pre-planted
+    # symlink redirect the write and made concurrent writers clobber each
+    # other. Harden before the rename so the secret never sits at inherited
+    # ACLs, even if the caller hardens only after replace.
+    fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=path.name + ".", suffix=".part")
+    tmp = Path(tmp_name)
     try:
-        with open(tmp, "w", encoding="utf-8", newline="") as fh:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as fh:
             fh.write(text)
             fh.flush()
             os.fsync(fh.fileno())
+        harden_file_acl(tmp)
         os.replace(tmp, path)
     except BaseException:
         try:
-            tmp.unlink()
+            tmp.unlink(missing_ok=True)
         except OSError:
             pass
         raise
