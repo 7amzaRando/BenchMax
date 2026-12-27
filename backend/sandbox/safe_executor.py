@@ -151,6 +151,9 @@ def _run_child_in_sandbox(target_func, args, timeout, block_network):
     _sandbox_meta_local.meta = {}  # never let a failed check leave stale metadata
     try:
         result = run_in_container(config, tmpdir, timeout, block_network, meta_out=meta)
+        # Callers index/append a list; normalize any dict shape defensively.
+        if isinstance(result, dict):
+            result = [result]
         return result
     except Exception as e:
         msg = str(e)

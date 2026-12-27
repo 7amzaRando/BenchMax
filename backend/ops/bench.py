@@ -222,6 +222,13 @@ def _run_async(coro):
             loop.close()
         except RuntimeError:
             pass
+        # Don't leave the closed loop as this thread's current loop: later
+        # get_event_loop() callers would inherit a dead loop.
+        try:
+            if asyncio.get_event_loop() is loop:
+                asyncio.set_event_loop(None)
+        except RuntimeError:
+            pass
 
 
 def benchmark_exists(name: str) -> bool:

@@ -89,5 +89,7 @@ export async function downloadAuthorized(path: string, fallbackFilename: string)
   document.body.appendChild(a);
   a.click();
   a.remove();
-  URL.revokeObjectURL(url);
+  // Defer the revoke: revoking synchronously can cancel the download in
+  // some browsers (Firefox) before the click is processed.
+  setTimeout(() => URL.revokeObjectURL(url), 0);
 }

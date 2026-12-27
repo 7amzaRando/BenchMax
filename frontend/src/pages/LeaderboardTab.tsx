@@ -138,11 +138,15 @@ export default function LeaderboardTab({ onDelete }: { onDelete?: () => void }) 
 
   useEffect(()=>{ loadLeaderboard()}, [historyRefreshKey])
 
+  const loadSeqRef = useRef(0)
   async function loadLeaderboard(){
+    // Sequence guard: effect, refresh button and post-delete reloads can
+    // overlap; only the newest response may commit.
+    const seq = ++loadSeqRef.current
     setLoading(true); setStatusMsg('')
-    try{ const d=await api.loadLeaderboard(); setEntries(d.leaderboard||[])}
-    catch{ setStatusMsg('Failed to load leaderboard')}
-    finally{ setLoading(false) }
+    try{ const d=await api.loadLeaderboard(); if(seq===loadSeqRef.current) setEntries(d.leaderboard||[])}
+    catch{ if(seq===loadSeqRef.current) setStatusMsg('Failed to load leaderboard')}
+    finally{ if(seq===loadSeqRef.current) setLoading(false) }
   }
 
   const filtered = useMemo(()=>{

@@ -13,6 +13,10 @@ export function useBatchComparison(setLoadError: SetLoadError) {
   const [compareIds, setCompareIds] = useState('')
   const [comparison, setComparison] = useState<api.ComparisonResult | null>(null)
   const mountedRef = useRef(true)
+  // Sequence guards: a slow earlier batch/compare response must not
+  // overwrite a newer selection (mountedRef alone doesn't prevent that).
+  const batchSeqRef = useRef(0)
+  const compareSeqRef = useRef(0)
   useEffect(() => {
     // StrictMode remount: set it back on the second setup, or every guarded
     // async result is dropped in dev.
@@ -25,22 +29,24 @@ export function useBatchComparison(setLoadError: SetLoadError) {
     if (!bid) return
     if (id) setBatchId(bid)
     setLoadError(null)
+    const seq = ++batchSeqRef.current
     try {
       const d = await api.loadBatchSummary(bid)
-      if (mountedRef.current) {
+      if (mountedRef.current && seq === batchSeqRef.current) {
         setBatchSummary(d)
         setTimeout(() => { document.querySelector('#batch-summary')?.scrollIntoView({ behavior: 'smooth', block: 'center' }) }, 100)
       }
-    } catch { setLoadError('Failed to load batch') }
+    } catch { if (seq === batchSeqRef.current) setLoadError('Failed to load batch') }
   }
 
   async function handleCompare() {
     if (!compareIds.trim()) return
     setLoadError(null)
+    const seq = ++compareSeqRef.current
     try {
       const d = await api.loadComparison(compareIds)
-      if (mountedRef.current) setComparison(d)
-    } catch { setLoadError('Failed to compare') }
+      if (mountedRef.current && seq === compareSeqRef.current) setComparison(d)
+    } catch { if (seq === compareSeqRef.current) setLoadError('Failed to compare') }
   }
 
   /** Compare the current row selection (ids sorted so the request is stable). */
@@ -49,7 +55,10 @@ export function useBatchComparison(setLoadError: SetLoadError) {
     if (!joined) return
     setCompareIds(joined)
     setLoadError(null)
-    api.loadComparison(joined).then(d => { if (mountedRef.current) setComparison(d) }).catch(() => setLoadError('Failed to compare'))
+    const seq = ++compareSeqRef.current
+    api.loadComparison(joined)
+      .then(d => { if (mountedRef.current && seq === compareSeqRef.current) setComparison(d) })
+      .catch(() => { if (seq === compareSeqRef.current) setLoadError('Failed to compare') })
   }
 
   function handleExportComparison(format: ExportFormatValue) {

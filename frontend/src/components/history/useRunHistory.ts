@@ -167,17 +167,28 @@ export function useRunHistory({ selectedRunId, onOpenRun, onDetachRun, onClearDe
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeTab, historyRefreshKey])
 
+  // Sequence guards: concurrent loads happen by design (focus load-all vs
+  // tab/refresh load); without them a slow earlier response overwrites the
+  // newer one and silently drops rows until the next refresh.
+  const loadRunsSeqRef = useRef(0)
   async function loadRuns(limit: number = 500) {
+    const seq = ++loadRunsSeqRef.current
     try {
       setLoadError(null)
       const data = await api.loadHistory(limit)
+      if (seq !== loadRunsSeqRef.current) return
       setRuns(data.runs || [])
       setHistoryTotal(data.total ?? (data.runs || []).length)
-    } catch { setLoadError('Failed to load history') }
+    } catch { if (seq === loadRunsSeqRef.current) setLoadError('Failed to load history') }
   }
 
+  const loadResumeQueueSeqRef = useRef(0)
   const loadResumeQueue = useCallback(async () => {
-    try { const d = await api.getResumeQueue(); setResumeQueue(d.queue || []) } catch { setResumeQueue([]) }
+    const seq = ++loadResumeQueueSeqRef.current
+    try {
+      const d = await api.getResumeQueue()
+      if (seq === loadResumeQueueSeqRef.current) setResumeQueue(d.queue || [])
+    } catch { if (seq === loadResumeQueueSeqRef.current) setResumeQueue([]) }
   }, [])
 
   useEffect(() => {

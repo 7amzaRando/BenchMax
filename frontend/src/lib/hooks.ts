@@ -446,12 +446,15 @@ export function useHealthPolling() {
   const healthPollMs = Math.min(120000, Math.max(15000, configuredMs || 30000))
 
   useEffect(() => {
+    // Drop a slow health response that lands after a newer check's.
+    let seq = 0
     const check = async () => {
+      const mine = ++seq
       try {
         await api.health()
-        dispatch({ type: 'SET_SERVER_ONLINE', payload: true })
+        if (mine === seq) dispatch({ type: 'SET_SERVER_ONLINE', payload: true })
       } catch {
-        dispatch({ type: 'SET_SERVER_ONLINE', payload: false })
+        if (mine === seq) dispatch({ type: 'SET_SERVER_ONLINE', payload: false })
       }
     }
     check()
@@ -526,13 +529,17 @@ export function useHardwarePolling() {
     // An in-flight REST tick must not land after SSE takes over: it would
     // append a stale duplicate point next to the stream's first tick.
     let cancelled = false
+    let inFlight = false
     const tick = async () => {
-      if (!mountedRef.current || pausedRef.current) return
+      if (!mountedRef.current || pausedRef.current || inFlight) return
+      inFlight = true
       try {
         const t = await api.getTelemetry()
+        inFlight = false
         if (cancelled || !mountedRef.current || pausedRef.current) return
         dispatch({ type: 'APPEND_HARDWARE_TICK', payload: hardwareTickFromMetrics(t) })
       } catch (err) {
+        inFlight = false
         // Telemetry failing silently hides a broken backend — warn, but at
         // most once per 30s so the console isn't flooded.
         if (Date.now() - lastWarn > 30000) {
